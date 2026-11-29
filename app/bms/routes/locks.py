@@ -6,7 +6,7 @@ how often it is repeated, so they need no idempotency key. status lets a read-on
 import json
 import re
 
-from .. import db, editing
+from .. import audit, db, editing
 from ..http import HttpError, Redirect, Response, route
 
 # entity name -> who may hold it (the same roles that may open its edit page)
@@ -15,6 +15,7 @@ ENTITIES = {
     'readings': ('admin', 'staff'),
     'settings': ('admin',),
 }
+LOG_ENTITIES = {'accounts': 'account', 'readings': 'reading', 'settings': 'settings'}  # names used by the activity log
 ENTITY_ID = re.compile(r'[A-Za-z0-9:_.-]{1,80}')
 
 
@@ -55,10 +56,14 @@ def status(req):
     return _json({'free': holder is None, 'holder': holder['user_name'] if holder else ''})
 
 
-@route('POST', '/locks/take-over', roles=('admin',))
+@route('POST', '/locks/take-over', roles=('admin',), reason=True)
 def take_over(req, c):
     entity, entity_id = _target(req, req.form)
+    holder = editing.holder_other_than(c, entity, entity_id, req.user)
     editing.take_over(c, entity, entity_id, req.user)
+    if holder:
+        audit.log(c, req.user, 'lock.take_over', LOG_ENTITIES[entity], entity_id, {'editing': holder['user_name']},
+                  {'editing': req.user['display_name'] or req.user['username']})
     return Redirect(_same_site(req.form.get('back', '')),
                     ('warn', 'You are now editing this record. The other person cannot save over your changes.'))
 

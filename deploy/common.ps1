@@ -10,7 +10,7 @@ $script:Port = if ($env:BMS_PORT) { [int]$env:BMS_PORT } else { 8765 }
 $script:FirewallRule = 'Vista Verde billing'
 $script:VirtualAdapters = 'vEthernet|WSL|VirtualBox|VMware|Loopback|Bluetooth'
 $script:TaskName = 'Vista Verde billing server'
-$script:Shortcuts = @('Start Billing Server.lnk', 'Open Billing.url')
+$script:Shortcuts = @('Start Billing Server.lnk', 'Open Billing.url', 'Billing Files.lnk')
 # What SETUP changed on this computer, so UNDO SETUP.bat can put back exactly that (records are never touched).
 # Inside app\data, which git never tracks or overwrites.
 $script:SetupDir = Join-Path $script:Root 'app\data\setup'

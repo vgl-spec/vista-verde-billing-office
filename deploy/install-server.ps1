@@ -122,7 +122,14 @@ $link.IconLocation = 'shell32.dll,13'
 $link.Save()
 Set-Content -LiteralPath (Join-Path $desktop 'Open Billing.url') -Encoding ASCII -Value @(
     '[InternetShortcut]', "URL=http://127.0.0.1:$($script:Port)/")
-Write-Host '  "Start Billing Server" and "Open Billing" are on the desktop.' -ForegroundColor Green
+# The Excel copies and backups the server saves on this computer every day.
+$filesFolder = Join-Path $script:Root 'app\data\Excel copies'
+New-Item -ItemType Directory -Force -Path $filesFolder | Out-Null
+$link = $shell.CreateShortcut((Join-Path $desktop 'Billing Files.lnk'))
+$link.TargetPath = $filesFolder
+$link.IconLocation = 'shell32.dll,3'
+$link.Save()
+Write-Host '  "Start Billing Server", "Open Billing" and "Billing Files" are on the desktop.' -ForegroundColor Green
 
 # 5. Start automatically when this computer's user signs in
 Write-Host '  Step 5 of 5: start automatically' -ForegroundColor Cyan

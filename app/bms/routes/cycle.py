@@ -2,7 +2,7 @@
 import json
 import math
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -26,6 +26,9 @@ GRID_STATUS = {
     'all': ('Any status', ''), 'missing': ('Not entered', ' AND r.id IS NULL'),
     'flagged': ('To double-check', " AND r.flag <> ''"), 'saved': ('Saved', ' AND r.id IS NOT NULL'),
 }
+# A reading taken back from the activity log. Synced rows are never deleted, so the row stays with this flag and every
+# list, count and bill treats the homeowner as not read yet (READ in a WHERE, or in the JOIN that looks for a reading).
+TAKEN_BACK, READ = billing.TAKEN_BACK, billing.READ
 # Bills status filter: value -> (label, extra WHERE).
 BILL_STATUS = {
     'all': ('Drafts and issued', ''), 'draft': ('Drafts', " AND b.status = 'draft'"),
@@ -46,7 +49,6 @@ MAX_BILLS_PER_ISSUE = 200
 MAX_PRINT_IDS = 500
 MAX_DUES_MONTHS = 12
 MAX_NOTE_LENGTH = 300
-MAX_REASON_LENGTH = 200
 # The review window lists every saved reading for the current filter; past this it says how many were left out.
 MAX_REVIEW_ROWS = 3000
 MAX_CLASHES_SHOWN = 50   # rows that two people typed differently, shown on one choice page
@@ -102,8 +104,8 @@ def cycle_home(req):
 def _cycle_counts(c, period):
     return c.one(
         "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
-        '(SELECT COUNT(*) FROM readings WHERE period = ?) AS readings, '
-        "(SELECT COUNT(*) FROM readings WHERE period = ? AND flag <> '') AS flagged, "
+        f'(SELECT COUNT(*) FROM readings r WHERE r.period = ? AND {READ}) AS readings, '
+        f"(SELECT COUNT(*) FROM readings r WHERE r.period = ? AND r.flag <> '' AND {READ}) AS flagged, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status = 'draft') AS drafts, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status = 'issued') AS issued",
@@ -113,20 +115,26 @@ def _cycle_counts(c, period):
 def _period_form(req, period):
     options = [(statements.add_months(period, 1), f'{statements.month_label(statements.add_months(period, 1))} (next month)'),
                (statements.add_months(period, -1), f'{statements.month_label(statements.add_months(period, -1))} (go back one month)')]
-    return ui.form('/cycle/period', req.user['csrf'], ui.select('New billing month', 'period', options),
+    return ui.form('/cycle/period', req.user['csrf'], ui.select('New billing month', 'period', options)
+                   + ui.reason(hint='Required. For example: all October bills issued; moved by mistake.'),
                    'Change billing month', confirm='Change the billing month for everyone in the office?')
 
 
-@route('POST', '/cycle/period', roles=('admin',))
+@route('POST', '/cycle/period', roles=('admin',), reason=True)
 def change_period(req, c):
     current = billing.current_period(c)
     target = req.period('period')
     if target not in (statements.add_months(current, 1), statements.add_months(current, -1)):
         raise UserError('You can only move the billing month one month at a time.')
-    billing.set_setting(c, 'current_period', target, req.user)
-    audit.log(c, req.user, 'period.change', 'setting', 'current_period', {'value': current}, {'value': target})
-    sync_readings_alert(c, target)
+    move_period(c, req.user, current, target)
     return Redirect('/cycle', ('success', f'The billing month is now {statements.month_label(target)}.'))
+
+
+def move_period(c, user, current, target, *, reason='', reverts_id=None):
+    billing.set_setting(c, 'current_period', target, user)
+    audit.log(c, user, 'period.change', 'setting', 'current_period', {'value': current}, {'value': target}, reason=reason,
+              reverts_id=reverts_id)
+    sync_readings_alert(c, target)
 
 
 # --- shared reading context ---------------------------------------------------------------------
@@ -156,7 +164,7 @@ def _grid_order(period):
                  "ORDER BY COALESCE(m.installed_on, '') DESC, m.id DESC LIMIT 1)",
         # Not read yet: last month's present reading is the "previous" the page shows.
         'previous': ('COALESCE(CAST(r.previous AS NUMERIC), (SELECT CAST(p.present AS NUMERIC) FROM readings p '
-                     'WHERE p.account_id = a.id AND p.period < ? ORDER BY p.period DESC LIMIT 1))', (period,)),
+                     "WHERE p.account_id = a.id AND p.period < ? AND p.flag <> 'taken back' ORDER BY p.period DESC LIMIT 1))", (period,)),
         'present': 'CAST(r.present AS NUMERIC)',
         'used': 'CAST(r.present AS NUMERIC) - CAST(r.previous AS NUMERIC)',
         'status': "CASE WHEN r.id IS NULL THEN 0 WHEN r.flag <> '' THEN 1 ELSE 2 END",
@@ -176,21 +184,23 @@ def _filter_form(action, phases, *, phase, search, hidden, waiting=None, extra='
 
 def load_reading_context(c, account_ids, period):
     """Everything needed to show or save readings for these accounts: five queries, any count."""
-    ctx = {'current': {}, 'last': {}, 'meters': {}, 'history': defaultdict(list), 'bills': {}}
+    ctx = {'current': {}, 'taken_back': {}, 'last': {}, 'meters': {}, 'history': defaultdict(list), 'bills': {}}
     if not account_ids:
         return ctx
     ids = tuple(account_ids)
     marks = ', '.join('?' for _ in ids)
-    ctx['current'] = {r['account_id']: r for r in c.all(
-        f'SELECT * FROM readings WHERE period = ? AND account_id IN ({marks})', (period,) + ids)}
+    for row in c.all(f'SELECT * FROM readings WHERE period = ? AND account_id IN ({marks})', (period,) + ids):
+        ctx['taken_back' if row['flag'] == TAKEN_BACK else 'current'][row['account_id']] = row
     ctx['last'] = {r['account_id']: r for r in c.all(
         'SELECT r.account_id, r.present, r.meter_id, r.period FROM readings r JOIN ('
-        f'SELECT account_id, MAX(period) AS period FROM readings WHERE period < ? AND account_id IN ({marks}) GROUP BY account_id'
+        f'SELECT r.account_id, MAX(r.period) AS period FROM readings r WHERE r.period < ? AND {READ} AND r.account_id IN ({marks}) '
+        'GROUP BY r.account_id'
         ') m ON m.account_id = r.account_id AND m.period = r.period', (period,) + ids)}
     for meter in c.all('SELECT id, account_id, meter_no, start_reading, installed_on FROM meters '
                        f"WHERE removed_on IS NULL AND account_id IN ({marks}) ORDER BY COALESCE(installed_on, ''), id", ids):
         ctx['meters'][meter['account_id']] = meter  # newest installed meter wins
-    for row in c.all(f'SELECT account_id, previous, present FROM readings WHERE period < ? AND period >= ? AND account_id IN ({marks})',
+    for row in c.all('SELECT r.account_id, r.previous, r.present FROM readings r '
+                     f'WHERE r.period < ? AND r.period >= ? AND {READ} AND r.account_id IN ({marks})',
                      (period, statements.add_months(period, -3)) + ids):
         ctx['history'][row['account_id']].append(Decimal(row['present']) - Decimal(row['previous']))
     ctx['bills'] = {r['account_id']: r for r in c.all(
@@ -230,7 +240,7 @@ def reading_flag(usage, history):
 def sync_readings_alert(c, period):
     missing = c.scalar(
         "SELECT COUNT(*) FROM accounts a WHERE a.status = 'active' AND NOT EXISTS "
-        '(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ?)', (period,))
+        f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ})', (period,))
     if missing:
         alerts.raise_alert(c, 'readings_missing', period,
                            f'{missing:,} homeowners still need a meter reading for {statements.month_label(period)}.',
@@ -294,7 +304,7 @@ def route_sheet_print(req):
     page = ui.raw(f"""<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print this sheet</button>
 <a class="btn btn-secondary" href="/cycle/routes">Back</a></div>
 <article class="doc route-sheet">
-<header class="soa-head"><div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.jpg" alt="" width="56" height="56">
+<header class="soa-head"><div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.png" alt="" width="56" height="56">
 <div><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-line">{e(title)}</p></div></div>
 <dl class="soa-meta"><div><dt>Reading day</dt><dd>{e(statements.long_date(statements.day_in(period, 11).isoformat()))}</dd></div>
 <div><dt>Reader</dt><dd class="rs-line"></dd></div></dl></header>
@@ -326,7 +336,7 @@ def readings_grid(req):
         # Carried by the sort links, the pager and the save redirect.
         keep = {k: v for k, v in (('phase', phase_id), ('status', status), ('q', search)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/cycle/readings' + ('?' + urlencode(keep) if keep else ''), GRID_SORT_COLUMNS)
-        from_sql = "FROM accounts a LEFT JOIN readings r ON r.account_id = a.id AND r.period = ? WHERE a.status = 'active'"
+        from_sql = f"FROM accounts a LEFT JOIN readings r ON r.account_id = a.id AND r.period = ? AND {READ} WHERE a.status = 'active'"
         total = c.scalar(f'SELECT COUNT(*) {from_sql}{clause}', (period,) + params)
         pages = max(1, math.ceil(total / GRID_PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
@@ -337,7 +347,7 @@ def readings_grid(req):
         review = _review_panel(c, period, phase_sql + search_sql, phase_params + search_params)
         missing = {row['phase_id']: row['n'] for row in c.all(
             "SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE a.status = 'active' AND NOT EXISTS "
-            '(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ?) GROUP BY a.phase_id', (period,))}
+            f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ}) GROUP BY a.phase_id', (period,))}
     keep.update(sort.params)
     back = '/cycle/readings?' + urlencode({**keep, 'page': page})
     rows = [_grid_row(a, ctx, back) for a in accounts]
@@ -350,6 +360,7 @@ def readings_grid(req):
         ui.raw(f'<input type="hidden" name="period" value="{e(period)}"><input type="hidden" name="page" value="{page}">'
                + ''.join(f'<input type="hidden" name="{e(k)}" value="{e(v)}">' for k, v in keep.items())),
         ui.field('Date read', 'read_on', type='date', value=db.today(), hint='Used for every reading saved from this page.'),
+        ui.remarks(),
         ui.raw(f'<div class="grid-wrap">{grid}</div>'),
     ])
     saved_here = sum(1 for a in accounts if a['id'] in ctx['current'])
@@ -438,7 +449,7 @@ def _review_panel(c, period, clause, params):
         "u.display_name AS entered_by, b.id AS bill_id, b.status AS bill_status "
         'FROM readings r JOIN accounts a ON a.id = r.account_id LEFT JOIN users u ON u.id = r.entered_by '
         "LEFT JOIN bills b ON b.account_id = a.id AND b.period = r.period AND b.status <> 'cancelled' "
-        f"WHERE r.period = ? AND a.status = 'active'{clause} ORDER BY a.account_no, a.id LIMIT ?",
+        f"WHERE r.period = ? AND a.status = 'active' AND {READ}{clause} ORDER BY a.account_no, a.id LIMIT ?",
         (period,) + params + (MAX_REVIEW_ROWS + 1,))
     cut = len(rows) > MAX_REVIEW_ROWS
     rows = rows[:MAX_REVIEW_ROWS]
@@ -519,7 +530,7 @@ def save_readings(req, c):
         saved += 1
         bill = ctx['bills'].get(account['id'])
         if bill:  # a draft: its water charge must follow the corrected reading
-            plan = plan or _plan_for(c, period)
+            plan = plan or plan_for(c, period)
             settings = settings or statements.office_settings(c)
             refresh_draft(c, bill['id'], plan, settings)
     sync_readings_alert(c, period)
@@ -602,11 +613,11 @@ def readings_resolve_page(req):
     return req.page('Choose readings', body, active='cycle', live=False)
 
 
-def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None, reason='', expected_version=None):
+def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None, expected_version=None):
     """Validate then write one reading. Returns the reading id, or None if nothing changed.
     Raises UserError before any write, so a bad row never leaves half a change behind.
 
-    `previous` corrects a hand-typed first reading (edit page only); `reason` goes into the audit entry."""
+    `previous` corrects a hand-typed first reading (edit page only)."""
     account_id = account['id']
     try:
         present = format_reading(parse_reading(text))
@@ -631,6 +642,7 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
     if existing and existing['present'] == present and existing['previous'] == previous and existing['read_on'] == read_on:
         return None
     flag = reading_flag(usage, ctx['history'][account_id])
+    taken_back = ctx['taken_back'].get(account_id)
     if existing and existing['flag'] == 'meter replaced':
         flag = 'meter replaced'
     meter = ctx['meters'].get(account_id)
@@ -642,11 +654,16 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
             raise UserError('was changed on another computer at the same moment; reload the page and check it.')
         reading_id = existing['id']
         # The office asked to see who corrected a saved reading (e.g. 600 typed, meant 599).
-        audit.log(c, req.user, 'reading.edit', 'reading', reading_id,
-                  {k: existing[k] for k in changes}, {**changes, **({'reason': reason} if reason else {})})
+        audit.log(c, req.user, 'reading.edit', 'reading', reading_id, {k: existing[k] for k in changes}, changes)
     else:
-        reading_id = c.insert('readings', {'account_id': account_id, 'period': period,
-                                           'meter_id': meter['id'] if meter else None, **values})
+        meter_id = meter['id'] if meter else None
+        if taken_back:  # the row of a reading taken back earlier is used again
+            reading_id = taken_back['id']
+            c.update('readings', reading_id, {**values, 'meter_id': meter_id})
+        else:
+            reading_id = c.insert('readings', {'account_id': account_id, 'period': period, 'meter_id': meter_id, **values})
+        audit.log(c, req.user, 'reading.save', 'reading', reading_id, None,
+                  {'previous': previous, 'present': present, 'read_on': read_on, 'flag': flag})
     _sync_flag_alert(c, account, period, flag, usage)
     return reading_id
 
@@ -719,8 +736,7 @@ def edit_reading_page(req):
         ui.field('Correct present reading', 'present', value=current['present'], attrs='inputmode="decimal" autocomplete="off" autofocus',
                  hint='Type the number exactly as written on the reading sheet.'),
         ui.field('Date read', 'read_on', type='date', value=current['read_on'] or db.today()),
-        ui.field('Why is it being changed?', 'reason', attrs=f'maxlength="{MAX_REASON_LENGTH}"',
-                 hint='For example “typed 600, sheet says 599”. Kept in the audit trail.'),
+        ui.reason('Why is it being changed?', hint='For example “typed 600, sheet says 599”. Kept in the activity log.'),
     ]
     if holder:
         banner = editing.lock_banner(holder, 'readings', current['id'], can_take_over=req.user['role'] == 'admin',
@@ -743,7 +759,7 @@ def _reading_text(current, account_id, ctx):
     return text
 
 
-@route('POST', '/cycle/readings/edit', roles=EDIT_ROLES)
+@route('POST', '/cycle/readings/edit', roles=EDIT_ROLES, reason=True)
 def edit_reading(req, c):
     period = billing.current_period(c)
     if req.form.get('period') != period:
@@ -773,7 +789,6 @@ def edit_reading(req, c):
                 crumbs=[CYCLE_CRUMB, ('Enter readings', back), 'Choose what to keep'], action='/cycle/readings/edit',
                 labels=labels, conflicts=conflicts, saved_text=saved_text, version=current['version'], who=who, when=when,
                 cancel=back), active='cycle')
-    reason = req.text('reason', 'Why is it being changed?', limit=MAX_REASON_LENGTH)
     read_on = req.date('read_on', 'Date read')
     previous = None
     if _first_reading_on_file(ctx, account['id']):
@@ -784,7 +799,7 @@ def edit_reading(req, c):
             raise UserError('The previous reading must be a number.') from None
     try:
         reading_id = _save_reading(c, req, account, ctx, req.form.get('present', '').strip(), period, read_on,
-                                   previous=previous, reason=reason, expected_version=current['version'])
+                                   previous=previous, expected_version=current['version'])
     except UserError as error:
         raise UserError(f'This reading {error}') from None
     editing.release(c, 'readings', current['id'], req.user)
@@ -793,9 +808,9 @@ def edit_reading(req, c):
                                + editing.kept_note(kept, labels, who)))
     bill = ctx['bills'].get(account['id'])
     if bill:
-        refresh_draft(c, bill['id'], _plan_for(c, period), statements.office_settings(c))
+        refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
     sync_readings_alert(c, period)
-    return Redirect(back, ('success', f"Reading for {account['name']} corrected. The change and its reason are in the audit trail."
+    return Redirect(back, ('success', f"Reading for {account['name']} corrected. The change and its reason are in the activity log."
                            + editing.kept_note(kept, labels, who)))
 
 
@@ -817,6 +832,7 @@ def meter_page(req):
         ui.field('Date installed', 'installed_on', type='date', value=db.today()),
         ui.field('Present reading on the new meter', 'present', required=False, attrs='inputmode="decimal"',
                  hint=f'For {statements.month_label(period)}. Leave blank to enter it later in the grid.'),
+        ui.reason('Why was it replaced?', hint='Required. For example: meter stopped, replaced by the plumber.'),
     ])
     crumbs = [CYCLE_CRUMB, ('Enter readings', '/cycle/readings'), 'Meter replaced']
     body = ui.heading('Meter replaced', 'Record the new meter so this month’s usage starts from its first reading.', crumbs=crumbs) + ui.form(
@@ -825,7 +841,7 @@ def meter_page(req):
     return req.page('Meter replaced', body, active='cycle', live=False)
 
 
-@route('POST', '/cycle/readings/meter', roles=EDIT_ROLES)
+@route('POST', '/cycle/readings/meter', roles=EDIT_ROLES, reason=True)
 def replace_meter(req, c):
     account = _load_account(c, req.form.get('account_id', ''))
     period = billing.current_period(c)
@@ -844,25 +860,30 @@ def replace_meter(req, c):
         c.update('meters', old['id'], {'removed_on': installed_on})
     meter_id = c.insert('meters', {'account_id': account['id'], 'meter_no': meter_no, 'installed_on': installed_on,
                                    'start_reading': start})
-    audit.log(c, req.user, 'meter.replace', 'account', account['id'],
-              {'meter_no': old['meter_no']} if old else None, {'meter_no': meter_no, 'start_reading': start})
+    reading_id, reading_before = None, None
     if present is not None:
         values = {'meter_id': meter_id, 'previous': start, 'present': present, 'read_on': installed_on,
                   'flag': 'meter replaced', 'entered_by': req.user['id'], 'entered_at': db.now()}
-        existing = ctx['current'].get(account['id'])
+        existing = ctx['current'].get(account['id']) or ctx['taken_back'].get(account['id'])
         if existing:
+            reading_id = existing['id']
+            reading_before = {k: existing[k] for k in ('meter_id', 'previous', 'present', 'read_on', 'flag')}
             c.update('readings', existing['id'], values)
         else:
-            c.insert('readings', {'account_id': account['id'], 'period': period, **values})
+            reading_id = c.insert('readings', {'account_id': account['id'], 'period': period, **values})
         if bill:
-            refresh_draft(c, bill['id'], _plan_for(c, period), statements.office_settings(c))
+            refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
         sync_readings_alert(c, period)
+    audit.log(c, req.user, 'meter.replace', 'account', account['id'],
+              {'meter_no': old['meter_no'] if old else '', 'old_meter_id': old['id'] if old else None, 'reading_row': reading_before},
+              {'meter_no': meter_no, 'start_reading': start, 'installed_on': installed_on, 'present': present,
+               'new_meter_id': meter_id, 'reading_id': reading_id})
     return Redirect('/cycle/readings', ('success', f"New meter {meter_no} saved for {account['name']}."))
 
 
 # --- bills: building -------------------------------------------------------------------------------------
 
-def _plan_for(c, period):
+def plan_for(c, period):
     plan = billing.current_plan(c, statements.day_in(period, 11).isoformat())
     if plan is None:
         raise UserError('No water rate is in effect for this billing month. Ask the administrator to add one.')
@@ -932,7 +953,7 @@ def make_drafts(req, c):
     params = (period, account_id) if account_id else (period,)
     readings = c.all(
         'SELECT r.*, a.category, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
-        f"WHERE r.period = ?{only_account} AND a.status <> 'closed' AND NOT EXISTS "
+        f"WHERE r.period = ?{only_account} AND {READ} AND a.status <> 'closed' AND NOT EXISTS "
         "(SELECT 1 FROM bills b WHERE b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled')",
         params)
     target = '/cycle/bills?' + urlencode({'period': period, **({'account': account_id} if account_id else {})})
@@ -940,7 +961,7 @@ def make_drafts(req, c):
         message = ('This homeowner has no reading for this month yet, or already has a bill.' if account_id
                    else 'Every homeowner with a reading already has a bill for this month.')
         return Redirect(target, ('info', message))
-    plan = _plan_for(c, period)
+    plan = plan_for(c, period)
     settings = statements.office_settings(c)
     bulk = billing.period_bulk_rates(c, period)
     # Monthly dues are a separate billing with their own BIR invoice unless the office turns them back on.
@@ -961,7 +982,8 @@ def make_drafts(req, c):
         c.insert('bills', {'id': bill_id, 'statement_no': f'DRAFT-{bill_id}', 'account_id': reading['account_id'],
                            'period': period, 'due_on': due_on, 'status': 'draft', 'created_by': req.user['id'],
                            'created_at': now, **values})
-    audit.log(c, req.user, 'bill.make_drafts', 'period', period, None, {'count': len(readings)})
+    audit.log(c, req.user, 'bill.make_drafts', 'period', period, None,
+              {'count': len(readings), 'made_at': now, **({'for': readings[0]['name']} if account_id else {})})
     sync_drafts_alert(c, period)
     return Redirect(target, ('success', f'Made {len(readings)} draft bill{"s" if len(readings) != 1 else ""}. Check the flagged ones, then issue.'))
 
@@ -979,7 +1001,8 @@ def bills_page(req):
         only = ' AND b.account_id = ?' if account else ''
         params = (period, account_id) if account else (period,)
         summary = c.one(
-            "SELECT (SELECT COUNT(*) FROM readings r WHERE r.period = ? AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
+            f"SELECT (SELECT COUNT(*) FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ? AND {READ} "
+            "AND a.status <> 'closed' AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
             "AND b.period = r.period AND b.status <> 'cancelled')" + (' AND r.account_id = ?' if account else '') + ') AS to_make, '
             f"(SELECT COUNT(*) FROM bills b WHERE b.period = ? AND b.status = 'draft'{only}) AS drafts, "
             f"(SELECT COUNT(*) FROM bills b WHERE b.period = ? AND b.status = 'issued'{only}) AS issued",
@@ -1007,8 +1030,9 @@ def bills_page(req):
             f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + search_params + order_params + (BILL_PAGE_SIZE, (page - 1) * BILL_PAGE_SIZE))
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
-        + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')),
-        'Make draft bill for this homeowner' if account else 'Make draft bills for everyone with a reading')
+        + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
+        ui.join(['Make draft bill for this homeowner' if account else 'Make draft bills for everyone with a reading',
+                 ui.dot('Do this next')]))
     query.update(sort.params)
     print_link = ui.button_link('/cycle/bills/print?' + urlencode({'period': period}), 'Print issued statements', kind='secondary')
     lead = f"{statements.month_label(period)}" + (f" · {account['name']} ({account['account_no']})" if account else '')
@@ -1018,7 +1042,7 @@ def bills_page(req):
              ui.figures([('Readings without a bill', f"{summary['to_make']:,}"), ('Drafts to check', f"{summary['drafts']:,}"),
                          ('Issued', f"{summary['issued']:,}")])]
     if summary['to_make']:
-        parts.append(ui.section('Step 1 · Make draft bills', ui.raw('<span class="lead-dot">') + ui.dot('Do this next') + ui.raw('</span>') + make_form))
+        parts.append(ui.section('Step 1 · Make draft bills', make_form))
     if not account:
         bill_filters = ui.join([ui.field('Billing month', 'period', type='month', value=period),
                                 _status_select('Status', 'status', BILL_STATUS, status)])
@@ -1056,7 +1080,10 @@ def _issue_form(req, bills, period, sort):
                      rows, numeric_cols=(4, 5, 6, 7), sort=sort, keys=[b['id'] for b in bills])
     if not has_draft:
         return table
-    body = ui.raw(f'<input type="hidden" name="period" value="{e(period)}"><div class="grid-wrap">{table}</div>')
+    tick_all = ui.raw('<div class="form-actions js-only"><button class="btn btn-secondary" type="button" data-tick="all">Tick all on this page</button>'
+                      '<button class="btn btn-secondary" type="button" data-tick="none">Untick all</button></div>')
+    body = ui.join([ui.raw(f'<input type="hidden" name="period" value="{e(period)}">'), ui.remarks(), tick_all,
+                    ui.raw(f'<div class="grid-wrap">{table}</div>')])
     return ui.raw('<div class="wide">') + ui.form('/cycle/bills/issue', req.user['csrf'], body, 'Issue all ticked drafts',
                                                   confirm='Issue the ticked bills? Their charges go onto each homeowner’s account.') + ui.raw('</div>')
 
@@ -1112,7 +1139,8 @@ def issue_one(c, user, bill, today, settings):
     loss = detail.get('system_loss')
     if loss:
         ledger.post(c, bill['account_id'], 'system_loss', loss['amount_cents'], memo=statements.system_loss_label(loss), **post)
-    audit.log(c, user, 'bill.issue', 'bill', bill['id'], {'status': 'draft'}, {'status': 'issued', 'statement_no': statement_no})
+    audit.log(c, user, 'bill.issue', 'bill', bill['id'], {'status': 'draft'},
+              {'status': 'issued', 'statement_no': statement_no, 'total_cents': bill['total_cents'], 'prior_balance_cents': prior, 'due_on': due_on})
     return True
 
 
@@ -1121,7 +1149,7 @@ def issue_one(c, user, bill, today, settings):
 @route('GET', '/cycle/bills/{id}', roles=READ_ROLES)
 def bill_page(req):
     with db.connect() as c:
-        bill = _load_bill(c, req.params['id'])
+        bill = load_bill(c, req.params['id'])
         live_prior = ledger.balance(c, bill['account_id']) if bill['status'] == 'draft' else bill['prior_balance_cents']
         settings = statements.office_settings(c)
     detail = json.loads(bill['detail'])
@@ -1130,7 +1158,7 @@ def bill_page(req):
              ui.money(line['amount_cents'])] for line in detail['lines']]
     rows.append([ui.raw('<strong>Water subtotal</strong>'), detail['usage'] + ' m³', '', ui.money(bill['water_cents'])])
     if detail['dues_months']:
-        rows.append([f"Association dues ({detail['dues_months']} month(s) × {ui.money(detail['dues_rate_cents'])})", '', '', ui.money(bill['dues_cents'])])
+        rows.append([f"Monthly dues ({detail['dues_months']} month(s) × {ui.money(detail['dues_rate_cents'])})", '', '', ui.money(bill['dues_cents'])])
     if detail.get('system_loss'):
         loss = detail['system_loss']
         rows.append(['System loss', loss['m3'], ui.money(loss['rate_cents']), ui.money(loss['amount_cents'])])
@@ -1143,7 +1171,9 @@ def bill_page(req):
     actions = ui.join([
         ui.button_link(f"/cycle/bills/{bill['id']}/statement", 'Print statement', kind='secondary'),
         ui.button_link(f"/cycle/bills/{bill['id']}/word", 'Download Word copy', kind='secondary'),
-    ]) if bill['status'] != 'cancelled' else ''
+    ] if bill['status'] != 'cancelled' else [])
+    if req.user['role'] == 'admin':
+        actions += ui.button_link(f"/activity?record=bill:{bill['id']}", 'History', kind='secondary')
     parts = [
         ui.heading(f"Bill for {bill['name']}", f"Account {bill['account_no']} · {statements.month_label(bill['period'])}", actions=actions,
                    crumbs=[CYCLE_CRUMB, BILLS_CRUMB, bill['name']]),
@@ -1162,7 +1192,8 @@ def bill_page(req):
     elif bill['status'] == 'issued' and req.user['role'] == 'admin':
         parts.append(ui.section('Cancel this bill', ui.form(
             f"/cycle/bills/{bill['id']}/cancel", req.user['csrf'],
-            ui.field('Reason', 'reason', hint='Required. The charges are reversed on the account; the bill stays on record.'),
+            ui.reason('Why is it being cancelled?', hint='Required. The charges are reversed on the account; the bill stays on record. '
+                                                          'The activity log can make it a draft again.'),
             'Cancel bill', danger=True, confirm='Cancel this issued bill and reverse its charges?')))
     return req.page('Bill', ui.join(parts), active='cycle')
 
@@ -1179,13 +1210,14 @@ def _draft_tools(req, bill, detail, settings):
     # the list meanwhile, the remove is refused instead of taking off the wrong charge.
     remove_rows = [[statements.other_line_label(line), ui.money(line['amount_cents']), ui.form(
         f'/cycle/bills/{bill_id}/charges/remove', req.user['csrf'],
-        ui.join([ui.raw(f'<input type="hidden" name="index" value="{index}">'), editing.version_fields(version, {})]), 'Remove', danger=True)]
+        ui.join([ui.raw(f'<input type="hidden" name="index" value="{index}">'), editing.version_fields(version, {}),
+                 ui.reason('Why remove it?')]), 'Remove', danger=True)]
         for index, line in enumerate(detail['other_lines'])]
     dues_form = ui.form(f'/cycle/bills/{bill_id}/dues', req.user['csrf'], ui.join([ui.field(
         'Months of dues on this bill', 'months', type='number', value=detail['dues_months'],
         attrs=f'min="0" max="{MAX_DUES_MONTHS}" inputmode="numeric"', hint='Usually 1. Use 2 or more to catch up missed months.'),
-        editing.version_fields(version, _dues_text(detail))]), 'Save dues months')
-    discard = ui.form(f'/cycle/bills/{bill_id}/discard', req.user['csrf'], '', 'Discard this draft', danger=True,
+        editing.version_fields(version, _dues_text(detail)), ui.reason('Why is it being changed?')]), 'Save dues months')
+    discard = ui.form(f'/cycle/bills/{bill_id}/discard', req.user['csrf'], ui.reason('Why is it being discarded?'), 'Discard this draft', danger=True,
                       confirm='Discard this draft bill? You can make it again from the Bills page.')
     notes = statements.statement_notes(detail, settings)
     notes_form = ui.form(f'/cycle/bills/{bill_id}/notes', req.user['csrf'], ui.join([
@@ -1199,23 +1231,23 @@ def _draft_tools(req, bill, detail, settings):
         ui.section('Notes on the statement', notes_form),
         ui.section('Add another charge', charge_form, lead='System loss share, Maynilad debt contribution, reconnection fee, or anything else.'),
         ui.section('Other charges on this bill', ui.table(['Charge', 'Amount', ''], remove_rows, empty='None.', numeric_cols=(1,))),
-        ui.section('Association dues', dues_form),
+        ui.section('Monthly dues', dues_form),
         ui.section('Discard', discard),
     ])
 
 
 @route('POST', '/cycle/bills/{id}/charges', roles=EDIT_ROLES)
 def add_charge(req, c):
-    bill = _load_bill(c, req.params['id'])
+    bill = load_bill(c, req.params['id'])
     kind = req.choice('kind', OTHER_KINDS, 'kind of charge')
     memo = req.text('memo', 'Note', limit=80, required=False)
     amount = req.pesos('amount')
     if amount <= 0:
         raise UserError('The amount must be more than zero.')
-    lines = json.loads(bill['detail'])['other_lines'] + [
-        {'kind': kind, 'label': OTHER_KINDS[kind][0], 'memo': memo, 'amount_cents': amount}]
-    refresh_draft(c, bill['id'], _plan_for(c, bill['period']), statements.office_settings(c), other_lines=lines)
-    audit.log(c, req.user, 'bill.add_charge', 'bill', bill['id'], None, lines[-1])
+    before = json.loads(bill['detail'])['other_lines']
+    lines = before + [{'kind': kind, 'label': OTHER_KINDS[kind][0], 'memo': memo, 'amount_cents': amount}]
+    refresh_draft(c, bill['id'], plan_for(c, bill['period']), statements.office_settings(c), other_lines=lines)
+    audit.log(c, req.user, 'bill.charges', 'bill', bill['id'], {'other_lines': before}, {'other_lines': lines})
     return Redirect(f"/cycle/bills/{bill['id']}", ('success', f'{OTHER_KINDS[kind][0]} of {ui.money(amount)} added.'))
 
 
@@ -1250,9 +1282,9 @@ def _merge_bill_form(req, c, bill, saved_text):
     return kept, who
 
 
-@route('POST', '/cycle/bills/{id}/charges/remove', roles=EDIT_ROLES)
+@route('POST', '/cycle/bills/{id}/charges/remove', roles=EDIT_ROLES, reason=True)
 def remove_charge(req, c):
-    bill = _load_bill(c, req.params['id'])
+    bill = load_bill(c, req.params['id'])
     if editing.posted_version(req) != bill['version']:
         raise UserError('This bill changed on another computer since you opened it, so nothing was removed. '
                         'Check the list of charges again, then remove the one you meant.')
@@ -1260,27 +1292,27 @@ def remove_charge(req, c):
     index = _int_or(req.form.get('index'), -1)
     if not 0 <= index < len(lines):
         raise UserError('That charge is no longer on this bill. Reload the page.')
-    removed = lines.pop(index)
-    refresh_draft(c, bill['id'], _plan_for(c, bill['period']), statements.office_settings(c), other_lines=lines)
-    audit.log(c, req.user, 'bill.remove_charge', 'bill', bill['id'], removed, None)
+    kept = lines[:index] + lines[index + 1:]
+    refresh_draft(c, bill['id'], plan_for(c, bill['period']), statements.office_settings(c), other_lines=kept)
+    audit.log(c, req.user, 'bill.charges', 'bill', bill['id'], {'other_lines': lines}, {'other_lines': kept})
     return Redirect(f"/cycle/bills/{bill['id']}", ('success', 'Charge removed.'))
 
 
-@route('POST', '/cycle/bills/{id}/dues', roles=EDIT_ROLES)
+@route('POST', '/cycle/bills/{id}/dues', roles=EDIT_ROLES, reason=True)
 def set_dues_months(req, c):
-    bill = _load_bill(c, req.params['id'])
+    bill = load_bill(c, req.params['id'])
     kept, who = _merge_bill_form(req, c, bill, _dues_text(json.loads(bill['detail'])))
     months = _int_or(req.form.get('months'), -1)
     if not 0 <= months <= MAX_DUES_MONTHS:
         raise UserError(f'Months of dues must be a whole number from 0 to {MAX_DUES_MONTHS}.')
-    refresh_draft(c, bill['id'], _plan_for(c, bill['period']), statements.office_settings(c), dues_months=months)
-    audit.log(c, req.user, 'bill.dues_months', 'bill', bill['id'], None, {'months': months})
+    refresh_draft(c, bill['id'], plan_for(c, bill['period']), statements.office_settings(c), dues_months=months)
+    audit.log(c, req.user, 'bill.dues_months', 'bill', bill['id'], {'months': json.loads(bill['detail'])['dues_months']}, {'months': months})
     return Redirect(f"/cycle/bills/{bill['id']}", ('success', 'Dues updated.' + editing.kept_note(kept, BILL_LABELS, who)))
 
 
 @route('POST', '/cycle/bills/{id}/notes', roles=EDIT_ROLES)
 def set_statement_notes(req, c):
-    bill = _load_bill(c, req.params['id'])
+    bill = load_bill(c, req.params['id'])
     saved_notes = statements.statement_notes(json.loads(bill['detail']), statements.office_settings(c))
     kept, who = _merge_bill_form(req, c, bill, _notes_text(saved_notes))
     chosen = {
@@ -1299,14 +1331,50 @@ def set_statement_notes(req, c):
     return Redirect(f"/cycle/bills/{bill['id']}", ('success', 'Statement notes saved.' + editing.kept_note(kept, BILL_LABELS, who)))
 
 
-@route('POST', '/cycle/bills/{id}/discard', roles=EDIT_ROLES)
+@route('POST', '/cycle/bills/{id}/discard', roles=EDIT_ROLES, reason=True)
 def discard_draft(req, c):
-    bill = _load_bill(c, req.params['id'])
-    if not c.transition('bills', bill['id'], 'status', 'draft', 'cancelled', {'cancel_reason': 'Draft discarded'}):
+    bill = load_bill(c, req.params['id'])
+    if not discard_one(c, req.user, bill, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
         raise UserError('Only a draft can be discarded. An issued bill must be cancelled by an administrator.')
-    audit.log(c, req.user, 'bill.discard', 'bill', bill['id'], {'status': 'draft'}, {'status': 'cancelled'})
     sync_drafts_alert(c, bill['period'])
     return Redirect('/cycle/bills?' + urlencode({'period': bill['period']}), ('success', f"Draft for {bill['name']} discarded."))
+
+
+def discard_one(c, user, bill, reason, *, reverts_id=None):
+    """Take one draft away; False when it is no longer a draft."""
+    if not c.transition('bills', bill['id'], 'status', 'draft', 'cancelled', {'cancel_reason': f'Draft discarded: {reason}'}):
+        return False
+    audit.log(c, user, 'bill.discard', 'bill', bill['id'], {'status': 'draft'},
+              {'status': 'cancelled', 'total_cents': bill['total_cents']}, reason=reason, reverts_id=reverts_id)
+    return True
+
+
+def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None):
+    """A cancelled or discarded bill stays cancelled on record; this makes the same bill again as a new draft, with the
+    same dues months, other charges and statement notes. Returns the new draft's id."""
+    old = load_bill(c, cancelled_id)
+    if old['status'] != 'cancelled':
+        raise UserError('This bill is not cancelled, so there is nothing to bring back.')
+    if c.scalar("SELECT 1 FROM bills WHERE account_id = ? AND period = ? AND status <> 'cancelled'", (old['account_id'], old['period'])):
+        raise UserError(f"{old['name']} already has another bill for {statements.month_label(old['period'])}.")
+    reading = c.one(f'SELECT r.* FROM readings r WHERE r.account_id = ? AND r.period = ? AND {READ}', (old['account_id'], old['period']))
+    if reading is None:
+        raise UserError('The reading of this bill was taken back. Enter the reading again, then make the draft bill.')
+    detail, settings = json.loads(old['detail']), statements.office_settings(c)
+    account = c.one('SELECT id, category FROM accounts WHERE id = ?', (old['account_id'],))
+    values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
+                         other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
+                         meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']))
+    notes = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}
+    values['detail'] = json.dumps({**json.loads(values['detail']), **notes}, sort_keys=True)
+    bill_id = db.new_id()
+    c.insert('bills', {'id': bill_id, 'statement_no': f'DRAFT-{bill_id}', 'account_id': old['account_id'], 'period': old['period'],
+                       'due_on': statements.day_in(old['period'], settings['due_day']).isoformat(), 'status': 'draft',
+                       'created_by': user['id'], 'created_at': db.now(), **values})
+    audit.log(c, user, 'bill.restore', 'bill', bill_id, {'status': 'cancelled'},
+              {'status': 'draft', 'total_cents': values['total_cents'], 'restored_from': cancelled_id}, reason=reason, reverts_id=reverts_id)
+    sync_drafts_alert(c, old['period'])
+    return bill_id
 
 
 # --- statements -------------------------------------------------------------------------------------------
@@ -1392,10 +1460,14 @@ def _statement_document(title, models, settings, crumbs, part_note=''):
 # --- penalties ------------------------------------------------------------------------------------------------
 
 def penalty_candidates(c, period, settings):
-    """Accounts owing charges from `period` or earlier, not yet penalised for `period`.
+    """Accounts owing charges from `period` or earlier, not yet penalised for `period` (a penalty taken back from the
+    activity log does not count). `round` is how many were taken back: part of the new penalty's once-only id.
     Base = open non-penalty charges (no compounding); amount = base × rate, rounded once."""
     rate = Decimal(str(settings['penalty_rate_percent']))
-    done = {row['account_id'] for row in c.all("SELECT account_id FROM ledger_entries WHERE kind = 'penalty' AND period = ?", (period,))}
+    posted, taken_back = Counter(), Counter()
+    for row in c.all('SELECT l.account_id, r.id AS reversal_id FROM ledger_entries l LEFT JOIN ledger_entries r ON r.reverses_id = l.id '
+                     "WHERE l.kind = 'penalty' AND l.period = ?", (period,)):
+        (taken_back if row['reversal_id'] else posted)[row['account_id']] += 1
     # Only charges past their statement's due date are late. A bill issued after the penalty day (e.g. issued
     # Nov 1, due Nov 6) was being penalised at once. Charges without a bill (Excel opening balances) are already late.
     today = db.today()
@@ -1405,7 +1477,7 @@ def penalty_candidates(c, period, settings):
         c, "SELECT DISTINCT account_id FROM ledger_entries WHERE amount_cents > 0 AND kind <> 'payment'")
     owing = {}
     for account_id, entries in grouped.items():
-        if account_id in done:
+        if account_id in posted:
             continue
         base = sum(ch.open_cents for ch in ledger.fifo_open_charges(entries).open_charges
                    if ch.kind != 'penalty' and ch.period <= period and due_by_entry.get(ch.entry_id, '') < today)
@@ -1417,7 +1489,12 @@ def penalty_candidates(c, period, settings):
     marks = ', '.join('?' for _ in owing)
     names = c.all(f'SELECT id, account_no, name FROM accounts WHERE id IN ({marks}) ORDER BY account_no', tuple(owing))
     return [{'account_id': a['id'], 'account_no': a['account_no'], 'name': a['name'],
-             'base_cents': owing[a['id']][0], 'penalty_cents': owing[a['id']][1]} for a in names]
+             'base_cents': owing[a['id']][0], 'penalty_cents': owing[a['id']][1], 'round': taken_back[a['id']]} for a in names]
+
+
+def _penalty_id(account_id, period, taken_back):
+    """The same on every node, so one penalty per homeowner per month (and per time it was taken back) holds across offices."""
+    return str(uuid.uuid5(PENALTY_NAMESPACE, f'{account_id}:{period}' + (f':{taken_back}' if taken_back else '')))
 
 
 @route('GET', '/cycle/penalties', roles=READ_ROLES)
@@ -1440,7 +1517,7 @@ def penalties_page(req):
     parts.append(ui.table(['Account', 'Name', 'Unpaid charges', 'Penalty'], rows,
                           empty='No overdue balances to penalise for this month.', numeric_cols=(2, 3)))
     if candidates:
-        parts.append(ui.form('/cycle/penalties', req.user['csrf'], ui.raw(f'<input type="hidden" name="period" value="{ui.esc(period)}">'),
+        parts.append(ui.form('/cycle/penalties', req.user['csrf'], ui.raw(f'<input type="hidden" name="period" value="{ui.esc(period)}">') + ui.remarks(),
                              f'Add {len(candidates)} penalties ({ui.money(total)})',
                              confirm='Add these penalties to the homeowners’ accounts? Each account gets at most one penalty per month.'))
     return req.page('Penalties', ui.join(parts), active='cycle')
@@ -1456,13 +1533,13 @@ def post_penalties(req, c):
     if date.fromisoformat(db.today()) < starts:
         raise UserError(f'Penalties for this month can only be added from {statements.long_date(starts.isoformat())}.')
     candidates = penalty_candidates(c, period, settings)
-    today = db.today()
+    today, started_at = db.today(), db.now()
     for row in candidates:
         ledger.post(c, row['account_id'], 'penalty', row['penalty_cents'], period=period, user=req.user, posted_on=today,
                     memo=f"{settings['penalty_rate_percent']}% of {ui.money(row['base_cents'])} unpaid",
-                    entry_id=str(uuid.uuid5(PENALTY_NAMESPACE, f"{row['account_id']}:{period}")))
+                    entry_id=_penalty_id(row['account_id'], period, row['round']))
     total = sum(r['penalty_cents'] for r in candidates)
-    audit.log(c, req.user, 'penalty.post', 'period', period, None, {'count': len(candidates), 'total_cents': total})
+    audit.log(c, req.user, 'penalty.post', 'period', period, None, {'count': len(candidates), 'total_cents': total, 'started_at': started_at, 'finished_at': db.now()})
     if candidates:
         alerts.raise_alert(c, 'overdue', period, f'{len(candidates):,} homeowners have overdue balances for {statements.month_label(period)}.',
                            '/reports/aging', 'warn')
@@ -1478,7 +1555,7 @@ def _load_account(c, account_id):
     return account
 
 
-def _load_bill(c, bill_id):
+def load_bill(c, bill_id):
     bill = c.one('SELECT b.*, a.account_no, a.name FROM bills b JOIN accounts a ON a.id = b.account_id WHERE b.id = ?', (bill_id,))
     if bill is None:
         raise NotFound('That bill was not found.')

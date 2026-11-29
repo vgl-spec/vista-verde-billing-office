@@ -25,9 +25,10 @@ DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.docu
 # Settings the admin screen may not have saved yet. Seeded keys (0001) are repeated so a missing
 # row never crashes a statement; the stored value always wins.
 SETTING_DEFAULTS = {
-    'association_name': 'Vista Verde Homeowners Association',
-    'association_address': '',
-    'association_contact': '',
+    # As printed on the office's own statement (photo, 2026-11-29); migration 0608 gives an existing office the same.
+    'association_name': 'Vista Verde North Executive Village Homeowners Association, Inc.',
+    'association_address': 'V. V. Ave. Corner Brasilia St., Llano, Caloocan City',
+    'association_contact': 'VVNEVHAI Office: 8-251-76-25 / Email: vvnevhai@gmail.com',
     'dues_cents': 10000,
     'penalty_rate_percent': 3,
     'penalty_day': 28,
@@ -50,11 +51,14 @@ SETTING_DEFAULTS = {
                              'Always ask for an official receipt (OR).'),
 }
 KIND_LABELS = {
-    'water': 'Water', 'dues': 'Association dues', 'penalty': 'Penalty', 'system_loss': 'System loss',
-    'other': 'Other charge', 'opening': 'Balance from old records', 'payment': 'Payment',
+    'water': 'Water', 'dues': 'Monthly dues', 'penalty': 'Penalty', 'system_loss': 'System loss',
+    'other': 'Other charge', 'opening': 'Old balance', 'payment': 'Payment',
     'reversal': 'Correction', 'adjustment': 'Adjustment',
 }
 AGING_BUCKETS = ('0–30 days', '31–60 days', '61–90 days', 'Over 90 days')
+WATER_UNIT = 'Water Management'  # printed under the association's name on every water bill
+# Where an imported balance came from ("(Excel PH1D row 149)"): kept on the ledger for tracing, never printed.
+EXCEL_TRACE = re.compile(r'\s*\(Excel [^)]*\)\s*$')
 _TABLE_ROW_START = re.compile(r'<w:tr[ >]')
 
 
@@ -151,10 +155,29 @@ def bucket_open_charges(open_charges, today):
 
 def describe_open_charge(charge):
     label = KIND_LABELS.get(charge.kind, charge.kind)
-    if charge.memo and charge.kind in ('other', 'opening', 'adjustment', 'system_loss'):
+    memo = EXCEL_TRACE.sub('', charge.memo or '')
+    if memo and charge.kind in ('other', 'opening', 'adjustment', 'system_loss'):
         # A memo that already names the charge ("System loss: 15 m³ × ₱20.27") replaces the label instead of repeating it.
-        label = charge.memo if charge.memo.lower().startswith(label.lower()) else f'{label} ({charge.memo})'
+        label = memo if memo.lower().startswith(label.lower()) else f'{label} ({memo})'
     return f'{label} – {short_month(charge.period)}'
+
+
+# Old balances carry the words of their workbook ("PREV. BILL SEPT. 12 ... OCT. 11"). A statement says one short line per
+# kind (office, 2026-11-25: the long lines confused homeowners). First match wins; anything else prints as typed.
+_OLD_BALANCE_WORDS = ((re.compile('dues', re.I), 'Monthly dues (previous months)'), (re.compile('penalt', re.I), 'Penalty (previous)'),
+                      (re.compile('loss', re.I), 'System loss (previous)'), (re.compile('bill|water', re.I), 'Previous water bill'))
+PRIOR_ORDER = ('water bill', 'system loss', 'penalty')  # by the words of the line; then the rest, dues last
+_PRIOR_KIND_WORDS = {'water': 'Water bill', 'dues': 'Monthly dues', 'penalty': 'Penalty', 'system_loss': 'System loss'}
+
+
+def prior_line(charge):
+    """One unpaid charge as a line of the statement's previous balance."""
+    if charge.kind in _PRIOR_KIND_WORDS:
+        return f'{_PRIOR_KIND_WORDS[charge.kind]}, {short_month(charge.period)}'
+    memo = EXCEL_TRACE.sub('', charge.memo or '')
+    if charge.kind == 'opening':
+        return next((words for pattern, words in _OLD_BALANCE_WORDS if pattern.search(memo)), memo or KIND_LABELS['opening'])
+    return describe_open_charge(charge)
 
 
 # --- statements ---------------------------------------------------------------------------------
@@ -193,7 +216,12 @@ def _statement_model(bill, entries, issued_bills, payments):
     cutoff = min((e['created_at'] for e in own), default=None)
     before = [e for e in entries if e['bill_id'] != bill['id'] and (cutoff is None or e['created_at'] < cutoff)]
     aging = ledger.fifo_open_charges(before)
-    prior_items = [(describe_open_charge(charge), charge.open_cents) for charge in aging.open_charges]
+    merged = defaultdict(int)  # lines with the same words are one line on paper
+    for charge in aging.open_charges:
+        merged[prior_line(charge)] += charge.open_cents
+    # Always in the same order on paper: water bill, system loss, penalty, the rest as posted, then dues.
+    prior_items = sorted(merged.items(), key=lambda item: (is_dues_line(item[0]), next(
+        (rank for rank, word in enumerate(PRIOR_ORDER) if word in item[0].lower()), len(PRIOR_ORDER))))
     if aging.credit_cents:
         prior_items.append(('Advance payment (credit)', -aging.credit_cents))
     prior_cents = sum(amount for _, amount in prior_items)
@@ -208,6 +236,17 @@ def _statement_model(bill, entries, issued_bills, payments):
         'payments': received,
         'amount_due_cents': prior_cents + bill['total_cents'],
     }
+
+
+# A statement always fits one sheet: the more lines it has, the smaller its type (app.css .soa-tight ...).
+NOTE_CHARACTERS_PER_LINE = 100
+SHEET_SIZES = ((15, 'soa-roomy'), (20, 'soa-tight'), (27, 'soa-tighter'))
+SMALLEST_SHEET = 'soa-tightest'
+DUES_ROW = ' class="soa-dues"'   # monthly dues are highlighted whenever they are on the statement (office, 2026-11-30)
+
+
+def is_dues_line(label):
+    return label.startswith('Monthly dues')
 
 
 COPY_LABELS = ('Members copy', 'HOA copy')  # the office's own wording (Jema)
@@ -225,7 +264,9 @@ def _statement_copy(model, settings, copy_label):
     bill, detail = model['bill'], model['detail']
     period = bill['period']
     draft_banner = '<p class="soa-draft">DRAFT – not yet issued. Do not deliver.</p>' if model['is_draft'] else ''
-    contact = ' · '.join(part for part in (settings['association_address'], settings['association_contact']) if part)
+    # A long contact line breaks only at its slashes, never inside a phone number.
+    org_lines = ''.join('<p class="soa-org-line">' + ' / '.join(f'<span>{e(part)}</span>' for part in line.split(' / ')) + '</p>'
+                        for line in (settings['association_address'], settings['association_contact']) if line)
 
     bracket_rows = ''.join(
         f"<tr><td>{e(line['label'])}</td><td class=\"num\">{e(line['qty'] or '')}</td>"
@@ -236,14 +277,18 @@ def _statement_copy(model, settings, copy_label):
         f"<tr><td colspan=\"3\">{e(other_line_label(line))}</td><td class=\"num\">{ui.money(line['amount_cents'])}</td></tr>"
         for line in detail.get('other_lines', []))
     prior_rows = ''.join(
-        f'<tr><td>{e(label)}</td><td class="num">{ui.money(amount)}</td></tr>' for label, amount in model['prior_items']
+        f'<tr{DUES_ROW if is_dues_line(label) else ""}><td>{e(label)}</td><td class="num">{ui.money(amount)}</td></tr>'
+        for label, amount in model['prior_items']
     ) or '<tr><td>No unpaid balance from earlier statements.</td><td class="num">₱0.00</td></tr>'
     payment_rows = ''.join(
         f"<tr><td>{e(long_date(p['paid_on']))}</td><td>{e(p['receipt_type'])} {e(p['receipt_no'])}</td><td class=\"num\">{ui.money(p['amount_cents'])}</td></tr>"
         for p in model['payments']
-    ) or '<tr><td colspan="3">No payments received since the last statement.</td></tr>'
-    dues_label = f"Association dues ({detail['dues_months']} month{'s' if detail['dues_months'] != 1 else ''})"
-    dues_row = (f'<tr><td colspan="3">{e(dues_label)}</td><td class="num">{ui.money(bill["dues_cents"])}</td></tr>'
+    )
+    payments_table = ('<p class="soa-cap">Payments received since the last statement (already deducted above)</p>'
+                      f'<table class="soa-table"><tbody>{payment_rows}</tbody></table>' if payment_rows
+                      else '<p class="soa-cap soa-none">No payments received since the last statement.</p>')
+    dues_label = f"Monthly dues ({detail['dues_months']} month{'s' if detail['dues_months'] != 1 else ''})"
+    dues_row = (f'<tr{DUES_ROW}><td colspan="3">{e(dues_label)}</td><td class="num">{ui.money(bill["dues_cents"])}</td></tr>'
                 if detail['dues_months'] else '')
     loss = detail.get('system_loss')
     # Same line as the office's statement: "System Loss  16 cu.m. × 13.27".
@@ -251,33 +296,38 @@ def _statement_copy(model, settings, copy_label):
                 f'<td class="num">{ui.money(loss["amount_cents"])}</td></tr>' if loss else '')
     issued_on = long_date(bill['issued_on']) if bill['issued_on'] else '—'
     notes = statement_notes(detail, settings)
-    note_rows = ''.join(f'<p><strong>{e(title)}</strong> {e(text)}</p>' for title, text, shown in (
+    shown_notes = [(title, text) for title, text, shown in (
         ('Note.', notes['note'], bool(notes['note'])),
         ('System loss.', subsidy_note(loss, period), bool(loss and loss['subsidy_percent'])),
         ('Penalty.', penalty_note(settings), notes['penalty']),
         ('Disconnection notice.', settings['disconnection_note'], notes['disconnection']),
         ('How to pay.', settings['payment_instructions'], True),
-    ) if shown)
+    ) if shown]
+    note_texts = [f'{title} {text}' for title, text in shown_notes]
+    note_rows = ''.join(f'<p><strong>{e(title)}</strong> {e(text)}</p>' for title, text in shown_notes)
 
-    return f"""<section class="soa soa-copy" aria-label="{e(copy_label)}">
+    lines = (len(detail['lines']) + bool(loss) + bool(detail['dues_months']) + len(detail.get('other_lines', []))
+             + max(1, len(model['prior_items'])) + len(model['payments']) + 2 * model['is_draft']
+             + sum(1 + len(text) // NOTE_CHARACTERS_PER_LINE for text in note_texts))
+    size = next((css for most, css in SHEET_SIZES if lines <= most), SMALLEST_SHEET)
+    return f"""<section class="soa soa-copy {size}" aria-label="{e(copy_label)}">
 <p class="soa-copy-label">{e(copy_label)}</p>
 {draft_banner}
-<header class="soa-head">
-  <div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.jpg" alt="" width="72" height="72">
-    <div><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-line">{e(contact)}</p></div></div>
-  <div class="soa-title"><h1>Statement of Account</h1>
-    <dl class="soa-meta"><div><dt>Date issued</dt><dd>{e(issued_on)}</dd></div>
-    <div><dt>Due date</dt><dd>{e(long_date(bill['due_on']))}</dd></div></dl></div>
+<header class="soa-head soa-head-bill">
+  <img class="soa-logo" src="/assets/vistaverde-logo.png" alt="" width="72" height="72">
+  <div class="soa-org"><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-unit">{e(WATER_UNIT)}</p>{org_lines}
+  <h1>Statement of Account</h1>
+  <p class="soa-month">Billing for the month of {e(month_label(period))}</p></div>
 </header>
 <section class="soa-parties">
-  <dl class="soa-meta"><div><dt>Meter no.</dt><dd>{e(detail.get('meter_no') or '—')}</dd></div>
-  <div><dt>Name</dt><dd>{e(bill['name'])}</dd></div>
-  <div><dt>Address</dt><dd>{e(bill['address'])}</dd></div></dl>
-  <dl class="soa-meta"><div><dt>Billing month</dt><dd>{e(month_label(period))}</dd></div>
-  <div><dt>Period covered</dt><dd>{e(period_covered(period))}</dd></div></dl>
+  <dl class="soa-meta"><div><dt>Name</dt><dd>{e(bill['name'])}</dd></div>
+  <div><dt>Address</dt><dd>{e(bill['address'])}</dd></div>
+  <div><dt>Meter no.</dt><dd>{e(detail.get('meter_no') or '—')}</dd></div></dl>
+  <dl class="soa-meta"><div><dt>Date issued</dt><dd>{e(issued_on)}</dd></div>
+  <div><dt>Due date</dt><dd>{e(long_date(bill['due_on']))}</dd></div>
+  <div><dt>Period covered</dt><dd>{e(period_span(period))}</dd></div></dl>
 </section>
-<p class="soa-cap">Meter reading</p>
-<table class="soa-table">
+<table class="soa-table soa-reading">
   <thead><tr><th class="num">Previous reading</th><th class="num">Present reading</th><th class="num">Consumption</th></tr></thead>
   <tbody><tr><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(detail['usage'])} m³</td></tr></tbody>
 </table>
@@ -296,13 +346,17 @@ def _statement_copy(model, settings, copy_label):
   <tbody>{prior_rows}
   <tr class="soa-sub"><td>Total previous balance</td><td class="num">{ui.money(model['prior_cents'])}</td></tr></tbody>
 </table>
-<p class="soa-cap">Payments received since the last statement (already deducted above)</p>
-<table class="soa-table">
-  <tbody>{payment_rows}</tbody>
-</table>
+{payments_table}
 <p class="soa-total"><span>Total amount due</span><strong>{ui.money(model['amount_due_cents'])}</strong></p>
 <section class="soa-notes">{note_rows}</section>
 </section>"""
+
+
+def period_span(period):
+    """'Oct 12 – Nov 11, 2026': the reading period a water bill covers, as the office writes it on receipts and statements."""
+    start, end = day_in(add_months(period, -1), 12), day_in(period, 11)
+    first = start.strftime('%b %d') if start.year == end.year else start.strftime('%b %d, %Y')
+    return f"{first} – {end.strftime('%b %d, %Y')}"
 
 
 def system_loss_label(loss):
@@ -335,10 +389,12 @@ def render_docx(model, settings):
     if loss:
         charges.append(('System loss', f"{loss['m3']} m³ × {ui.money(loss['rate_cents'])}", ui.money(loss['amount_cents'])))
     if detail['dues_months']:
-        charges.append(('Association dues', f"{detail['dues_months']} month(s)", ui.money(bill['dues_cents'])))
+        charges.append(('Monthly dues', f"{detail['dues_months']} month(s)", ui.money(bill['dues_cents'])))
     charges += [(other_line_label(line), '', ui.money(line['amount_cents'])) for line in detail.get('other_lines', [])]
     values = {
         'association_name': settings['association_name'],
+        'water_unit': WATER_UNIT,
+        'billing_month': month_label(bill['period']).upper(),
         'association_address': settings['association_address'],
         'association_contact': settings['association_contact'],
         'account_name': f"{bill['name']} (account {bill['account_no']})",

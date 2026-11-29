@@ -35,7 +35,7 @@ def _getting_started(req, period):
     if req.user['role'] == 'admin':
         actions = ui.join([ui.button_link('/import', 'Import the Excel workbook', dot=True),
                            ui.button_link('/accounts/new', 'Add one homeowner by hand', kind='secondary')])
-        lead = 'Start by importing the Phase 1D Excel workbook. Homeowners, meter readings and old balances come in together.'
+        lead = 'Start by importing the monthly Excel workbooks, one phase at a time. Homeowners, meter readings and old balances come in together.'
         dots = {'import'}
     else:
         actions = ''
@@ -62,7 +62,7 @@ def current_step(counts):
 def _load_counts(c, period):
     return c.one(
         "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
-        '(SELECT COUNT(*) FROM readings WHERE period = ?) AS readings, '
+        "(SELECT COUNT(*) FROM readings WHERE period = ? AND flag <> 'taken back') AS readings, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
         "(SELECT COUNT(*) FROM bills WHERE status = 'draft') AS drafts",
         (period, period))

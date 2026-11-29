@@ -7,7 +7,7 @@ hostile page could sign a visitor in to an account of the attacker's choosing.
 import hmac
 import secrets
 
-from .. import UserError, auth, db, ui
+from .. import UserError, audit, auth, db, ui
 from ..http import (FLASH_COOKIE, PASSWORD_CHANGE_PATH, SESSION_COOKIE, HttpError, Redirect, Response,
                     route)
 
@@ -73,8 +73,12 @@ def login(req):
     with db.transaction() as c:
         if user is None:
             auth.record_failure(c, req.peer)
+            # Only a real username is kept: people type their password into the wrong box.
+            known = c.scalar('SELECT id FROM users WHERE username = ?', (username.strip().lower(),))
+            audit.log(c, None, 'auth.sign_in_failed', 'user', known or 'unknown', None, {'computer': req.peer})
         else:
             session_token, _ = auth.create_session(c, user['id'])
+            audit.log(c, user, 'auth.sign_in', 'user', user['id'], None, {'computer': req.peer})
     if user is None:
         return _public_page(req, 'Sign in', _login_body(token, SIGN_IN_FAILED), token, status=403)
     response = Response.redirect('/')
@@ -86,6 +90,7 @@ def login(req):
 def logout(req):
     with db.transaction() as c:
         auth.destroy_session(c, req.cookies.get(SESSION_COOKIE, ''))
+        audit.log(c, req.user, 'auth.sign_out', 'user', req.user['id'], None, {'computer': req.peer})
     response = Response.redirect('/login')
     response.clear_cookie(SESSION_COOKIE)
     response.clear_cookie(FLASH_COOKIE)

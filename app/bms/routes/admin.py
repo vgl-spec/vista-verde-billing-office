@@ -5,12 +5,14 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import zipfile
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import quote
 
-from .. import UserError, alerts, audit, auth, billing, db, editing, exports, receipts, statements, sync, ui
+from .. import UserError, alerts, audit, auth, billing, copies, db, editing, exports, receipts, statements, sync, ui
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, _is_uuid, route
 from ..money import format_pesos, format_reading, parse_pesos
 from ..statements import SETTING_DEFAULTS
@@ -37,6 +39,7 @@ RATE_PLAN_FIELDS = tuple(
 AFTER_PATTERN = re.compile(r'\d{1,18}')
 SYNC_FAILURE_PREFIX = 'sync:'
 BACKUP_ACTION = 'POST /admin/backup'
+EXCEL_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 NODE_ACTION = 'POST /admin/sync/nodes'
 
 
@@ -98,7 +101,7 @@ def _settings_text(values):
 
 
 SETTINGS_LABELS = {**{key: label for key, label, _, _ in TEXT_SETTINGS}, **dict(DAY_FIELDS),
-                   'dues': 'Association dues per month', 'penalty_rate_percent': 'Penalty rate',
+                   'dues': 'Monthly dues (per month)', 'penalty_rate_percent': 'Penalty rate',
                    'show_penalty_note': 'Print the penalty note', 'show_disconnection_note': 'Print the disconnection notice',
                    'dues_on_water_bill': 'Add monthly dues to the water bill', 'maynilad_rate_per_m3': 'Maynilad bulk water rate',
                    'disconnect_after_months': 'Months unpaid before disconnection', 'policy_confirmed': 'Billing rules confirmed'}
@@ -127,7 +130,7 @@ def settings_page(req):
     fields = ui.join([
         *[ui.field(label, key, type='textarea' if multiline else 'text', value=values[key], required=False)
           for key, label, _, multiline in TEXT_SETTINGS[:3]],
-        ui.field('Association dues per month', 'dues', value=format_pesos(int(values['dues_cents'])), attrs='inputmode="decimal"'),
+        ui.field('Monthly dues (per month)', 'dues', value=format_pesos(int(values['dues_cents'])), attrs='inputmode="decimal"'),
         ui.field('Penalty rate (% per month)', 'penalty_rate_percent', value=values['penalty_rate_percent'], attrs='inputmode="numeric"'),
         ui.checkbox('Print the penalty note on statements', 'show_penalty_note', checked=bool(values['show_penalty_note']),
                     hint='The usual choice for every new bill. Each draft bill can still tick or untick it.'),
@@ -147,12 +150,13 @@ def settings_page(req):
         banner = editing.lock_banner(holder, *SETTINGS_LOCK, can_take_over=True, csrf=req.user['csrf'], back='/admin')
         body = status + banner + ui.raw('<fieldset class="locked-fields" disabled>') + fields + ui.raw('</fieldset>')
         return _page(req, 'Settings', body, 'settings', 'Office details and billing rules.')
-    fields = ui.join([fields, editing.version_fields(version, _settings_text(values)), editing.lock_marker(*SETTINGS_LOCK)])
+    fields = ui.join([fields, editing.version_fields(version, _settings_text(values)), editing.lock_marker(*SETTINGS_LOCK),
+                      ui.reason('Why are the settings being changed?')])
     body = status + ui.form('/admin/settings', req.user['csrf'], fields, 'Save settings')
     return _page(req, 'Settings', body, 'settings', 'Office details and billing rules.')
 
 
-@route('POST', '/admin/settings', roles=ADMIN)
+@route('POST', '/admin/settings', roles=ADMIN, reason=True)
 def save_settings(req, c):
     current = _settings(c)
     other = editing.holder_other_than(c, *SETTINGS_LOCK, req.user)
@@ -172,7 +176,7 @@ def save_settings(req, c):
                 version=_settings_version(c), who=who, when=when, cancel='/admin'), active='admin')
     editing.release(c, *SETTINGS_LOCK, req.user)
     new = {key: req.text(key, label, limit=limit, required=False, multiline=multiline) for key, label, limit, multiline in TEXT_SETTINGS}
-    new['dues_cents'] = req.pesos('dues', 'Association dues')
+    new['dues_cents'] = req.pesos('dues', 'Monthly dues')
     new['penalty_rate_percent'] = _whole(req, 'penalty_rate_percent', 'Penalty rate', 0, 100)
     for key in ('show_penalty_note', 'show_disconnection_note', 'dues_on_water_bill'):
         new[key] = req.checkbox(key)
@@ -226,7 +230,7 @@ def receipt_printing_page(req):
     for key in receipts.FORMS:
         form = receipts.FORMS[key]
         fields = ui.join([ui.field(label, name, value=f'{values[key][name]:g}', attrs='inputmode="decimal"')
-                          for name, label, _, _ in receipts.CALIBRATION_FIELDS])
+                          for name, label, _, _ in receipts.CALIBRATION_FIELDS] + [ui.reason('Why is it being adjusted?')])
         test = ui.button_link(f'/admin/receipts/{key}/test', 'Print a test page', kind='secondary')
         sections.append(ui.raw(f'<section class="section" id="{key}">') + ui.section(
             form.name, ui.form(f'/admin/receipts/{key}', req.user['csrf'], fields, 'Save', secondary=test),
@@ -237,7 +241,7 @@ def receipt_printing_page(req):
     return _page(req, 'Receipt printing', ui.join(sections), 'receipts', lead)
 
 
-@route('POST', '/admin/receipts/{type}', roles=ADMIN)
+@route('POST', '/admin/receipts/{type}', roles=ADMIN, reason=True)
 def save_receipt_printing(req, c):
     form_key = req.params['type']
     if form_key not in receipts.FORMS:
@@ -249,7 +253,9 @@ def save_receipt_printing(req, c):
         if not NUMBER_PATTERN.fullmatch(text) or not low <= float(text) <= high:
             raise UserError(f'{label} must be a number from {low} to {high}.')
         new[name] = float(text)
-    billing.set_setting(c, f'receipt_form_{form_key}', new, req.user)   # a repeat press stores the same values
+    if new == before:   # a repeat press stores nothing new
+        return Redirect(f'/admin/receipts#{form_key}', ('info', 'Nothing was changed.'))
+    billing.set_setting(c, f'receipt_form_{form_key}', new, req.user)
     audit.log(c, req.user, 'settings.receipt_form', 'setting', f'receipt_form_{form_key}', before, new)
     return Redirect(f'/admin/receipts#{form_key}', ('success', 'Saved. Print a test page to check.'))
 
@@ -281,6 +287,7 @@ def users_page(req):
         ui.select('Role', 'role', ROLE_OPTIONS, value='staff'),
         ui.field('Temporary password', 'password', type='password', hint=f'At least {auth.PASSWORD_MIN_LENGTH} characters. They must change it when they first sign in.',
                  attrs='autocomplete="new-password"'),
+        ui.reason('Why is this person being added?'),
     ])
     body = ui.join([
         ui.section('People who can sign in', ui.table(['Username', 'Name', 'Role', 'Status', 'Password'], rows)),
@@ -289,7 +296,7 @@ def users_page(req):
     return _page(req, 'Users', body, 'users')
 
 
-@route('POST', '/admin/users/new', roles=ADMIN)
+@route('POST', '/admin/users/new', roles=ADMIN, reason=True)
 def create_user(req, c):
     role = req.choice('role', [value for value, _ in ROLE_OPTIONS], 'role')
     user_id = auth.create_user(c, req.form.get('username', ''), req.text('display_name', 'Full name', limit=80, required=False),
@@ -300,58 +307,69 @@ def create_user(req, c):
 @route('GET', '/admin/users/{id}', roles=ADMIN)
 def user_page(req):
     with db.connect() as c:
-        user = _load_user(c, req.params['id'])
+        user = load_user(c, req.params['id'])
     base = f"/admin/users/{user['id']}"
     toggle_label = 'Turn off this account' if user['active'] else 'Turn this account back on'
     body = ui.join([
         ui.facts([('Username', user['username']), ('Name', user['display_name']), ('Role', dict(ROLE_OPTIONS)[user['role']]),
                   ('Status', 'Active' if user['active'] else 'Turned off')]),
-        ui.section('Change role', ui.form(f'{base}/role', req.user['csrf'], ui.select('Role', 'role', ROLE_OPTIONS, value=user['role']), 'Save role')),
-        ui.section('Reset password', ui.form(f'{base}/reset', req.user['csrf'], ui.field(
+        ui.section('Change role', ui.form(f'{base}/role', req.user['csrf'], ui.join([
+            ui.select('Role', 'role', ROLE_OPTIONS, value=user['role']), ui.reason('Why is the role being changed?')]), 'Save role')),
+        ui.section('Reset password', ui.form(f'{base}/reset', req.user['csrf'], ui.join([ui.field(
             'New temporary password', 'password', type='password', hint=f'At least {auth.PASSWORD_MIN_LENGTH} characters. They must change it at their next sign in.',
-            attrs='autocomplete="new-password"'), 'Reset password')),
-        ui.section(toggle_label, ui.form(f'{base}/active', req.user['csrf'], '', toggle_label, danger=bool(user['active']),
+            attrs='autocomplete="new-password"'), ui.reason('Why is it being reset?')]), 'Reset password')),
+        ui.section(toggle_label, ui.form(f'{base}/active', req.user['csrf'], ui.reason(), toggle_label, danger=bool(user['active']),
                                         confirm='Yes, turn it off' if user['active'] else '')),
     ])
     name = user['display_name'] or user['username']
     crumbs = [('Admin', '/admin'), ('Users', '/admin/users'), name]
-    heading = ui.heading(name, actions=ui.button_link('/admin/users', 'All users', kind='secondary'), crumbs=crumbs)
+    heading = ui.heading(name, crumbs=crumbs, actions=ui.join([
+        ui.button_link(f"/activity?person={user['id']}", 'What they did', kind='secondary'),
+        ui.button_link(f"/activity?record=user:{user['id']}", 'Account history', kind='secondary'),
+        ui.button_link('/admin/users', 'All users', kind='secondary')]))
     return req.page(user['username'], ui.join([heading, body]), active='admin')
 
 
-@route('POST', '/admin/users/{id}/role', roles=ADMIN)
+@route('POST', '/admin/users/{id}/role', roles=ADMIN, reason=True)
 def change_role(req, c):
-    user = _load_user(c, req.params['id'])
+    user = load_user(c, req.params['id'])
     role = req.choice('role', [value for value, _ in ROLE_OPTIONS], 'role')
     target = f"/admin/users/{user['id']}"
     if role == user['role']:
         return Redirect(target, ('info', 'Nothing was changed.'))
-    if user['role'] == 'admin':
-        _require_another_admin(c, user['id'])
-    c.execute('UPDATE users SET role = ? WHERE id = ?', (role, user['id']))
-    audit.log(c, req.user, 'user.role', 'user', user['id'], {'role': user['role']}, {'role': role})
+    set_role(c, req.user, user, role)
     return Redirect(target, ('success', 'Role changed.'))
 
 
-@route('POST', '/admin/users/{id}/active', roles=ADMIN)
+@route('POST', '/admin/users/{id}/active', roles=ADMIN, reason=True)
 def toggle_active(req, c):
-    user = _load_user(c, req.params['id'])
+    user = load_user(c, req.params['id'])
     target = f"/admin/users/{user['id']}"
-    if user['active']:
-        if user['role'] == 'admin':
-            _require_another_admin(c, user['id'])
-        c.execute('UPDATE users SET active = 0 WHERE id = ? AND active = 1', (user['id'],))
+    set_active(c, req.user, user, not user['active'])
+    return Redirect(target, ('success', 'Account turned off. That person is signed out everywhere.' if user['active']
+                             else 'Account turned back on.'))
+
+
+def set_role(c, actor, user, role, *, reason='', reverts_id=None):
+    if user['role'] == 'admin':
+        _require_another_admin(c, user['id'])
+    c.execute('UPDATE users SET role = ? WHERE id = ?', (role, user['id']))
+    audit.log(c, actor, 'user.role', 'user', user['id'], {'role': user['role']}, {'role': role}, reason=reason, reverts_id=reverts_id)
+
+
+def set_active(c, actor, user, active, *, reason='', reverts_id=None):
+    if not active and user['role'] == 'admin':
+        _require_another_admin(c, user['id'])
+    c.execute('UPDATE users SET active = ? WHERE id = ?', (int(active), user['id']))
+    if not active:
         auth.destroy_user_sessions(c, user['id'])
-        audit.log(c, req.user, 'user.deactivate', 'user', user['id'])
-        return Redirect(target, ('success', 'Account turned off. That person is signed out everywhere.'))
-    c.execute('UPDATE users SET active = 1 WHERE id = ? AND active = 0', (user['id'],))
-    audit.log(c, req.user, 'user.activate', 'user', user['id'])
-    return Redirect(target, ('success', 'Account turned back on.'))
+    audit.log(c, actor, 'user.activate' if active else 'user.deactivate', 'user', user['id'], {'active': not active}, {'active': active},
+              reason=reason, reverts_id=reverts_id)
 
 
-@route('POST', '/admin/users/{id}/reset', roles=ADMIN)
+@route('POST', '/admin/users/{id}/reset', roles=ADMIN, reason=True)
 def reset_password(req, c):
-    user = _load_user(c, req.params['id'])
+    user = load_user(c, req.params['id'])
     auth.set_password(c, user['id'], req.form.get('password', ''), actor=req.user)
     auth.require_password_change(c, user['id'], req.user)
     return Redirect(f"/admin/users/{user['id']}", ('success', 'Password reset. They must choose a new one when they sign in.'))
@@ -366,7 +384,7 @@ def _require_another_admin(c, user_id):
         raise UserError('This is the last administrator. Make someone else an administrator first.')
 
 
-def _load_user(c, user_id):
+def load_user(c, user_id):
     user = c.one('SELECT id, username, display_name, role, active, must_change_password FROM users WHERE id = ?', (user_id,))
     if user is None:
         raise NotFound('That user was not found.')
@@ -447,8 +465,8 @@ def create_rates(req, c):
     plan_id = c.insert('rate_plans', {'label': label, 'config': json.dumps(config, sort_keys=True), 'effective_from': effective_from,
                                       'note': note, 'created_at': db.now(), 'created_by': req.user['id']})
     audit.log(c, req.user, 'rate_plan.create', 'rate_plan', plan_id, None,
-              {'label': label, 'effective_from': effective_from, 'note': note, 'config': config})
-    return Redirect('/admin/rates', ('success', f'New rates saved. They apply from {effective_from}.'))
+              {'label': label, 'effective_from': effective_from, 'config': config}, reason=note)
+    return Redirect('/admin/rates', ('success', f'New rates saved. They apply from {statements.long_date(effective_from)}.'))
 
 
 def _cents_text(cents):
@@ -492,12 +510,13 @@ def maynilad_page(req):
                  hint='For example 21,692'),
         ui.field('HOA subsidy (% of system loss the HOA pays)', 'subsidy_percent', value=figures.get('subsidy_percent', 0),
                  attrs='inputmode="numeric"', hint='0 if homeowners pay all of it. June 2026 was 50.'),
+        ui.reason('Where are these figures from?', hint='Required. For example: Maynilad bill received November 20.'),
     ])
     pick = ui.join([ui.raw('<form class="form filters" method="get" action="/admin/maynilad">'),
                     ui.field('Billing month', 'period', type='month', value=period),
                     ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
     history = [[statements.month_label(row['key'][len(billing.BULK_KEY_PREFIX):]),
-                *_rate_cells(billing.bulk_rates(json.loads(row['value'])))] for row in saved]
+                *_rate_cells(billing.bulk_rates(json.loads(row['value'])))] for row in saved if json.loads(row['value'])]
     body = ui.join([
         ui.notice('From the Maynilad bill each month. The system works out the rate per m³ the way the office does: '
                   'total bill ÷ cubic metres, and system loss amount ÷ its cubic metres.'),
@@ -510,7 +529,7 @@ def maynilad_page(req):
     return _page(req, 'Maynilad bill and system loss', body, 'maynilad')
 
 
-@route('POST', '/admin/maynilad', roles=ADMIN)
+@route('POST', '/admin/maynilad', roles=ADMIN, reason=True)
 def save_maynilad(req, c):
     period = req.period('period')
     figures = {
@@ -525,18 +544,24 @@ def save_maynilad(req, c):
     if figures['maynilad_bill_cents'] <= 0:
         raise UserError('The Maynilad bill must be more than zero.')
     before = billing.get_bulk_water(c, period)
-    billing.set_setting(c, billing.bulk_key(period), figures, req.user)
-    audit.log(c, req.user, 'maynilad.save', 'settings', billing.bulk_key(period), before, figures)
-    # Drafts follow the new rate; refresh_draft is draft-only, so issued bills are never touched.
-    drafts = [row['id'] for row in c.all("SELECT id FROM bills WHERE period = ? AND status = 'draft'", (period,))]
-    if drafts:
-        plan, settings = cycle._plan_for(c, period), statements.office_settings(c)
-        for bill_id in drafts:
-            cycle.refresh_draft(c, bill_id, plan, settings)
+    drafts = set_bulk_water(c, req.user, period, before, figures)
     rates = billing.bulk_rates(figures)
     return Redirect(f'/admin/maynilad?period={period}', ('success', (
         f'Saved. Maynilad rate ₱{rates.maynilad_rate}, system loss ₱{rates.loss_rate}, charged ₱{rates.charged_loss_rate} per m³. '
-        f'{len(drafts)} draft bill{"s" if len(drafts) != 1 else ""} updated.')))
+        f'{drafts} draft bill{"s" if drafts != 1 else ""} updated.')))
+
+
+def set_bulk_water(c, user, period, before, figures, *, reason='', reverts_id=None):
+    """Save (or, with None, take away) a month's Maynilad figures and recalculate its drafts; how many drafts there are."""
+    billing.set_setting(c, billing.bulk_key(period), figures, user)
+    audit.log(c, user, 'maynilad.save', 'settings', billing.bulk_key(period), before, figures, reason=reason, reverts_id=reverts_id)
+    # Drafts follow the new rate; refresh_draft is draft-only, so issued bills are never touched.
+    drafts = [row['id'] for row in c.all("SELECT id FROM bills WHERE period = ? AND status = 'draft'", (period,))]
+    if drafts:
+        plan, settings = cycle.plan_for(c, period), statements.office_settings(c)
+        for bill_id in drafts:
+            cycle.refresh_draft(c, bill_id, plan, settings)
+    return len(drafts)
 
 
 def _money_text(cents):
@@ -555,19 +580,88 @@ def backup_page(req):
         body = ui.notice('This server keeps its records in the online database, which makes its own daily backups. '
                          'Download a copy from the database provider\'s dashboard.')
         return _page(req, 'Backup', body, 'backup')
+    folder = req.app.config.db_path.parent
     with db.connect() as c:
         last = c.one("SELECT at FROM audit_log WHERE action = 'backup.download' ORDER BY at DESC LIMIT 1")
     lead = f"Last backup downloaded on {db.office_day(last['at'])}." if last else 'No backup has been downloaded yet.'
     body = ui.join([
-        ui.notice('The backup file holds every homeowner\'s records. Keep it on a USB drive locked in the office, never in email or chat.', 'warn'),
+        ui.notice('These files hold every homeowner\'s records. Keep them on the main computer or a USB drive locked in the office, never in email or chat.', 'warn'),
+        _copies_section(req, folder),
+        _excel_section(folder),
+        _backups_section(folder),
         ui.section('Full backup (to restore the system)', ui.form('/admin/backup', req.user['csrf'], '', 'Download backup'),
-                   lead='One file with everything. The server also keeps a copy of its own every time it starts '
-                        '(newest 30, in app\\data\\backups on the server computer).'),
+                   lead='One file with everything, saved on the computer you are using now.'),
         ui.section('All lists as Excel files', ui.form('/admin/backup/lists', req.user['csrf'], '', 'Download all lists'),
                    lead='A zip with homeowners, readings and bills of every month, payments, unpaid balances and collections, '
                         'to open in Excel or hand over to the next board.'),
     ])
     return _page(req, 'Backup', body, 'backup', lead)
+
+
+def _copies_section(req, folder):
+    saved_at, second = copies.last_saved(folder), copies.second_folder(folder)
+    facts = ui.facts([
+        ('Last saved', db.office_minute(saved_at) or 'Not yet'),
+        ('Saved by itself', 'Every day at 5 PM while the server is on (a day that was missed is saved at the next start)'),
+        ('Excel folder on the main computer', ui.copyable(str(folder / copies.EXCEL))),
+        ('Backup folder on the main computer', ui.copyable(str(folder / copies.BACKUPS))),
+        ('Second copy', str(second) if second else 'None. Ask the developer to add a USB drive or another folder.'),
+    ])
+    return ui.section('Copies on the main computer', ui.join([
+        facts, ui.form('/admin/backup/copies', req.user['csrf'], '', 'Save copies now')]),
+        lead='The whole database and one Excel workbook per phase, in the same layout as the office workbooks.')
+
+
+def _excel_section(folder):
+    rows = [[statements.month_label(month[:7]), _link(f'/admin/backup/excel/{quote(month)}/{quote(name)}', name), f'{size / 1024:,.0f} KB', db.office_minute(saved)]
+            for month, name, size, saved in copies.excel_files(folder)]
+    return ui.section('Excel workbooks saved there', ui.table(['Month', 'Workbook', 'Size', 'Saved'], rows, empty='None yet. Press "Save copies now".'),
+                      lead='Press a name to download it. Each can be opened in Excel and read back with Import Excel.')
+
+
+def _backups_section(folder):
+    rows = [[name, f'{size / 1024 / 1024:,.1f} MB', db.office_minute(saved)] for name, size, saved in copies.backup_files(folder)]
+    return ui.section('Backups saved there', ui.table(['Backup', 'Size', 'Saved'], rows, empty='None yet.'),
+                      lead='The last copy of each of the newest 30 days is kept. To go back to one, double-click RESTORE BACKUP.bat on the main computer.')
+
+
+@route('POST', '/admin/backup/copies', roles=ADMIN, raw=True)
+def save_copies(req):
+    """Same as the daily run. A repeated press finds its key used and changes nothing."""
+    _only_on_the_main_computer(req)
+    key = _form_key(req)
+    with db.transaction() as c:
+        if not _claim_key(c, key, req.user, 'POST /admin/backup/copies'):
+            return Response.redirect('/admin/backup', ('info', 'The copies were already saved.'))
+    try:
+        saved, blocked = copies.run_daily(req.app.config.db_path)
+    except (OSError, sqlite3.Error) as problem:
+        print(f'ERROR copies {type(problem).__name__}', file=sys.stderr, flush=True)
+        return Response.redirect('/admin/backup', ('danger', "The copies could not be saved. Check this computer's free disk space, "
+                                                   'then press the button again. The records themselves are fine.'))
+    with db.transaction() as c:
+        audit.log(c, req.user, 'backup.copies', 'database', 'copies', None, {'files': len(saved)})
+        alerts.resolve_alert(c, 'copy_failed', copies.ALERT_KEY, req.user)
+    if blocked:
+        return Response.redirect('/admin/backup', ('warn', f"Excel workbooks saved: {len(saved)}. Not saved (open in Excel, or the drive is missing): "
+                                                  f"{', '.join(blocked)}. Close them and press the button again."))
+    return Response.redirect('/admin/backup', ('success', f'The backup and the Excel workbooks ({len(saved)}) are saved on the main computer.'))
+
+
+@route('GET', '/admin/backup/excel/{month}/{name}', roles=ADMIN)
+def download_excel_copy(req):
+    _only_on_the_main_computer(req)
+    path = copies.find_excel(req.app.config.db_path.parent, req.params['month'], req.params['name'])
+    if path is None:
+        raise NotFound()
+    with db.transaction() as c:
+        audit.log(c, req.user, 'backup.excel', 'database', 'copies', None, {'filename': path.name})
+    return Response.download(path.read_bytes(), EXCEL_TYPE, path.name)
+
+
+def _only_on_the_main_computer(req):
+    if req.app.config.uses_postgres or req.app.config.mode != 'lan':
+        raise HttpError(400, 'The online server keeps no copies of its own. Use the office\'s main computer.')
 
 
 @route('POST', '/admin/backup/lists', roles=ADMIN, raw=True)
@@ -678,11 +772,11 @@ def _sync_status(state, consent_name):
 
 def _consent_section(req, state, problems):
     if state['enabled']:
-        return ui.section('Switch sync off', ui.form('/admin/sync/disable', req.user['csrf'], '', 'Switch sync off', danger=True,
+        return ui.section('Switch sync off', ui.form('/admin/sync/disable', req.user['csrf'], ui.reason(), 'Switch sync off', danger=True,
                                                      confirm='Yes, switch sync off'))
     notes = ui.join([ui.notice(problem, 'warn') for problem in problems])
     fields = ui.select('Has the HOA board agreed, in writing, to keep homeowners\' records on the online server (Data Privacy Act)?',
-                       'consent', YES_NO, value='no')
+                       'consent', YES_NO, value='no') + ui.reason()
     return ui.section('Switch sync on', notes + ui.form('/admin/sync/enable', req.user['csrf'], fields, 'Switch sync on'),
                       lead='Sync copies resident records to the online server. It stays off until the HOA agrees.')
 
@@ -695,6 +789,7 @@ def _hub_section(req, state):
         ui.field('Sync key', 'hub_token', type='password', required=not state['has_token'],
                  hint='Shown once on the online server when this office was added.' + (' A key is saved; leave empty to keep it.' if state['has_token'] else ''),
                  attrs='autocomplete="off"'),
+        ui.reason(),
     ])
     return ui.section('Connect to the online server', ui.form('/admin/sync/hub', req.user['csrf'], fields, 'Save connection'))
 
@@ -703,26 +798,26 @@ def _nodes_section(req, nodes):
     rows = []
     for node in nodes:
         action = ui.pill('Removed', 'neutral') if node['revoked_at'] else ui.form(
-            f"/admin/sync/nodes/{node['node_id']}/revoke", req.user['csrf'], '', 'Remove', danger=True, confirm='Yes, remove')
+            f"/admin/sync/nodes/{node['node_id']}/revoke", req.user['csrf'], ui.reason(), 'Remove', danger=True, confirm='Yes, remove')
         rows.append([node['name'], db.office_day(node['created_at']), db.office_minute(node['last_seen']) or 'never', action])
     form = ui.form('/admin/sync/nodes', req.user['csrf'], ui.field('Office computer name', 'name', hint='For example: Phase 1D office'), 'Add office computer')
     return ui.section('Office computers that sync here', ui.table(['Name', 'Added', 'Last contact', ''], rows, empty='No office computers yet.') + form)
 
 
-@route('POST', '/admin/sync/enable', roles=ADMIN)
+@route('POST', '/admin/sync/enable', roles=ADMIN, reason=True)
 def enable_sync(req, c):
     consent = req.choice('consent', [value for value, _ in YES_NO], 'answer') == 'yes'
     changed = sync.enable(c, req.user, consent)
     return Redirect('/admin/sync', ('success', 'Sync is on.') if changed else ('info', 'Sync was already on.'))
 
 
-@route('POST', '/admin/sync/disable', roles=ADMIN)
+@route('POST', '/admin/sync/disable', roles=ADMIN, reason=True)
 def disable_sync(req, c):
     changed = sync.disable(c, req.user)
     return Redirect('/admin/sync', ('success', 'Sync is off.') if changed else ('info', 'Sync was already off.'))
 
 
-@route('POST', '/admin/sync/hub', roles=ADMIN)
+@route('POST', '/admin/sync/hub', roles=ADMIN, reason=True)
 def save_hub(req, c):
     if req.app.config.sync_url:
         raise UserError('The online server is set in this computer\'s start-up settings.')
@@ -757,7 +852,7 @@ def add_node(req):
                                                      ui.button_link('/admin/sync', 'Back to Sync')]), active='admin')
 
 
-@route('POST', '/admin/sync/nodes/{id}/revoke', roles=ADMIN)
+@route('POST', '/admin/sync/nodes/{id}/revoke', roles=ADMIN, reason=True)
 def revoke_node(req, c):
     changed = sync.revoke_node(c, req.params['id'], req.user)
     return Redirect('/admin/sync', ('success', 'Office computer removed. Its key no longer works.') if changed else ('info', 'Already removed.'))
@@ -774,18 +869,18 @@ def conflicts_page(req):
     sections = []
     for item, mine, theirs in items:
         base = f"/admin/sync/conflicts/{item['id']}"
-        forms = [ui.form(base, req.user['csrf'], ui.raw('<input type="hidden" name="choice" value="keep_mine">'), 'Keep this office\'s record', secondary=''),
-                 ui.form(base, req.user['csrf'], ui.raw('<input type="hidden" name="choice" value="keep_theirs">'), 'Keep the other office\'s record')]
+        forms = [ui.form(base, req.user['csrf'], ui.raw('<input type="hidden" name="choice" value="keep_mine">') + ui.reason(), 'Keep this office\'s record', secondary=''),
+                 ui.form(base, req.user['csrf'], ui.raw('<input type="hidden" name="choice" value="keep_theirs">') + ui.reason(), 'Keep the other office\'s record')]
         if item['tbl'] == 'payments':
             forms.append(ui.form(base, req.user['csrf'], ui.raw('<input type="hidden" name="choice" value="keep_both">')
-                                 + ui.field('New receipt number for the other office\'s payment', 'new_receipt'), 'Keep both'))
+                                 + ui.field('New receipt number for the other office\'s payment', 'new_receipt') + ui.reason(), 'Keep both'))
         table = ui.table(['', 'This office', 'Other office'], [[label, mine.get(label, '—'), theirs.get(label, '—')] for label in theirs])
         sections.append(ui.section(sync.CONFLICT_LABELS.get(item['reason'], 'Two offices disagree.'), table + ui.join(forms)))
     return _page(req, 'Sync conflicts', ui.join(sections), 'sync', 'Choose which record is right. The other offices follow your choice.',
                  parent=('Sync', '/admin/sync'))
 
 
-@route('POST', '/admin/sync/conflicts/{id}', roles=ADMIN)
+@route('POST', '/admin/sync/conflicts/{id}', roles=ADMIN, reason=True)
 def resolve_conflict(req, c):
     choice = req.choice('choice', sync.RESOLUTIONS, 'decision')
     sync.resolve(c, req.params['id'], choice, req.user, req.form.get('new_receipt', ''))

@@ -19,6 +19,9 @@ MINIMUM_LABELS = ('0–5 m³', '6–10 m³')
 MINIMUM_CEILINGS = (Decimal(5), Decimal(10))
 STEP_WIDTH = Decimal(10)
 STEP_LABELS = ('11–20 m³', '21–30 m³', '31–40 m³', '41–50 m³', '51–60 m³', '61–70 m³', '71 m³ and above')
+# A reading taken back keeps its row (synced rows are never deleted) and is left out of every calculation and list.
+TAKEN_BACK = 'taken back'
+READ = f"r.flag <> '{TAKEN_BACK}'"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 
 

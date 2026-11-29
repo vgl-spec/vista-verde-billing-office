@@ -1,7 +1,5 @@
-"""Cashier, payment list, voids, bill cancellation and the audit trail."""
-import json
+"""Cashier, payment list, voids (and bringing a voided payment back) and bill cancellation."""
 import math
-import re
 from datetime import date
 from urllib.parse import urlencode
 
@@ -16,9 +14,10 @@ from .signatures import signature_url
 CASHIER_ROLES = ('admin', 'staff', 'cashier')
 ADMIN_ONLY = ('admin',)
 METHODS = receipts.METHOD_LABELS
+# What the cashier can choose now. "Other" was dropped (office, 2026-11-26); older payments still show it.
+OFFERED_METHODS = {key: label for key, label in METHODS.items() if key != 'other'}
 SEARCH_RESULTS = 20
 PAGE_SIZE = 50
-AUDIT_PAGE_SIZE = 50
 MAX_RECEIPT_LENGTH = 30
 CASHIER_CRUMB = ('Cashier', '/payments/cashier')
 PAYMENTS_CRUMB = ('Payments', '/payments')
@@ -38,8 +37,6 @@ PAYMENT_SORT_COLUMNS = {0: 'date', 1: 'receipt', 2: 'name', 3: 'account', 5: 'me
 PAYMENT_ORDER = {'date': 'p.paid_on', 'receipt': 'p.receipt_no', 'name': 'LOWER(a.name)', 'account': 'a.account_no',
                  'method': 'p.method', 'amount': 'p.amount_cents', 'status': 'p.status'}
 PAYMENT_STATUS = {'all': 'Posted and voided', 'posted': 'Posted', 'voided': 'Voided'}
-AUDIT_SORT_COLUMNS = {0: 'when', 1: 'who', 2: 'what', 3: 'record'}
-AUDIT_ORDER = {'when': 'l.at', 'who': "LOWER(COALESCE(u.display_name, ''))", 'what': 'l.action', 'record': 'l.entity'}
 
 
 # --- cashier ---------------------------------------------------------------------------------------
@@ -110,7 +107,8 @@ def _account_card(req, c, account, tab):
         _purpose_fields(tab, owed[tab], aging, entries, int(settings['dues_cents']), period, paid_through),
         _receipt_fields(tab),
         ui.field('Date paid', 'paid_on', type='date', value=db.today()),
-        ui.select('How was it paid?', 'method', list(METHODS.items()), value='cash'),
+        ui.select('How was it paid?', 'method', list(OFFERED_METHODS.items()), value='cash'),
+        ui.remarks(),
     ])
     open_charges = [ch for ch in aging.open_charges if ch.purpose == tab]
     open_rows = [[statements.describe_open_charge(ch), ui.money(ch.open_cents)] for ch in open_charges]
@@ -229,7 +227,7 @@ def record_payment(req, c):
     paid_on = req.date('paid_on', 'Date paid')
     if paid_on > db.today():
         raise UserError('The date paid cannot be in the future.')
-    method = req.choice('method', METHODS, 'payment method')
+    method = req.choice('method', OFFERED_METHODS, 'payment method')
 
     amount_cents, months, misc_details = 0, 0, ''
     if purpose == 'bill':
@@ -279,7 +277,7 @@ def record_payment(req, c):
                 payment_id=payment_id, posted_on=paid_on, applies_to=purpose)
     audit.log(c, req.user, 'payment.record', 'payment', payment_id, None,
               {'receipt_type': receipt_type, 'receipt_no': receipt_no, 'amount_cents': amount_cents, 'account_id': account['id'],
-               'method': method, 'purpose': purpose, 'dues_months': dues_months})
+               'paid_on': paid_on, 'method': method, 'purpose': purpose, 'for': label, 'dues_months': dues_months})
     return Redirect(f'/payments/{payment_id}/done', ('success', f"Payment of {ui.money(amount_cents)} saved for {account['name']}."))
 
 
@@ -438,7 +436,7 @@ def payment_list(req):
     exports = ui.join([ui.button_link('/exports/payments?' + urlencode({**query, 'format': fmt}), label, kind='secondary')
                        for fmt, label in (('xlsx', 'Download Excel'), ('csv', 'Download CSV'))])
     actions = ui.join([ui.button_link('/payments/cashier', 'Record a payment'), exports]
-                      + ([ui.button_link('/payments/audit', 'Audit trail', kind='secondary')] if req.user['role'] == 'admin' else []))
+                      + ([ui.button_link('/activity?group=payments', 'Activity log', kind='secondary')] if req.user['role'] == 'admin' else []))
     body = ui.join([
         ui.heading('Payments', f"{statements.long_date(start)} to {statements.long_date(end)}", actions=actions,
                    crumbs=[CASHIER_CRUMB, 'Payments']),
@@ -466,7 +464,7 @@ def _paid_for(c, payment_ids):
 @route('GET', '/payments/{id}', roles=CASHIER_ROLES)
 def payment_detail(req):
     with db.connect() as c:
-        payment = _load_payment(c, req.params['id'])
+        payment = load_payment(c, req.params['id'])
     status = ui.pill('Voided', 'neutral') if payment['status'] == 'voided' else ui.pill('Posted', 'success')
     facts = [('Homeowner', f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']}"),
@@ -478,132 +476,122 @@ def payment_detail(req):
     actions = [ui.button_link(f"/accounts/{payment['account_id']}", 'Open homeowner', kind='secondary')]
     if payment['receipt_type'] in receipts.PRINTABLE_TYPES:
         actions.insert(0, ui.button_link(f"/payments/{payment['id']}/receipt", 'Print on the receipt', kind='secondary'))
+    if req.user['role'] == 'admin':
+        actions.append(ui.button_link(f"/activity?record=payment:{payment['id']}", 'History', kind='secondary'))
     parts = [ui.heading(f'Receipt {label}', actions=ui.join(actions), crumbs=[CASHIER_CRUMB, PAYMENTS_CRUMB, f'Receipt {label}']),
              ui.facts(facts)]
     if payment['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this payment', ui.form(
             f"/payments/{payment['id']}/void", req.user['csrf'],
-            ui.field('Reason', 'reason', hint='Required. The receipt number stays used so it cannot be typed again by mistake.'),
+            ui.reason('Why is it being voided?', hint='Required. The receipt number stays used so it cannot be typed again by mistake. '
+                                                       'A void can be taken back from the activity log.'),
             'Void payment', danger=True, confirm='Void this payment? The amount goes back onto the homeowner’s balance, and dues '
                                                  'months or miscellaneous charges made with this receipt are removed.')))
     return req.page('Payment', ui.join(parts), active='payments')
 
 
-@route('POST', '/payments/{id}/void', roles=ADMIN_ONLY)
+@route('POST', '/payments/{id}/void', roles=ADMIN_ONLY, reason=True)
 def void_payment(req, c):
-    payment = _load_payment(c, req.params['id'])
-    reason = req.text('reason', 'Reason', limit=200)
+    payment = load_payment(c, req.params['id'])
+    target = f"/payments/{payment['id']}"
+    if not void_posted(c, req.user, payment, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
+        return Redirect(target, ('info', 'This payment was already voided.'))
+    return Redirect(target, ('success', f"Receipt {receipts.receipt_label(payment)} was voided."))
+
+
+def void_posted(c, user, payment, reason, *, reverts_id=None):
+    """Void one payment; False when it already was. Every line it posted goes back with it."""
     if not c.transition('payments', payment['id'], 'status', 'posted', 'voided',
-                        {'void_reason': reason, 'voided_by': req.user['id'], 'voided_at': db.now()}):
-        return Redirect(f"/payments/{payment['id']}", ('info', 'This payment was already voided.'))
+                        {'void_reason': reason, 'voided_by': user['id'], 'voided_at': db.now()}):
+        return False
     # The receipt's payment lines and the dues months / miscellaneous charge it created go back together.
-    for entry in c.all("SELECT id FROM ledger_entries WHERE payment_id = ? AND kind <> 'reversal' "
-                       'AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL)', (payment['id'],)):
-        ledger.reverse(c, entry['id'], f"Void {receipts.receipt_label(payment)}: {reason}", req.user)
-    audit.log(c, req.user, 'payment.void', 'payment', payment['id'], {'status': 'posted'}, {'status': 'voided', 'reason': reason})
-    return Redirect(f"/payments/{payment['id']}", ('success', f"Receipt {receipts.receipt_label(payment)} was voided."))
+    reverse_lines(c, 'payment_id', payment['id'], f"Void {receipts.receipt_label(payment)}: {reason}", user)
+    audit.log(c, user, 'payment.void', 'payment', payment['id'], {'status': 'posted'},
+              {'status': 'voided', 'amount_cents': payment['amount_cents'], 'reason': reason}, reason=reason, reverts_id=reverts_id)
+    return True
+
+
+def reverse_lines(c, column, record_id, memo, user):
+    """Reverse every ledger line a payment or bill posted that still stands (a reversal is never reversed)."""
+    if column not in ('payment_id', 'bill_id'):
+        raise ValueError(f'Cannot reverse ledger lines by {column!r}.')
+    for entry in c.all(f"SELECT id FROM ledger_entries WHERE {column} = ? AND kind <> 'reversal' "
+                       'AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL)', (record_id,)):
+        ledger.reverse(c, entry['id'], memo, user)
+
+
+def restore_voided(c, user, payment_id, reason, *, reverts_id=None):
+    """Take a void back. A voided payment stays voided on record; the same payment is posted again under its receipt
+    number plus "-R", with the same lines. Returns the new payment's id."""
+    payment = load_payment(c, payment_id)
+    if payment['status'] != 'voided':
+        raise UserError('This payment is not voided, so there is nothing to bring back.')
+    lines = c.all("SELECT kind, amount_cents, period, memo, applies_to FROM ledger_entries WHERE payment_id = ? AND kind <> 'reversal' "
+                  'ORDER BY created_at, id', (payment_id,))
+    if payment['method'] == 'cash':
+        cash_drawer.check_cash_payment(c, payment['paid_on'])
+    for line in lines:
+        # Dues months this receipt paid ahead may have been charged by another receipt since.
+        if line['kind'] == 'dues' and c.scalar(
+                "SELECT 1 FROM ledger_entries l WHERE l.account_id = ? AND l.kind = 'dues' AND l.period = ? AND NOT EXISTS "
+                '(SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', (payment['account_id'], line['period'])):
+            raise UserError(f"The dues of {statements.month_label(line['period'])} were charged again after the void, so this payment cannot "
+                            'be brought back as it was. Record it again at the cashier instead.')
+    receipt_no = _restored_receipt_no(c, payment)
+    new_id = c.insert('payments', {
+        'account_id': payment['account_id'], 'receipt_type': payment['receipt_type'], 'receipt_no': receipt_no,
+        'amount_cents': payment['amount_cents'], 'paid_on': payment['paid_on'], 'method': payment['method'], 'status': 'posted',
+        'created_by': user['id'], 'created_at': db.now()})
+    for line in lines:
+        ledger.post(c, payment['account_id'], line['kind'], line['amount_cents'], period=line['period'], memo=line['memo'], user=user,
+                    payment_id=new_id, posted_on=payment['paid_on'], applies_to=line['applies_to'])
+    audit.log(c, user, 'payment.restore', 'payment', new_id, {'receipt_no': payment['receipt_no'], 'status': 'voided'},
+              {'receipt_no': receipt_no, 'status': 'posted', 'amount_cents': payment['amount_cents'], 'paid_on': payment['paid_on'],
+               'method': payment['method'], 'restored_from': payment_id}, reason=reason, reverts_id=reverts_id)
+    return new_id
+
+
+def _restored_receipt_no(c, payment):
+    base = payment['receipt_no']
+    for suffix in ('-R', *(f'-R{n}' for n in range(2, 20))):
+        if not c.scalar('SELECT 1 FROM payments WHERE receipt_type = ? AND receipt_no = ?', (payment['receipt_type'], base + suffix)):
+            return base + suffix
+    raise UserError(f'Receipt {base} was voided and brought back too many times. Record the payment again with a new receipt.')
 
 
 # --- bill cancellation -----------------------------------------------------------------------------------
 
-@route('POST', '/cycle/bills/{id}/cancel', roles=ADMIN_ONLY)
+@route('POST', '/cycle/bills/{id}/cancel', roles=ADMIN_ONLY, reason=True)
 def cancel_bill(req, c):
-    bill = c.one('SELECT id, status, period, statement_no FROM bills WHERE id = ?', (req.params['id'],))
-    if bill is None:
-        raise NotFound('That bill was not found.')
-    reason = req.text('reason', 'Reason', limit=200)
+    bill = load_cancellable_bill(c, req.params['id'])
+    target = f"/cycle/bills/{bill['id']}"
     if bill['status'] == 'draft':
         raise UserError('This bill is still a draft. Use “Discard this draft” instead.')
+    if not cancel_issued(c, req.user, bill, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
+        return Redirect(target, ('info', 'This bill was already cancelled.'))
+    return Redirect(target, ('success', f"Bill {bill['statement_no']} was cancelled and its charges reversed."))
+
+
+def load_cancellable_bill(c, bill_id):
+    bill = c.one('SELECT id, status, period, statement_no, total_cents FROM bills WHERE id = ?', (bill_id,))
+    if bill is None:
+        raise NotFound('That bill was not found.')
+    return bill
+
+
+def cancel_issued(c, user, bill, reason, *, reverts_id=None):
+    """Cancel one issued bill and reverse its charges; False when it was not (or no longer) issued."""
     if not c.transition('bills', bill['id'], 'status', 'issued', 'cancelled', {'cancel_reason': reason}):
-        return Redirect(f"/cycle/bills/{bill['id']}", ('info', 'This bill was already cancelled.'))
-    for entry in c.all("SELECT id FROM ledger_entries WHERE bill_id = ? AND kind <> 'reversal' "
-                       'AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL)', (bill['id'],)):
-        ledger.reverse(c, entry['id'], f"Bill {bill['statement_no']} cancelled: {reason}", req.user)
-    audit.log(c, req.user, 'bill.cancel', 'bill', bill['id'], {'status': 'issued'}, {'status': 'cancelled', 'reason': reason})
-    return Redirect(f"/cycle/bills/{bill['id']}", ('success', f"Bill {bill['statement_no']} was cancelled and its charges reversed."))
-
-
-# --- audit trail -------------------------------------------------------------------------------------------
-
-# Shapes of stored values in audit details: months as YYYY-MM, moments as db.now() UTC timestamps.
-STORED_MONTH = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
-STORED_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?')
-
-
-@route('GET', '/payments/audit', roles=ADMIN_ONLY)
-def audit_view(req):
-    action = req.query.get('action', '').strip()[:60]
-    start = _query_date(req, 'from', '')
-    end = _query_date(req, 'to', '')
-    clauses, params = [], []
-    if action:
-        clauses.append('l.action = ?')
-        params.append(action)
-    if start:
-        clauses.append('l.at >= ?')
-        params.append(db.office_day_start(start))
-    if end:
-        clauses.append('l.at < ?')
-        params.append(db.office_day_start(_next_day(end)))
-    if start and end and start > end:
-        raise UserError('The “From” date must be on or before the “To” date.')
-    where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
-    query = {k: v for k, v in (('action', action), ('from', start), ('to', end)) if v}
-    sort = ui.Sort.from_query(req.query, '/payments/audit' + ('?' + urlencode(query) if query else ''), AUDIT_SORT_COLUMNS)
-    order_sql, order_params = sort.order(AUDIT_ORDER, 'l.at DESC, l.id', 'l.at DESC, l.id')
-    with db.connect() as c:
-        total = c.scalar(f'SELECT COUNT(*) FROM audit_log l{where}', tuple(params))
-        pages = max(1, math.ceil(total / AUDIT_PAGE_SIZE))
-        page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
-        rows = c.all(f'SELECT l.at, l.action, l.entity, l.entity_id, l.after, u.display_name FROM audit_log l '
-                     f'LEFT JOIN users u ON u.id = l.user_id{where} ORDER BY {order_sql} LIMIT ? OFFSET ?',
-                     tuple(params) + order_params + (AUDIT_PAGE_SIZE, (page - 1) * AUDIT_PAGE_SIZE))
-        actions = [row['action'] for row in c.all('SELECT DISTINCT action FROM audit_log ORDER BY action')]
-    filters = ui.join([
-        ui.raw('<form class="form filters" method="get" action="/payments/audit">'),
-        ui.raw(''.join(f'<input type="hidden" name="{k}" value="{ui.esc(v)}">' for k, v in sort.params.items())),
-        ui.select('What happened', 'action', [('', 'Everything')] + [(a, a) for a in actions], value=action, required=False),
-        ui.field('From', 'from', type='date', value=start, required=False),
-        ui.field('To', 'to', type='date', value=end, required=False),
-        ui.raw('<div class="form-actions"><button class="btn btn-primary" type="submit">Show</button></div></form>'),
-    ])
-    table = ui.table(['When', 'Who', 'What', 'Record', 'Details'],
-                     [[db.office_minute(r['at']), r['display_name'] or 'System or other office', r['action'], r['entity'],
-                       _short_json(r['after'])] for r in rows], empty='Nothing recorded for this filter.', sort=sort)
-    body = ui.join([ui.heading('Audit trail', 'Every change and export, newest first.', crumbs=[CASHIER_CRUMB, PAYMENTS_CRUMB, 'Audit trail']),
-                    filters, table,
-                    ui.pagination(page, pages, '/payments/audit?' + urlencode({**query, **sort.params}), total=total, noun='entry')])
-    return req.page('Audit trail', body, active='payments')
-
-
-def _short_json(text):
-    if not text:
-        return '—'
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return text[:120]
-    if isinstance(data, dict):
-        return ', '.join(f'{k}: {_readable(v)}' for k, v in data.items())[:160]
-    return str(data)[:160]
-
-
-def _readable(value):
-    """Audit details hold raw stored values; show dates, months and timestamps the way staff read them elsewhere."""
-    if not isinstance(value, str):
-        return value
-    if DATE_PATTERN.fullmatch(value):
-        return statements.long_date(value)
-    if STORED_MONTH.fullmatch(value):
-        return statements.month_label(value)
-    if STORED_TIMESTAMP.fullmatch(value):
-        return db.office_minute(value)
-    return value
+        return False
+    reverse_lines(c, 'bill_id', bill['id'], f"Bill {bill['statement_no']} cancelled: {reason}", user)
+    audit.log(c, user, 'bill.cancel', 'bill', bill['id'], {'status': 'issued'},
+              {'status': 'cancelled', 'total_cents': bill['total_cents'], 'reason': reason}, reason=reason, reverts_id=reverts_id)
+    return True
 
 
 # --- helpers -------------------------------------------------------------------------------------------------
 
-def _load_payment(c, payment_id):
+def load_payment(c, payment_id):
     payment = c.one('SELECT p.*, a.name, a.account_no FROM payments p JOIN accounts a ON a.id = p.account_id WHERE p.id = ?',
                     (payment_id,))
     if payment is None:
@@ -621,10 +609,6 @@ def _query_date(req, name, default):
         return date.fromisoformat(value).isoformat()
     except ValueError:
         return default
-
-
-def _next_day(iso_day):
-    return date.fromordinal(date.fromisoformat(iso_day).toordinal() + 1).isoformat()
 
 
 def _int_or(text, default):

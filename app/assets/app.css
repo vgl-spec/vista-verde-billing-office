@@ -4,40 +4,31 @@
    alignment and white space. The only box on a page is `.well`. Users are older office staff:
    base type 18px phone -> 20px desktop, line-height 1.55, controls >= 2.75rem (49.5px+).
 
-   Brand: navy #303883 (primary fill / text), yellow #EFE545 (fill behind navy text, focus halo,
-   never text on a light ground). Red guide dot = "the next action waits here".
+   Brand (the association's seal): deep green #0A6B24 (primary fill / links; the seal's own #029C28 is too light for
+   white text) and orange #FE8601 (--accent: fill behind dark green text, focus halo, never text on a light
+   ground). Red guide dot = "the next action waits here".
 
    Contrast, measured (WCAG relative luminance). Body text needs >= 4.5, UI parts/large >= 3.
    LIGHT
-     ink #14172B on canvas #FAF9F5 ................ 16.79    on surface #FFFFFF ... 17.69
-     muted #4B5069 on canvas ...................... 7.52     on surface ........... 7.92
-     muted on soft #E9EBF8 ........................ 6.68
-     navy #303883 (links) on canvas ............... 9.87     on surface ........... 10.40
-     white on navy (primary button) ............... 10.40
-     navy on yellow #EFE545 (active nav, steps) ... 7.91     ink on yellow ........ 13.45
-     yellow on navy ............................... 7.91
-     input border #7C819E on surface .............. 3.82 (UI boundary >= 3)
-     red dot #D92D20 on canvas .................... 4.59     on yellow ............ 3.67
+     ink #142318 on canvas #FAF9F5 ................ 15.53
+     muted #48584C on canvas ...................... 7.18     on soft #E6F4E9 ...... 6.66
+     green #0A6B24 (links) on canvas .............. 6.35     on soft .............. 5.88
+     white on green (primary button) .............. 6.68
+     dark green #12301A on orange (active nav) .... 5.89     ink on orange ........ 6.72
+     input border #7A8B7E on surface .............. 3.61 (UI boundary >= 3)
+     red dot #D92D20 on canvas .................... 4.59     on orange ............ 1.98 (see the ring below)
      white on dot (bell badge) .................... 4.83
      white on danger button #B42318 ............... 6.57
-     ink on soft / danger-soft / success-soft / warn-soft ... 14.91 / 15.47 / 15.49 / 15.98
      status text: success #05603A on surface 7.66, warn #7A4100 on surface 8.13,
                   danger #B42318 on surface 6.57
-     hairline #D3D6E3 on canvas ................... 1.37 (decorative separator only)
    DARK
-     ink #EEF0FA on canvas #0E1024 ................ 16.53    on surface #161A38 ... 14.92
-     muted #B4BADB on canvas ...................... 9.83     on surface ........... 8.87
-     link #B9C2FF on canvas ....................... 10.93    on surface ........... 9.87
-     dark ink #14172B on yellow (primary button) .. 13.45
-     yellow focus ring on canvas .................. 14.28    on surface ........... 12.88
-     input border #6E75A8 on surface .............. 3.85
-     red dot #FF6B5E on canvas .................... 6.72     on surface ........... 6.07
-     dark ink on dot (bell badge) ................. 6.33
-     dark ink on danger button #FF9C93 ............ 8.78
-     ink on soft / danger-soft / success-soft / warn-soft ... 12.22 / 13.66 / 12.11 / 11.48
-     status text: success #7BE0A4 on surface 10.53, warn #F5D77A 12.01, danger #FF9C93 8.42
-   The dot sits in a 2px ring of the ground colour so it stays visible on yellow (red/yellow 2.12 in
-   dark, so the ring is what carries it there).
+     ink #EEF7F0 on canvas #0C1A10 ................ 16.40    on soft #1F3F28 ...... 10.67
+     muted #B5CDBA on surface #142A1A ............. 9.02
+     link #8FE3A6 on canvas ....................... 11.71    on surface ........... 9.96
+     dark ink #0C1A10 on orange (primary button) .. 7.37
+     orange focus ring on canvas .................. 7.37     on surface ........... 6.27
+     input border #6C8F75 on surface .............. 4.23
+   The dot sits in a 2px ring of the ground colour so it stays visible on orange (the ring is what carries it there).
 */
 
 @font-face {
@@ -65,21 +56,24 @@
   --paper-guide: #8A93A8;
   --paper-rule: #C2C8D6;
   --paper-rule-soft: #DCE0E8;
+  --soa-month: #C62828;      /* the red "billing for the month of" line of the office's statement */
+  --soa-dues: #FFE3C2;       /* highlight behind the monthly dues line */
+  --chart-bar: #0A6B24;      /* bars of the report graphs (contrast checked on --surface) */
 
   --canvas: #FAF9F5;
   --surface: #FFFFFF;
-  --soft: #E9EBF8;
-  --ink: #14172B;
-  --muted: #4B5069;
-  --line: #D3D6E3;
-  --line-strong: #7C819E;
-  --link: #303883;
+  --soft: #E6F4E9;
+  --ink: #142318;
+  --muted: #48584C;
+  --line: #D3DED5;
+  --line-strong: #7A8B7E;
+  --link: #0A6B24;
 
-  --primary: #303883;
+  --primary: #0A6B24;
   --on-primary: #FFFFFF;
-  --yellow: #EFE545;
-  --on-yellow: #303883;
-  --focus: #303883;
+  --accent: #FE8601;
+  --on-accent: #12301A;
+  --focus: #0A6B24;
 
   --dot: #D92D20;
   --dot-ink: #FFFFFF;
@@ -88,14 +82,14 @@
   --danger-btn: #B42318;
   --on-danger-btn: #FFFFFF;
   --success: #05603A;
-  --live-glow: #FFF4B8;   /* a row another computer just added or changed */
+  --live-glow: #FFE8C7;   /* a row another computer just added or changed */
   --success-soft: #E3F4EA;
   --warn: #7A4100;
   --warn-soft: #FDF3D6;
 
-  --scrim: rgba(20, 23, 43, 0.55);
-  --sheet-shadow: 0 -0.5rem 2rem rgba(20, 23, 43, 0.25);
-  --pop-shadow: 0 0.6rem 1.75rem rgba(20, 23, 43, 0.2);
+  --scrim: rgba(20, 35, 24, 0.55);
+  --sheet-shadow: 0 -0.5rem 2rem rgba(20, 35, 24, 0.25);
+  --pop-shadow: 0 0.6rem 1.75rem rgba(20, 35, 24, 0.2);
 
   --font-sans: "Atkinson Hyperlegible", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   --font-title: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
@@ -114,25 +108,27 @@
 /* Dark follows the OS until the user picks a theme (app.js then sets data-theme). */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --canvas: #0E1024;
-    --surface: #161A38;
-    --soft: #232857;
-    --ink: #EEF0FA;
-    --muted: #B4BADB;
-    --line: #2E3466;
-    --line-strong: #6E75A8;
-    --link: #B9C2FF;
-    --primary: #EFE545;
-    --on-primary: #14172B;
-    --focus: #EFE545;
+    --canvas: #0C1A10;
+    --surface: #142A1A;
+    --soft: #1F3F28;
+  --soa-month: #FF9C93;
+  --chart-bar: #35A355;
+    --ink: #EEF7F0;
+    --muted: #B5CDBA;
+    --line: #2C4A34;
+    --line-strong: #6C8F75;
+    --link: #8FE3A6;
+    --primary: #FE8601;
+    --on-primary: #0C1A10;
+    --focus: #FE8601;
     --dot: #FF6B5E;
-    --dot-ink: #14172B;
+    --dot-ink: #0C1A10;
     --danger: #FF9C93;
     --danger-soft: #3B1A1E;
     --danger-btn: #FF9C93;
-    --on-danger-btn: #14172B;
+    --on-danger-btn: #0C1A10;
     --success: #7BE0A4;
-  --live-glow: #4A4410;
+  --live-glow: #4A3410;
     --success-soft: #133323;
     --warn: #F5D77A;
     --warn-soft: #3A3010;
@@ -143,25 +139,27 @@
 }
 
 :root[data-theme="dark"] {
-  --canvas: #0E1024;
-  --surface: #161A38;
-  --soft: #232857;
-  --ink: #EEF0FA;
-  --muted: #B4BADB;
-  --line: #2E3466;
-  --line-strong: #6E75A8;
-  --link: #B9C2FF;
-  --primary: #EFE545;
-  --on-primary: #14172B;
-  --focus: #EFE545;
+  --canvas: #0C1A10;
+  --surface: #142A1A;
+  --soft: #1F3F28;
+  --soa-month: #FF9C93;
+  --chart-bar: #35A355;
+  --ink: #EEF7F0;
+  --muted: #B5CDBA;
+  --line: #2C4A34;
+  --line-strong: #6C8F75;
+  --link: #8FE3A6;
+  --primary: #FE8601;
+  --on-primary: #0C1A10;
+  --focus: #FE8601;
   --dot: #FF6B5E;
-  --dot-ink: #14172B;
+  --dot-ink: #0C1A10;
   --danger: #FF9C93;
   --danger-soft: #3B1A1E;
   --danger-btn: #FF9C93;
-  --on-danger-btn: #14172B;
+  --on-danger-btn: #0C1A10;
   --success: #7BE0A4;
-  --live-glow: #4A4410;
+  --live-glow: #4A3410;
   --success-soft: #133323;
   --warn: #F5D77A;
   --warn-soft: #3A3010;
@@ -217,11 +215,11 @@ a:hover { text-decoration-thickness: 2px; }
 
 img, svg { max-width: 100%; }
 
-/* Focus: navy (dark theme: yellow) line with a yellow halo inside it. Never removed. */
+/* Focus: green (dark theme: orange) line with an orange halo inside it. Never removed. */
 :focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 3px;
-  box-shadow: 0 0 0 3px var(--yellow);
+  box-shadow: 0 0 0 3px var(--accent);
   border-radius: var(--radius);
 }
 
@@ -242,8 +240,8 @@ img, svg { max-width: 100%; }
   left: -9999px;
   top: 0.75rem;
   z-index: 100;
-  background: var(--yellow);
-  color: var(--on-yellow);
+  background: var(--accent);
+  color: var(--on-accent);
   font-weight: 700;
   padding: 0.75rem 1rem;
   border-radius: var(--radius);
@@ -458,7 +456,7 @@ main:focus { outline: none; }
 }
 
 .tab[aria-current="page"] { color: var(--ink); }
-.tab[aria-current="page"] .pill-ico { background: var(--yellow); color: var(--on-yellow); }
+.tab[aria-current="page"] .pill-ico { background: var(--accent); color: var(--on-accent); }
 
 .tab .dot { position: absolute; top: 0.2rem; right: 1.15rem; margin: 0; }
 
@@ -504,7 +502,7 @@ main:focus { outline: none; }
   text-decoration: none;
 }
 
-.sheet-link[aria-current="page"] .ico { background: var(--yellow); color: var(--on-yellow); border-radius: 50%; padding: 0.15rem; box-sizing: content-box; }
+.sheet-link[aria-current="page"] .ico { background: var(--accent); color: var(--on-accent); border-radius: 50%; padding: 0.15rem; box-sizing: content-box; }
 
 .sheet-me { display: grid; gap: 0.75rem; margin-top: 0.75rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .sheet-me .who { display: block; text-align: left; }
@@ -553,9 +551,9 @@ html.sheet-open { overflow: hidden; }
   .nav-link:hover { background: var(--soft); }
   .nav-link .dot { margin: 0 0 0 auto; box-shadow: 0 0 0 2px var(--canvas); }
 
-  /* Active item: yellow fill behind navy text, the logo's own pairing. */
-  .nav-link[aria-current="page"] { background: var(--yellow); color: var(--on-yellow); }
-  .nav-link[aria-current="page"] .dot { box-shadow: 0 0 0 2px var(--yellow); }
+  /* Active item: orange fill behind dark green text, the seal's own pairing. */
+  .nav-link[aria-current="page"] { background: var(--accent); color: var(--on-accent); }
+  .nav-link[aria-current="page"] .dot { box-shadow: 0 0 0 2px var(--accent); }
 
   .topbar-brand { display: none; }
   .who, .signout { display: block; }
@@ -655,6 +653,7 @@ html.sheet-open { overflow: hidden; }
 .ledger th.num { text-align: right; }
 .ledger tbody tr:hover { background: var(--soft); }
 .ledger td a { font-weight: 700; }
+.ledger td .hint { display: block; }
 .ledger tr[hidden] { display: none !important; }
 .ledger tfoot td { border-top: 2px solid var(--line-strong); border-bottom: 0; font-weight: 700; }
 .table-empty { color: var(--muted); text-align: center; }
@@ -746,7 +745,16 @@ html.sheet-open { overflow: hidden; }
 .facts > div { display: flex; justify-content: space-between; gap: 1rem; padding: 0.65rem 0; border-top: 1px solid var(--line); }
 .facts > div:first-child { border-top: 0; }
 .facts dt { color: var(--muted); }
-.facts dd { font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+.facts dd { min-width: 0; font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.bar-chart { margin: 0; padding: var(--gap); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.bar-chart figcaption { font-weight: 700; margin-bottom: 0.75rem; }
+.bar-chart ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.bar-row { display: grid; grid-template-columns: minmax(4.5rem, 7rem) minmax(0, 1fr) minmax(5.5rem, auto); gap: 0.75rem; align-items: center; }
+.bar-plot { display: block; border-left: 1px solid var(--line-strong); }
+.bar-fill { fill: var(--chart-bar); clip-path: inset(0 round 0 4px 4px 0); }
+.bar-row:hover .bar-fill { opacity: 0.8; }
+.bar-value { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .figures-wrap { overflow: hidden; }
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
@@ -781,6 +789,7 @@ html.sheet-open { overflow: hidden; }
 
 /* Tabs wrap into an equal-width grid; they never scroll sideways. */
 .tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); border-bottom: 1px solid var(--line); }
+@media (min-width: 1024px) { .tabs { display: flex; } .tabs a { flex: 1 1 auto; } }
 
 .tabs a {
   display: flex;
@@ -796,7 +805,7 @@ html.sheet-open { overflow: hidden; }
 }
 
 .tabs a:hover { background: var(--soft); }
-.tabs a[aria-current="page"] { border-bottom-color: var(--yellow); box-shadow: inset 0 -1px 0 var(--link); color: var(--link); }
+.tabs a[aria-current="page"] { border-bottom-color: var(--accent); box-shadow: inset 0 -1px 0 var(--link); color: var(--link); }
 
 .steps { display: grid; gap: 0; padding: 0; list-style: none; counter-reset: none; }
 
@@ -828,14 +837,14 @@ html.sheet-open { overflow: hidden; }
 .step-title { display: block; font-size: 1.15rem; font-weight: 700; line-height: 1.3; }
 .step-status { display: block; color: var(--muted); }
 .step-done .step-no { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
-.step-current .step-no { background: var(--yellow); border-color: var(--link); color: var(--on-yellow); }
-.step-current { box-shadow: inset 0.3rem 0 0 0 var(--yellow); padding-left: 1rem; }
+.step-current .step-no { background: var(--accent); border-color: var(--link); color: var(--on-accent); }
+.step-current { box-shadow: inset 0.3rem 0 0 0 var(--accent); padding-left: 1rem; }
 .step .dot { position: absolute; top: 1rem; right: 0; margin: 0; }
 
 @media (min-width: 900px) {
   .steps { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 var(--gap); }
   .step { border-top: 4px solid var(--line); }
-  .step-current { border-top-color: var(--yellow); box-shadow: none; padding-left: 0; }
+  .step-current { border-top-color: var(--accent); box-shadow: none; padding-left: 0; }
   .step-done { border-top-color: var(--primary); }
   .step-link { flex-direction: column; gap: 0.6rem; }
 }
@@ -972,6 +981,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
     --line: #000000;
     --line-strong: #000000;
     --link: #000000;
+    --soa-month: #C62828;
   }
 
   .skip, .side, .topbar, .tabbar, .sheet, .page-actions, .form-actions, .pager, .confirm-panel, .no-print, .flash, .dot, .btn,
@@ -1002,15 +1012,16 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .grid-use { display: inline-block; min-width: 4rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .grid-use.is-bad { color: var(--danger); }
 .grid-wrap .ledger td { overflow-wrap: normal; }
+.grid-wrap .ledger th, .grid-wrap .ledger th * { white-space: normal; }
 /* Tighter cells: seven columns with inputs and actions must fit a 1366px laptop without scrolling. */
 @media (min-width: 900px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.5rem; } }
+@media (min-width: 900px) and (max-width: 1365.98px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.32rem; } }
 .grid-name { display: block; min-width: 9rem; font-weight: 700; }
 .grid-sub { display: block; color: var(--muted); font-size: 0.875rem; }
 .grid-link { display: block; margin-top: 0.25rem; font-size: 0.9rem; white-space: nowrap; }
 .grid-status { display: inline-flex; align-items: center; white-space: nowrap; }
 .tick { width: 1.6rem; height: 1.6rem; min-height: 0; accent-color: var(--primary); }
-.lead-dot { position: relative; display: inline-block; width: 1rem; height: 1rem; margin-bottom: 0.5rem; }
-.filters { max-width: none; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); align-items: end; margin-block: 1rem; }
+.filters { max-width: none; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.5rem), 1fr)); align-items: end; margin-block: 1rem; }
 .filters .form-actions { margin-top: 0; }
 /* Every filter is optional; the tag only added a second line to some labels and pushed their inputs out of line. */
 .filters .opt { display: none; }
@@ -1024,7 +1035,19 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .soa-logo { width: 4.5rem; height: auto; }
 .soa-org-name { font-size: 1.15rem; font-weight: 700; line-height: 1.25; }
 .soa-org-line { color: var(--muted); }
-.soa-title h1 { margin-bottom: 0.25rem; font-size: 1.35rem; letter-spacing: 0.04em; text-transform: uppercase; }
+/* The statement's letterhead, as on the office's own form: seal on the left, everything else centred. */
+.soa-head-bill { display: grid; grid-template-columns: auto 1fr auto; align-items: center; }
+.soa-head-bill::after { content: ""; width: 4.5rem; }  /* as wide as the seal, so the words stay in the middle of the sheet */
+.soa-head-bill .soa-org { display: block; text-align: center; }
+.soa-head-bill .soa-org-name { text-transform: uppercase; text-wrap: balance; }
+.soa-head-bill .soa-org-unit { font-weight: 700; }
+.soa-head-bill .soa-org-line { color: var(--ink); }
+.soa-head-bill .soa-org-line span { white-space: nowrap; }
+.soa-head-bill h1 { margin-top: 0.2rem; font-size: 1.2rem; letter-spacing: 0.04em; text-transform: uppercase; }
+.soa-month { color: var(--soa-month); font-weight: 700; letter-spacing: 0.02em; text-transform: uppercase; }
+.soa-month, .soa-dues td { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.soa-dues td { background: var(--soa-dues); color: var(--paper-ink); font-weight: 700; }
+.soa-dues td:first-child { box-shadow: inset 0.25rem 0 0 0 var(--accent); padding-left: 0.5rem; }
 .soa-meta { display: grid; gap: 0; }
 .soa-meta > div { display: flex; justify-content: space-between; gap: 1rem; padding: 0.15rem 0; border-bottom: 1px solid var(--line); }
 .soa-meta dt { color: var(--muted); }
@@ -1045,18 +1068,30 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .soa-sheet { display: grid; grid-template-columns: 1fr 1fr; max-width: 297mm; padding: 8mm; }
 .soa-copy { min-width: 0; padding: 0 6mm; font-size: 0.8rem; }
 .soa-copy + .soa-copy { border-left: 1px dashed var(--ink); }
-.soa-copy-label { margin-bottom: 0.3rem; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.08em; text-align: right; text-transform: uppercase; }
+.soa-copy { position: relative; }
+/* Stays inside the blank column at the right of the letterhead (as wide as the seal), so it never runs over the name. */
+.soa-copy-label { position: absolute; top: 0; right: 6mm; width: 4rem; margin: 0; font-size: 0.62rem; font-weight: 700; letter-spacing: 0.04em; line-height: 1.25; text-align: right; text-transform: uppercase; }
 .soa-copy .soa-head { gap: 0.5rem; }
-.soa-copy .soa-logo { width: 3rem; }
-.soa-copy .soa-org-name { font-size: 0.95rem; }
-.soa-copy .soa-title h1 { font-size: 1rem; }
+.soa-copy .soa-logo { width: 4rem; }
+.soa-copy .soa-head-bill::after { width: 4rem; }
+.soa-copy .soa-head-bill h1 { font-size: 1.22em; }
+.soa-copy .soa-dues td:first-child { padding-left: 0.5rem; }
+.soa-copy .soa-org-name { font-size: 1.18em; }
 .soa-copy .soa-parties { grid-template-columns: 1fr 1fr; gap: 0.25rem 1rem; margin: 0.4rem 0; }
 .soa-copy .soa-meta > div { gap: 0.4rem; padding: 0.05rem 0; }
 .soa-copy .soa-cap { margin-top: 0.35rem; padding: 0.1rem 0; }
-.soa-copy .doc th, .soa-copy th, .soa-copy td { padding: 0.1rem 0.25rem; }
-.soa-copy .soa-total { margin-top: 0.4rem; padding: 0.25rem 0; font-size: 0.95rem; }
-.soa-copy .soa-total strong { font-size: 1.1rem; }
-.soa-copy .soa-notes { margin-top: 0.4rem; font-size: 0.72rem; }
+.soa-copy .doc th, .soa-copy th, .soa-copy td { padding: 0.1em 0.3em; line-height: 1.35; }
+.soa-copy .soa-table th { font-size: 0.92em; }
+.soa-copy .soa-meta dt { white-space: nowrap; }
+.soa-copy .soa-none { font-weight: 400; }
+.soa-tight { font-size: 0.74rem; }
+.soa-tighter { font-size: 0.66rem; line-height: 1.3; }
+.soa-tightest { font-size: 0.56rem; line-height: 1.3; }
+:is(.soa-tighter, .soa-tightest) .soa-logo { width: 3.25rem; }
+:is(.soa-tighter, .soa-tightest) .soa-head-bill::after { width: 3.25rem; }
+.soa-copy .soa-total { margin-top: 0.4rem; padding: 0.2rem 0; font-size: 1.15em; }
+.soa-copy .soa-total strong { font-size: 1.2em; }
+.soa-copy .soa-notes { margin-top: 0.4rem; font-size: 0.92em; }
 @media (max-width: 899px) {
   .soa-sheet { grid-template-columns: 1fr; }
   .soa-copy + .soa-copy { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px dashed var(--ink); border-left: 0; }
@@ -1158,7 +1193,12 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   .letter { font-size: 9.5pt; }
   /* Page size and orientation come from print-landscape.css, loaded only by the statement printout. */
   .soa-sheet { display: flex; padding: 0; break-inside: avoid; }
-  .soa-copy { flex: 1 1 0; font-size: 7.5pt; }
+  .soa-copy { flex: 1 1 0; font-size: 8.5pt; line-height: 1.35; }
+  .soa-copy.soa-tight { font-size: 7.6pt; }
+  .soa-copy.soa-tighter { font-size: 6.6pt; line-height: 1.2; }
+  .soa-copy.soa-tightest { font-size: 5.6pt; line-height: 1.2; }
+  :is(.soa-tighter, .soa-tightest) :is(.soa-cap, .soa-notes, .soa-total) { margin-top: 0.15rem; }
+  :is(.soa-tighter, .soa-tightest) .soa-parties { margin: 0.2rem 0; }
   .soa-copy + .soa-copy { margin-top: 0; padding-top: 0; border-top: 0; border-left: 1px dashed var(--ink); }
   .rs-table thead { display: table-header-group; }
   .rs-table tr { break-inside: avoid; }
@@ -1220,7 +1260,7 @@ tr.live-gone { animation: live-out 300ms ease-in forwards; pointer-events: none;
 .subnav { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
 .subnav-link { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0.35rem 0.9rem; border: 1px solid var(--line-strong);
                border-radius: 999px; color: var(--ink); font-weight: 600; text-decoration: none; }
-.subnav-link[aria-current="page"] { background: var(--yellow); border-color: var(--yellow); color: var(--on-yellow); }
+.subnav-link[aria-current="page"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 @media (min-width: 768px) { .subnav { display: none; } }
 @media print { .subnav, html.is-loading::before { display: none; } }
 
@@ -1233,8 +1273,11 @@ tr.live-gone { animation: live-out 300ms ease-in forwards; pointer-events: none;
 }
 
 /* Small laptops: tighter columns so most tables fit without their own sideways scroll. */
-@media (min-width: 900px) and (max-width: 1279.98px) {
-  .ledger th, .ledger td { padding-inline: 0.5rem; }
+@media (min-width: 900px) and (max-width: 1439.98px) {
+  .ledger th, .ledger td { padding-inline: 0.4rem; }
+  /* A button shown only on hover must not take the room the last columns need. */
+  .ledger .copy-cell { gap: 0.1rem; }
+  .ledger .copy-btn { width: 1.35rem; }
 }
 td.nowrap, th.nowrap, .copy-text.nowrap { white-space: nowrap; }
 
@@ -1401,6 +1444,7 @@ select.select-compact { width: auto; max-width: 100%; }
    in the body-level layer, positioned by custom properties like the drop-down list. */
 /* A date needs about 16rem; stretching it across a whole form row looked like a text box. In a filter bar it fills its cell so the bar lines up. */
 .dp { gap: 0.5rem; width: min(100%, 16rem); }
+.filters .dp { padding-inline: 0.75rem; }
 .filters .dp { width: 100%; }
 .dp-value { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dp.is-empty .dp-value { color: var(--muted); }

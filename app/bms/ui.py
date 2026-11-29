@@ -89,6 +89,7 @@ _ICON_PATHS = {
     "reports": "M5 20V10M12 20V4M19 20v-7",
     "import": "M12 16V4m0 0L7 9m5-5l5 5M4 20h16",
     "admin": "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M6 15v4",
+    "activity": "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 8v4l3 2",
     "menu": "M4 6h16M4 12h16M4 18h16",
     "bell": "M6 17v-6a6 6 0 1 1 12 0v6l2 2H4zM10 21h4",
     "sun": "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4 12H2M22 12h-2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5",
@@ -129,11 +130,12 @@ _NAV = (
     ("payments", "/payments/cashier", "Cashier", EVERYONE, True, (
         ("/payments/cashier", "Take a payment", EVERYONE), ("/payments", "Payments", EVERYONE),
         ("/cash-drawer", "Cash drawer", EVERYONE), ("/cash-drawer/days", "Drawer days", ADMIN_ONLY),
-        ("/account/signature", "My signature", EVERYONE), ("/payments/audit", "Audit trail", ADMIN_ONLY))),
+        ("/account/signature", "My signature", EVERYONE))),
     ("reports", "/reports", "Reports", OFFICE, False, (
         ("/reports", "All reports", OFFICE), ("/reports/collections", "Collections", OFFICE),
         ("/reports/aging", "Unpaid balances", OFFICE), ("/reports/disconnections", "Disconnection list", OFFICE),
         ("/reports/consumption", "Water use and system loss", OFFICE), ("/reports/usage", "3-month comparison", OFFICE))),
+    ("activity", "/activity", "Activity log", ADMIN_ONLY, False, ()),
     ("import", "/import", "Import Excel", ADMIN_ONLY, False, ()),
     ("admin", "/admin", "Admin", ADMIN_ONLY, False, (
         ("/admin", "Settings", ADMIN_ONLY), ("/admin/users", "Users", ADMIN_ONLY), ("/admin/rates", "Water rates", ADMIN_ONLY),
@@ -260,6 +262,23 @@ def figures(items: Iterable[Sequence]) -> Safe:
             f'<strong class="figure-value">{_text(value)}</strong>{note}</div>'
         )
     return Safe(f'<div class="figures-wrap"><div class="figures">{"".join(cells)}</div></div>')
+
+
+def bar_chart(title: str, rows: Iterable[Sequence]) -> Safe:
+    """Horizontal bars, one per (name, number, shown text), in the order given; every bar carries its own value, so the
+    chart has no axis. The width is an SVG attribute because the page's security policy refuses inline styles."""
+    rows = [(name, number, shown) for name, number, shown in rows if number > 0]
+    if len(rows) < 2:  # one bar says nothing the table does not
+        return Safe('')
+    longest, whole = max(number for _, number, _ in rows), sum(number for _, number, _ in rows)
+    bars = []
+    for name, number, shown in rows:
+        share = f'{_text(name)}: {_text(shown)}, {round(number * 100 / whole)}% of the total'
+        bars.append(f'<li class="bar-row" title="{share}"><span class="bar-name">{_text(name)}</span>'
+                    f'<svg class="bar-plot" width="100%" height="16" aria-hidden="true">'
+                    f'<rect class="bar-fill" width="{float(number * 100 / longest):.2f}%" height="16"/></svg>'
+                    f'<span class="bar-value">{_text(shown)}</span></li>')
+    return Safe(f'<figure class="bar-chart"><figcaption>{_text(title)}</figcaption><ul>{"".join(bars)}</ul></figure>')
 
 
 def tabs(items: Iterable[Mapping]) -> Safe:
@@ -605,6 +624,22 @@ def field(
         if type == "password" else ""
     )
     return Safe(f'<div class="field"><label for="{control_id}">{_text(label)}{optional}</label>{control}{reveal}{hint_html}</div>')
+
+
+REASON_MIN, REASON_MAX = 3, 300
+
+
+def reason(label: str = "Reason", *, hint: str = "", required: bool = True, value: str = "") -> Safe:
+    """Why this is being done: the field every form that changes or takes back a record carries. What is typed goes
+    onto the activity log entry (http.py reads the field named `reason`). Optional ones are remarks on routine work."""
+    default_hint = "Required. Kept in the activity log with your name." if required else "Kept in the activity log."
+    return field(label, "reason", value=value, required=required, hint=hint or default_hint,
+                 attrs=f'minlength="{REASON_MIN}" maxlength="{REASON_MAX}" autocomplete="off"')
+
+
+def remarks() -> Safe:
+    """Optional remarks on routine work (taking a payment, issuing bills, saving readings)."""
+    return reason("Remarks", required=False)
 
 
 def checkbox(label: str, name: str, *, checked: bool = False, hint: str = "") -> Safe:

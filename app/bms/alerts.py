@@ -3,7 +3,7 @@ from . import db
 
 KINDS = frozenset({
     'readings_missing', 'reading_flag', 'bills_draft', 'overdue', 'disconnect_candidate',
-    'import_issue', 'sync_conflict', 'sync_error', 'policy_unconfirmed',
+    'import_issue', 'sync_conflict', 'sync_error', 'policy_unconfirmed', 'copy_failed',
 })
 SEVERITIES = ('info', 'warn', 'urgent')
 

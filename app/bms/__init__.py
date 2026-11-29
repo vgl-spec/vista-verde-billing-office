@@ -58,9 +58,10 @@ def create_app(settings):
 
 
 def _serve(settings):
-    from . import http, sync
+    from . import copies, http, sync
     app = create_app(settings)
     sync.start_worker(settings)  # idles until an admin sets up and enables sync
+    copies.start_worker(settings)  # daily backup and Excel copies on this computer
     http.serve(app)
 
 

@@ -99,7 +99,7 @@ if (Test-ScheduledTask $script:TaskName) {
     Undo "automatic start '$($script:TaskName)'" { schtasks.exe /Delete /TN $script:TaskName /F | Out-Null }
 }
 
-# 5. The two desktop shortcuts.
+# 5. The desktop shortcuts.
 $desktop = [Environment]::GetFolderPath('Desktop')
 foreach ($shortcut in $script:Shortcuts) {
     $path = Join-Path $desktop $shortcut

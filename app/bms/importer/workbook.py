@@ -1,22 +1,21 @@
-"""Read the Phase 1D SOA workbook (layout: docs/excel-workflow.md) into plain Python records.
+"""Read the office's monthly SOA workbooks (one LAYOUTS entry per phase) into plain Python records.
 
 Nothing here touches the database. The file is read from memory (never saved), with openpyxl in
 read-only mode and every scan bounded by an explicit max_row: the SOA sheets report about a
-million rows while their data ends near row 11,400.
+million rows while their data ends near row 11,400. A workbook whose sheets match no layout is
+refused, never guessed at. Layout of each phase: docs/excel-workflow.md.
 """
 import io
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from itertools import combinations
 
 from .. import UserError
 
-MRPH_SHEET = 'MRPH 1D'
-SOA_SHEETS = ('PH1D', 'PH1DCONT', '1D SOUTH SOA')
-PHASE_CODE = '1D'
 MAX_SHEETS_LISTED = 12  # sheet names shown when a workbook's layout is unknown
-MRPH_FIRST_ROW = 9
 MRPH_MAX_ROW = 2000
 SOA_MAX_ROW = 12000
 SOA_MAX_COL = 24
@@ -26,14 +25,71 @@ NOTE_COLUMN_OFFSET = 10
 MONTHS = {'JAN': 1, 'FEB': 2, 'MAR': 3, 'APR': 4, 'MAY': 5, 'JUN': 6, 'JUL': 7, 'AUG': 8, 'SEP': 9, 'OCT': 10, 'NOV': 11, 'DEC': 12}
 MONTH_YEAR = re.compile(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?\s*(?:\d{1,2}\s*,?\s*)?(\d{4})\b')
 MONTH_DAY_YEAR = re.compile(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?\s*(\d{1,2})\s*,?\s*(\d{4})\b')
-MRPH_REFERENCE = re.compile(r"'?MRPH 1D\s*'?!\$?([A-Z]{1,2})\$?(\d+)", re.IGNORECASE)
-BRACKET_LABEL = re.compile(r'^\d+\s*CUM\.?(\s*-\s*\d*\s*CUM\.?)?$')
+# '0 CUM - 10 CUM', '0cum - 5cum', '0 cu.m -5 cu.m', '51 CUM UP': one water bracket of this month's bill
+BRACKET_LABEL = re.compile(r'^\d+\s*(?:CUM|CU\.?\s*M)\.?(?:\s*(?:-|TO)\s*\d*\s*(?:(?:CUM|CU\.?\s*M)\.?)?|\s*&?\s*(?:UP|ABOVE|OVER)\.?)?$')
+BRACKET_MARK = re.compile(r'^cu\.?\s*m?\.?\s*m?\.?\s*x$', re.IGNORECASE)  # '10 cu.m. X 70': a bracket whose label was mistyped
+EXTRA_DUES = 'Monthly dues - extra months'
+DUES_LABEL = re.compile(r'^(?:MONTH?L?Y|ASSOCIATION|HOA)\s+DUES\b')  # 'Monthy Dues' is how two phases spell it
 DISCONNECT_NOTE = re.compile(r'TEMPORAR\w* DISCONNECT|REQUEST(ED)? TD|\bTD\b')
 RECONNECT_NOTE = re.compile(r'RECONNECT')
 FORMER_NOTE = re.compile(r'FORMER\s*(?:OWNER)?\s*[:\-]?\s*(.+)', re.IGNORECASE)
-CATEGORY_CODES = {'R': 'residential', 'COMM': 'commercial'}
+CATEGORY_CODES = {'R': 'residential', 'COMM': 'commercial', 'C': 'commercial', 'RESIDENTIAL': 'residential', 'COMMERCIAL': 'commercial'}
+STATUS_CODES = ('TD', 'NC', 'SB', 'RC')  # may sit in the type column too, when the status column has none
 HEADER_LABELS = ('DATE ISSUED', 'ISSUED DATE', 'DUE DATE', 'WATER BILL BRACKETING', 'CONSUMPTION', 'PERIOD COVERED')
-LINK_COLUMNS = ('H', 'J', 'L')  # present, previous, consumption: a formula to these names the MRPH row
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Where one phase keeps its columns. Column numbers are 1-based; 0 = the sheet has no such column."""
+    phase: str
+    meter_sheet: str
+    first_row: int
+    serial: int
+    name: int
+    address: int
+    type: int
+    meter_no: int
+    present: int
+    present_on: int
+    previous: int
+    previous_on: int
+    soa_sheets: tuple
+    name_columns: tuple         # columns where a statement block's 'NAME' label can start
+    new_meter_no: int = 0       # replaces meter_no when it holds one
+    route: int = 0
+    status_code: int = 0        # NC / SB / RC / TD in a column of their own
+
+    @property
+    def link_columns(self):
+        """A statement formula naming one of these columns (present, previous, consumption) names that homeowner's row."""
+        return {_letter(self.present), _letter(self.previous), _letter(self.previous_on + 1)}
+
+
+def _letter(column):
+    return chr(ord('A') + column - 1)
+
+
+def _reading_sheet(phase, sheet, first_row, soa, name_columns):
+    """The office's common 'R-..' reading sheet: B serial, C name ... J previous date."""
+    return Layout(phase, sheet, first_row, serial=2, name=3, address=4, type=5, meter_no=6, present=7, present_on=8,
+                  previous=9, previous_on=10, soa_sheets=soa, name_columns=name_columns)
+
+
+LAYOUTS = (
+    _reading_sheet('1A', 'R-1A', 3, ('PH 1A',), (3,)),
+    Layout('1B', 'R-1B', 5, serial=2, name=3, address=4, type=5, meter_no=6, new_meter_no=7, present=8, present_on=9,
+           previous=10, previous_on=11, soa_sheets=('1B SOA GEM',), name_columns=(1,)),
+    _reading_sheet('1C', 'R-1C', 4, ('PH 1C',), (1,)),
+    Layout('1D', 'MRPH 1D', 9, serial=2, name=3, address=4, type=5, route=6, meter_no=7, present=8, present_on=9,
+           previous=10, previous_on=11, soa_sheets=('PH1D', 'PH1DCONT', '1D SOUTH SOA'), name_columns=(1, 2)),
+    _reading_sheet('1E', 'R-1E', 4, ('PH 1E',), (1,)),
+    Layout('1G', 'MRPH1G', 14, serial=1, name=2, address=3, type=13, status_code=6, meter_no=7, present=8, present_on=9,
+           previous=10, previous_on=11, soa_sheets=('PH1G',), name_columns=(1,)),
+    # Data starts on row 11 or 12 depending on the month; heading rows have no whole-number serial.
+    Layout('2', 'MRPH 2', 9, serial=1, name=2, address=3, type=11, status_code=4, meter_no=5, present=6, present_on=7,
+           previous=8, previous_on=9, soa_sheets=('PH 2',), name_columns=(1,)),
+    _reading_sheet('3', 'R-PH3', 3, ('PH 3',), (1,)),
+)
 
 
 @dataclass
@@ -62,6 +118,10 @@ class SoaBlock:
     link_row: int = 0          # MRPH sheet row named by the present-reading formula
     is_current: bool = True    # the sheet was issued for the workbook's billing month
     total_cents: int = None
+    water_cents: int = 0       # this month's water as the office charged it: shows which rate was used
+    dues_cents: int = 0        # every dues line added up (several months on some statements)
+    issued_on: str = ''        # the DATE ISSUED typed on this block ('' when it has none of its own)
+    category_hint: str = ''    # 'RESIDENTIAL' / 'C' written beside the homeowner's name
     opening: list = field(default_factory=list)   # [{'memo', 'cents', 'row'}]
     notes: list = field(default_factory=list)     # free text, in sheet order
     status_hint: str = ''
@@ -70,6 +130,7 @@ class SoaBlock:
 
 @dataclass
 class Workbook:
+    phase: str
     period: str
     rows: list
     blocks: list
@@ -78,8 +139,9 @@ class Workbook:
 
 
 def parse(data, dues_cents):
-    """Parse workbook bytes. `dues_cents` (one month of dues) splits extra dues months into the
-    opening balance. Raises UserError with a plain message for anything unreadable."""
+    """Parse workbook bytes into a list: one Workbook per phase in the file (the 1C file also holds
+    Phase 3). `dues_cents` (one month of dues) splits extra dues months into the opening balance.
+    Raises UserError with a plain message for anything unreadable."""
     try:
         import openpyxl
     except ImportError:
@@ -90,31 +152,48 @@ def parse(data, dues_cents):
     except Exception:  # noqa: BLE001 - openpyxl raises many types for a bad file; all mean the same to staff
         raise UserError('That file could not be opened as an Excel workbook (.xlsx).') from None
     try:
-        names = {name.strip().upper(): name for name in formulas.sheetnames}
-        if MRPH_SHEET not in names:
-            # Another phase's workbook, or a changed layout: say what was found and import nothing, never guess.
-            found = ', '.join(f'"{name}"' for name in formulas.sheetnames[:MAX_SHEETS_LISTED])
-            more = ' and more' if len(formulas.sheetnames) > MAX_SHEETS_LISTED else ''
-            raise UserError(f'Nothing was imported. This workbook is not in a layout the system knows yet: it has no '
-                            f'"{MRPH_SHEET}" sheet (the Phase 1D meter reading sheet). Sheets in this file: {found}{more}. '
-                            'Give this file to the developer (on a USB drive, not by email) so its layout can be added.')
-        mrph_name = names[MRPH_SHEET]
-        mrph = _grid(values[mrph_name], MRPH_MAX_ROW, 12)
-        period = _find_period(mrph[:HEADER_ROWS])
-        if period is None:
-            raise UserError('Could not find the billing month at the top of the meter reading sheet (for example "PH 1D OCTOBER 2026").')
-        rows, skipped = _meter_rows(mrph)
-        if not rows:
-            raise UserError('No numbered homeowner rows were found in the meter reading sheet.')
-        blocks = []
-        for sheet in SOA_SHEETS:
-            if sheet in names:
-                blocks += _soa_blocks(sheet, _grid(formulas[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL),
-                                      _grid(values[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL), period, dues_cents)
-        return Workbook(period, rows, blocks, dues_cents, skipped)
+        # A hidden sheet is an old copy (the 1A file hides old 1E sheets, and the reverse): never read it.
+        names = {name.strip().upper(): name for name in formulas.sheetnames if formulas[name].sheet_state == 'visible'}
+        layouts = [layout for layout in LAYOUTS if layout.meter_sheet in names]
+        if not layouts:
+            raise UserError(_unknown_layout(formulas.sheetnames))
+        return [_parse_phase(layout, names, formulas, values, dues_cents) for layout in layouts]
     finally:
         formulas.close()
         values.close()
+
+
+def _unknown_layout(sheetnames):
+    known = ', '.join(f'"{layout.meter_sheet}" (Phase {layout.phase})' for layout in LAYOUTS)
+    found = ', '.join(f'"{name}"' for name in sheetnames[:MAX_SHEETS_LISTED])
+    more = ' and more' if len(sheetnames) > MAX_SHEETS_LISTED else ''
+    return (f'Nothing was imported. This workbook is not in a layout the system knows yet: it has none of the meter '
+            f'reading sheets {known}. Sheets in this file: {found}{more}. '
+            'Give this file to the developer (on a USB drive, not by email) so its layout can be added.')
+
+
+def _parse_phase(layout, names, formulas, values, dues_cents):
+    grid = _grid(values[names[layout.meter_sheet]], MRPH_MAX_ROW, 16)
+    rows, skipped = _meter_rows(grid, layout)
+    if not rows:
+        raise UserError(f'No numbered homeowner rows were found in the meter reading sheet "{layout.meter_sheet}".')
+    period = _period_of_readings(rows) or _find_period(grid[:HEADER_ROWS])
+    if period is None:
+        raise UserError(f'Could not find the billing month of Phase {layout.phase}: the meter reading sheet '
+                        f'"{layout.meter_sheet}" has no reading dates and no month in its title.')
+    blocks = []
+    for sheet in layout.soa_sheets:
+        if sheet in names:
+            blocks += _soa_blocks(sheet, _grid(formulas[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL),
+                                  _grid(values[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL), period, dues_cents, layout)
+    return Workbook(layout.phase, period, rows, blocks, dues_cents, skipped)
+
+
+def _period_of_readings(rows):
+    """The month most meters were read in. Sheet titles are not trusted: the office copies last month's
+    file and some titles still name an old month."""
+    months = Counter(row.present_on[:7] for row in rows if row.present_on)
+    return months.most_common(1)[0][0] if months else None
 
 
 def _grid(sheet, max_row, max_col):
@@ -184,36 +263,51 @@ def to_cents(value):
         return None
 
 
-def _meter_rows(grid):
-    rows, skipped = [], 0
-    for index in range(MRPH_FIRST_ROW, len(grid) + 1):
-        serial = _cell(grid, index, 2)
-        name = _text(_cell(grid, index, 3))
+def _meter_rows(grid, layout):
+    rows, skipped, seen = [], 0, set()
+    for index in range(layout.first_row, len(grid) + 1):
+        serial = _cell(grid, index, layout.serial)
+        name = _text(_cell(grid, index, layout.name))
+        if rows and 'TOTAL CONSUMPTION' in name.upper():
+            break  # below the total 1G keeps an old side list with its own numbering
         if isinstance(serial, bool) or not isinstance(serial, int) or not name:
             skipped += 1 if name else 0
             continue
-        type_code = _text(_cell(grid, index, 5)).upper()
-        route = _text(_cell(grid, index, 6)).upper()
+        if serial in seen:
+            raise UserError(f'Phase {layout.phase}: number {serial} is used twice in "{layout.meter_sheet}" '
+                            f'(again on row {index}). Give each homeowner their own number, then upload again.')
+        seen.add(serial)
+        written = _text(_cell(grid, index, layout.type)).upper()
+        status = _text(_cell(grid, index, layout.status_code)).upper()
+        category = CATEGORY_CODES.get(written, '')
+        if layout.status_code:  # there the type column also holds free remarks, which mean nothing to the billing
+            type_code = status or (written if category or written in STATUS_CODES else '')
+        else:
+            type_code = written
+        route = _text(_cell(grid, index, layout.route)).upper()
         rows.append(MeterRow(
-            sheet_row=index, serial=serial, account_no=f'{PHASE_CODE}-{serial:04d}', name=name,
-            address=_text(_cell(grid, index, 4)), type_code=type_code, category=CATEGORY_CODES.get(type_code, ''),
-            route=route if route in ('S', 'N') else '', meter_no=_text(_cell(grid, index, 7)),
-            present=_reading(_cell(grid, index, 8)), present_on=parse_day(_cell(grid, index, 9)),
-            previous=_reading(_cell(grid, index, 10)), previous_on=parse_day(_cell(grid, index, 11))))
+            sheet_row=index, serial=serial, account_no=f'{layout.phase}-{serial:04d}', name=name,
+            address=_text(_cell(grid, index, layout.address)), type_code=type_code, category=category,
+            route=route if route in ('S', 'N') else '',
+            meter_no=_text(_cell(grid, index, layout.new_meter_no)) or _text(_cell(grid, index, layout.meter_no)),
+            present=_reading(_cell(grid, index, layout.present)), present_on=parse_day(_cell(grid, index, layout.present_on)),
+            previous=_reading(_cell(grid, index, layout.previous)), previous_on=parse_day(_cell(grid, index, layout.previous_on))))
     return rows, skipped
 
 
 # --- statement blocks ---------------------------------------------------------------------------
 
-def _soa_blocks(sheet, formulas, values, period, dues_cents):
-    starts = [(row, col) for row in range(1, len(formulas) + 1) for col in (1, 2)
+def _soa_blocks(sheet, formulas, values, period, dues_cents, layout):
+    starts = [(row, col) for row in range(1, len(formulas) + 1) for col in layout.name_columns
               if _text(_cell(formulas, row, col)).upper().startswith('NAME')]
-    is_current = _sheet_period(formulas, values) == period
+    # Only Phase 1D keeps an old month's statements in a visible sheet of their own. Elsewhere the one SOA
+    # sheet is this month's even when nobody updated the date typed at its top.
+    is_current = len(layout.soa_sheets) == 1 or _sheet_period(formulas, values) == period
     blocks = []
     for position, (row, base) in enumerate(starts):
         next_start = starts[position + 1][0] if position + 1 < len(starts) else row + BLOCK_SPAN
         last = min(next_start - 1, row + BLOCK_SPAN)
-        blocks.append(_block(sheet, formulas, values, row, base, last, is_current, dues_cents))
+        blocks.append(_block(sheet, formulas, values, row, base, last, is_current, dues_cents, layout))
     return blocks
 
 
@@ -228,15 +322,22 @@ def _sheet_period(formulas, values):
     return None
 
 
-def _block(sheet, formulas, values, start, base, last, is_current, dues_cents):
-    block = SoaBlock(sheet, start, _text(_cell(values, start, base + 1)), _text(_cell(values, start + 2, base + 1)), is_current=is_current)
+def _block(sheet, formulas, values, start, base, last, is_current, dues_cents, layout):
+    # 1G has one more line between NAME and METER NO. than the other phases.
+    meter_row = next((row for row in range(start + 1, start + 5)
+                      if _text(_cell(values, row, base)).upper().startswith('METER')), start + 2)
+    block = SoaBlock(sheet, start, _text(_cell(values, start, base + 1)), _text(_cell(values, meter_row, base + 1)), is_current=is_current)
     texts = []
+    lines = []  # (row, label, cells F..J) of the charges column, down to the total
     for row in range(start, last + 1):
         label_formula = _cell(formulas, row, base)
         if _text(label_formula).upper().startswith('PRESENT READING'):
-            block.link_row = _link_row(_cell(formulas, row, base + 3))
+            block.link_row = _link_row(_cell(formulas, row, base + 3), layout)
         if block.total_cents is None:
-            _classify_line(block, row, _text(_cell(values, row, base + 5)), _cell(values, row, base + 9), dues_cents, texts)
+            label, cells = _text(_cell(values, row, base + 5)), [_cell(values, row, base + offset) for offset in range(6, 10)]
+            lines.append((row, label, cells))
+            if 'TOTAL AMOUNT DUE' in label.upper():
+                block.total_cents = to_cents(cells[-1]) or 0
         waiting_for_former = False
         for col in range(base + NOTE_COLUMN_OFFSET, SOA_MAX_COL + 1):
             raw = _cell(formulas, row, col)
@@ -257,43 +358,105 @@ def _block(sheet, formulas, values, start, base, last, is_current, dues_cents):
                     if not name or name == block.former_owner:
                         continue
                 texts.append(text)
+    _classify_lines(block, lines, dues_cents, texts)
+    block.issued_on = next((day for row in range(start, start + 4) for offset in range(5, 9)
+                            if 'ISSUED' in _text(_cell(values, row, base + offset)).upper()
+                            if (day := parse_day(_cell(values, row, base + offset + 1)))), '')
+    block.category_hint = next((CATEGORY_CODES[word] for row in (start, start + 1) for offset in range(5, 10)
+                                if (word := _text(_cell(values, row, base + offset)).upper()) in CATEGORY_CODES), '')
     block.notes = texts
     block.status_hint = status_from_notes(texts)
     return block
 
 
-def _link_row(formula):
-    match = MRPH_REFERENCE.search(_text(formula))
-    if match and match[1].upper() in LINK_COLUMNS:
+def _link_row(formula, layout):
+    match = re.search(r"'?" + re.escape(layout.meter_sheet) + r"\s*'?!\$?([A-Z]{1,2})\$?(\d+)", _text(formula), re.IGNORECASE)
+    if match and match[1].upper() in layout.link_columns:
         return int(match[2])
     return 0
 
 
-def _classify_line(block, row, label, amount, dues_cents, texts):
-    """Sort one SOA line into current charges, carried (opening) amounts, or notes."""
+def _classify_lines(block, lines, dues_cents, texts):
+    """Sort a statement's lines into this month's water (recalculated by the system), carried (opening)
+    amounts, and notes. Everything from the first bracket down to 'Total cu m' is this month's water, however
+    its label is spelled; a 'Water Bill' below that total is an earlier month still unpaid."""
+    water_end = next((index for index, (_, label, _) in enumerate(lines) if label.upper().startswith('TOTAL CU')), -1)
+    water_start = next((index for index, (_, label, _) in enumerate(lines) if BRACKET_LABEL.match(label.upper())), 0)
+    dues_lines = []
+    for index, (row, label, cells) in enumerate(lines):
+        upper, cents = label.upper(), to_cents(cells[-1])
+        if 'TOTAL AMOUNT DUE' in upper:
+            continue
+        if (water_start <= index < water_end or BRACKET_LABEL.match(upper) or upper.startswith('MINIMUM')
+                or any(BRACKET_MARK.match(_text(cell)) or _text(cell).upper().startswith('MINIMUM') for cell in cells[:-1])):
+            block.water_cents += cents or 0
+            continue
+        if not upper:
+            continue
+        if upper.startswith('TOTAL') or any(upper.startswith(h) for h in HEADER_LABELS):
+            continue
+        if upper == 'WATER BILL' and index < max(water_end, 1) or upper == 'WATER BILL' and water_end < 0 and not _coverage(cells):
+            continue  # the heading of this month's water
+        if DUES_LABEL.match(upper):
+            dues_lines.append((row, cents or 0))
+        elif cents:
+            block.opening.append({'memo': _carried_label(label, cells), 'cents': cents, 'row': row})
+        elif cents is None and not upper.startswith('=') and not re.fullmatch(r'[A-Z]', upper):
+            texts.append(label)
+    # Only extra months are carried; a smaller or empty dues line is left for the reconciliation
+    # report to show, never turned into a credit nobody paid.
+    block.dues_cents = sum(cents for _, cents in dues_lines)
+    extra = block.dues_cents - dues_cents
+    if extra > 0:
+        # Dues arrears are paid with the cashier's "monthly dues" box, not with the water bill.
+        block.opening.append({'memo': EXTRA_DUES, 'cents': extra, 'row': dues_lines[0][0], 'purpose': 'dues'})
+    for line in _lines_left_out_of_total(block):
+        block.opening.remove(line)
+        texts.append(f"Listed on the statement but not counted in its total: {line['memo']} {line['cents'] / 100:,.2f}")
+
+
+def unexplained_cents(block):
+    """What the statement's total has beyond the lines read from it; 0 when they add up (to the peso: the office
+    rounds some totals). None without a total."""
+    if block.total_cents is None:
+        return None
+    dues = min(block.dues_cents, block.dues_cents - sum(line['cents'] for line in block.opening if line['memo'] == EXTRA_DUES))
+    difference = block.total_cents - block.water_cents - dues - sum(line['cents'] for line in block.opening)
+    return 0 if abs(difference) < 100 else difference
+
+
+def _lines_left_out_of_total(block):
+    """Staff leave a paid month's line on the statement and take it out of the TOTAL formula only. The total is
+    what the homeowner was asked to pay, so the line (or the few lines) that explain the gap are not owed."""
+    over = unexplained_cents(block)
+    if over is None or over >= 0 or len(block.opening) > 10:
+        return []
+    for size in range(1, min(3, len(block.opening)) + 1):
+        for lines in combinations(block.opening, size):
+            if abs(sum(line['cents'] for line in lines) + over) < 100:
+                return list(lines)
+    return []
+
+
+def _coverage(cells):
+    """The period typed beside an earlier month's charge: 'September 12 to October 11, 2026', 'August', or ''."""
+    days = [cell.date() if isinstance(cell, datetime) else cell for cell in cells[:-1] if isinstance(cell, date)]
+    if len(days) >= 2:
+        first, last = days[0], days[1]
+        start = f'{first:%B} {first.day}' + (f', {first.year}' if first.year != last.year else '')
+        return f'{start} to {last:%B} {last.day}, {last.year}'
+    if days:
+        return f'{days[0]:%B} {days[0].year}'
+    words = [_text(cell) for cell in cells[:-1] if isinstance(cell, str) and _text(cell)]
+    return ' '.join(words)
+
+
+def _carried_label(label, cells):
+    """What an old charge is called from now on, in words that still make sense on next month's statement."""
     upper = label.upper()
-    cents = to_cents(amount)
-    if not upper:
-        return
-    if 'TOTAL AMOUNT DUE' in upper:
-        block.total_cents = cents if cents is not None else 0
-        return
-    if upper.startswith('TOTAL') or any(upper.startswith(h) for h in HEADER_LABELS):
-        return
-    if BRACKET_LABEL.match(upper) or upper == 'WATER BILL':
-        return  # this month's water, recalculated by the system
-    if upper.startswith('MONTHLY DUES'):
-        # Only extra months are carried; a smaller or empty dues line is left for the reconciliation
-        # report to show, never turned into a credit nobody paid.
-        extra = (cents or 0) - dues_cents
-        if extra > 0:
-            # Dues arrears are paid with the cashier's "monthly dues" box, not with the water bill.
-            block.opening.append({'memo': 'Monthly dues - extra months', 'cents': extra, 'row': row, 'purpose': 'dues'})
-        return
-    if cents:
-        block.opening.append({'memo': label, 'cents': cents, 'row': row})
-    elif cents is None and not upper.startswith('=') and not re.fullmatch(r'[A-Z]', upper):
-        texts.append(label)
+    name = 'Water bill' if upper == 'WATER BILL' else 'System loss' if upper in ('SYS LOSS', 'SYSTEM LOSS', 'SYS. LOSS') else label
+    covered = _coverage(cells)
+    return f'{name}, {covered}' if covered else name
 
 
 def status_from_notes(texts):

@@ -29,7 +29,8 @@ CATEGORY_OPTIONS = (('residential', 'Residential'), ('commercial', 'Commercial')
 STATUS_OPTIONS = (('active', 'Active'), ('disconnected', 'Disconnected'), ('closed', 'Closed'))
 FIX_LABELS = {
     'missing_address': 'Save address', 'unknown_type': 'Save type', 'duplicate_name': 'Keep as a separate homeowner',
-    'reading_problem': 'Save readings', 'unlinked_block': 'Match to this account', 'name_changed': 'Use the new name',
+    'reading_problem': 'Save readings', 'unlinked_block': 'Match to this account',
+    'total_mismatch': 'Save this old balance', 'name_changed': 'Use the new name',
 }
 IMPORT_CRUMB = ('Import Excel', '/import')
 
@@ -44,18 +45,18 @@ def import_page(req):
 def _upload_page(req, problem='', status=200):
     """The upload form; a refused file comes back here with the reason on top so they can pick again."""
     with db.connect() as c:
-        recent = c.all('SELECT id, filename, period, status, uploaded_at FROM import_batches ORDER BY uploaded_at DESC LIMIT 20')
-    rows = [[_link(f"/import/{b['id']}", b['filename']), _month(b['period']), db.office_day(b['uploaded_at']),
+        recent = c.all('SELECT id, filename, period, phase, status, uploaded_at FROM import_batches ORDER BY uploaded_at DESC, phase LIMIT 40')
+    rows = [[_link(f"/import/{b['id']}", b['filename']), f"Phase {b['phase']}", _month(b['period']), db.office_day(b['uploaded_at']),
              ui.pill('Applied', 'success') if b['status'] == 'applied' else ui.pill('Being checked', 'warn')] for b in recent]
     form = ui.form('/import', req.user['csrf'], ui.field('Excel workbook (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
-                                                         hint='The monthly SOA workbook, for example "PHASE 1D SOA OCTOBER 2026.xlsx". Up to 25 MB.'),
+                                                         hint='The monthly SOA workbook of any phase (1A, 1B, 1C with 3, 1D, 1E, 1G, 2). Up to 25 MB.'),
                    'Upload and check', multipart=True)
     body = ui.join([
         ui.notice(problem, 'danger') if problem else '',
         ui.heading('Import Excel', 'Bring homeowners, readings and old balances in from the SOA workbook.'),
         ui.notice('Nothing changes until you press Apply on the next screen. The file itself is not kept.'),
         form,
-        ui.section('Earlier imports', ui.table(['File', 'Billing month', 'Uploaded', 'Status'], rows, empty='No imports yet.')),
+        ui.section('Earlier imports', ui.table(['File', 'Phase', 'Billing month', 'Uploaded', 'Status'], rows, empty='No imports yet.')),
     ])
     return req.page('Import Excel', body, active='import', status=status)
 
@@ -75,21 +76,26 @@ def upload(req):
         existing = batches.find_by_hash(c, digest)
         dues = billing.get_setting(c, 'dues_cents')
     if existing:
-        return Response.redirect(f'/import/{existing}', ('info', 'This exact file was uploaded before. Here is that import.'))
+        return Response.redirect(f'/import/{existing[0]}', ('info', 'This exact file was uploaded before. Here is that import.'))
     try:
         parsed = workbook.parse(upload_file.data, dues)
     except UserError as error:
         return _upload_page(req, f'{_short_name(upload_file.filename)}: {error}', 400)
     try:
         with db.transaction() as c:
-            batch_id = batches.stage(c, parsed, sha256=digest, filename=upload_file.filename, user=req.user)
+            staged = batches.stage_all(c, parsed, sha256=digest, filename=upload_file.filename, user=req.user)
+    except UserError as error:
+        return _upload_page(req, f'{_short_name(upload_file.filename)}: {error}', 400)
     except db.IntegrityError:
         with db.connect() as c:
             existing = batches.find_by_hash(c, digest)
-        if existing is None:
+        if not existing:
             raise
-        return Response.redirect(f'/import/{existing}', ('info', 'This exact file was uploaded before. Here is that import.'))
-    return Response.redirect(f'/import/{batch_id}', ('success', f'Workbook read: {len(parsed.rows)} homeowners found. Check the list below.'))
+        return Response.redirect(f'/import/{existing[0]}', ('info', 'This exact file was uploaded before. Here is that import.'))
+    found = ', '.join(f'Phase {book.phase} ({len(book.rows)} homeowners)' for book in parsed)
+    if len(staged) > 1:  # the 1C file also holds Phase 3: each phase is checked and applied on its own
+        return Response.redirect('/import', ('success', f'Workbook read: {found}. Open each one below, check it and press Apply.'))
+    return Response.redirect(f'/import/{staged[0]}', ('success', f'Workbook read: {found}. Check the list below.'))
 
 
 def _workbook_problem(upload_file):
@@ -126,7 +132,7 @@ def review_page(req):
     summary = batch['summary']
     states = _count_states(results)
     parts = [
-        ui.heading(batch['filename'], f"Billing month {_month(batch['period'])}",
+        ui.heading(batch['filename'], f"Phase {batch['phase']} · billing month {_month(batch['period'])}",
                    actions=ui.button_link('/import', 'All imports', kind='secondary'), crumbs=[IMPORT_CRUMB, batch['filename']]),
         ui.figures([('Homeowners found', f"{summary.get('rows', 0):,}"), ('Statements matched', f"{summary.get('linked_blocks', 0):,} of {summary.get('blocks', 0):,}"),
                     ('Things to check', f'{open_total:,}')]),
@@ -195,7 +201,7 @@ def _reconcile_figures(batch, states):
 def _apply_section(req, batch, open_total):
     if open_total:
         return ui.section('Apply', ui.notice(f'{open_total} things still need checking before you can apply.', 'warn'))
-    body = ui.form(f"/import/{batch['id']}/apply", req.user['csrf'], '', 'Apply import', confirm='Yes, apply it now')
+    body = ui.form(f"/import/{batch['id']}/apply", req.user['csrf'], ui.remarks(), 'Apply import', confirm='Yes, apply it now')
     return ui.section('Apply', ui.notice('Applying adds or updates homeowners, readings, old balances and notes. It can only be done once.') + body)
 
 
@@ -217,7 +223,7 @@ def issues_page(req):
     items = [_issue_item(req, batch, issue, skip_label, editable) for issue in issues]
     skip_all = ''
     if editable and open_count > 1:
-        skip_all = ui.form(f"/import/{batch['id']}/skip-all", req.user['csrf'], ui.raw(f'<input type="hidden" name="kind" value="{ui.esc(kind)}">'),
+        skip_all = ui.form(f"/import/{batch['id']}/skip-all", req.user['csrf'], ui.raw(f'<input type="hidden" name="kind" value="{ui.esc(kind)}">') + ui.remarks(),
                            f'{skip_label}: all {open_count}', danger=True, confirm=f'Yes, {skip_label.lower()} for all {open_count}')
     body = ui.join([
         ui.heading(title, f'{open_count} still to check', actions=ui.button_link(f"/import/{batch['id']}", 'Back to the import', kind='secondary'),
@@ -246,6 +252,8 @@ def _fix_fields(issue):
         return ui.select('Type', 'category', CATEGORY_OPTIONS) + ui.select('Status', 'status', STATUS_OPTIONS)
     if kind == 'reading_problem':
         return ui.field('Previous reading', 'previous', attrs='inputmode="decimal"') + ui.field('Present reading', 'present', attrs='inputmode="decimal"')
+    if kind == 'total_mismatch':
+        return ui.field('Old balance to carry (this month not included)', 'owed', attrs='inputmode="decimal"', hint='Type 0 if nothing is owed.')
     if kind == 'unlinked_block':
         return ui.field('Account number', 'account_no', hint='As shown on this import, for example 1D-0042.')
     return ui.raw('')
@@ -255,7 +263,7 @@ def _fix_fields(issue):
 def resolve_issue(req, c):
     batch_id = req.params['id']
     action = req.choice('action', ('fix', 'skip'), 'action')
-    values = {name: req.text(name, name, limit=200, required=False) for name in ('address', 'category', 'status', 'previous', 'present', 'account_no')}
+    values = {name: req.text(name, name, limit=200, required=False) for name in ('address', 'category', 'status', 'previous', 'present', 'account_no', 'owed')}
     kind = c.scalar('SELECT kind FROM import_issues WHERE id = ? AND batch_id = ?', (req.params['issue_id'], batch_id)) or ''
     changed = batches.resolve_issue(c, batch_id, req.params['issue_id'], action, values, req.user)
     target = f'/import/{batch_id}/issues?kind={quote(kind)}' if kind else f'/import/{batch_id}'

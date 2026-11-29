@@ -72,7 +72,7 @@ def lock_banner(holder, entity, entity_id, *, can_take_over, csrf, back):
     if can_take_over:
         take = ui.form('/locks/take-over', csrf, ui.raw(
             f'<input type="hidden" name="entity" value="{ui.esc(entity)}"><input type="hidden" name="entity_id" value="{ui.esc(entity_id)}">'
-            f'<input type="hidden" name="back" value="{ui.esc(back)}">'),
+            f'<input type="hidden" name="back" value="{ui.esc(back)}">') + ui.reason('Why take it over?'),
             'Take over editing', danger=True,
             confirm=f"{holder['user_name']} may lose what they typed. Take over editing?")
     return ui.raw(f'<div class="lock-banner" data-lock-wait data-entity="{ui.esc(entity)}" data-entity-id="{ui.esc(entity_id)}">'

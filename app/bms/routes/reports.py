@@ -95,9 +95,10 @@ def collections_report(req):
             [[exports.PURPOSE_LABELS.get(r['purpose'], r['purpose']), f"{r['n']:,}", ui.money(r['total'])] for r in by_purpose],
             empty='No payments in this range.', numeric_cols=(1, 2)),
             lead='One receipt can pay several parts, so it is counted once in each part it paid.'),
-        ui.section('By phase', ui.table(['Phase', 'Payments', 'Total'],
-                                        [[r['phase'], f"{r['n']:,}", ui.money(r['total'])] for r in by_phase],
-                                        empty='No payments in this range.', numeric_cols=(1, 2))),
+        ui.section('By phase', ui.join([
+            ui.bar_chart('Money received from each phase', [(r['phase'], r['total'], ui.money(r['total'])) for r in by_phase]),
+            ui.table(['Phase', 'Payments', 'Total'], [[r['phase'], f"{r['n']:,}", ui.money(r['total'])] for r in by_phase],
+                     empty='No payments in this range.', numeric_cols=(1, 2))])),
         ui.section('By payment method', ui.table(['Method', 'Payments', 'Total'],
                                                  [[r['method'].title(), f"{r['n']:,}", ui.money(r['total'])] for r in by_method],
                                                  empty='No payments in this range.', numeric_cols=(1, 2))),
@@ -136,13 +137,14 @@ def _filter_query(phase_id, search, **more):
 
 
 def _usage_order(months):
+    read = billing.READ.replace('r.', 'u.')
     used = ('(SELECT CAST(u.present AS NUMERIC) - CAST(u.previous AS NUMERIC) FROM readings u '
-            'WHERE u.account_id = a.id AND u.period = ?)')
+            f'WHERE u.account_id = a.id AND u.period = ? AND {read})')
     return {'account': 'a.account_no', 'name': 'LOWER(a.name)',
             **{f'm{i}': (used, (month,)) for i, month in enumerate(months)},
             'avg': ('(SELECT AVG(CAST(u.present AS NUMERIC) - CAST(u.previous AS NUMERIC)) FROM readings u '
-                    'WHERE u.account_id = a.id AND u.period >= ? AND u.period <= ?)', (months[0], months[-1])),
-            'flag': ("(SELECT NULLIF(u.flag, '') FROM readings u WHERE u.account_id = a.id AND u.period = ?)", (months[-1],))}
+                    f'WHERE u.account_id = a.id AND u.period >= ? AND u.period <= ? AND {read})', (months[0], months[-1])),
+            'flag': (f"(SELECT NULLIF(u.flag, '') FROM readings u WHERE u.account_id = a.id AND u.period = ? AND {read})", (months[-1],))}
 
 
 @route('GET', '/reports/aging', roles=REPORT_ROLES)
@@ -250,7 +252,7 @@ def disconnection_letters(req):
     e = ui.esc
     today = statements.long_date(db.today())
     letters = ''.join(f"""<article class="doc doc-page letter">
-<header class="soa-head"><div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.jpg" alt="" width="64" height="64">
+<header class="soa-head"><div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.png" alt="" width="64" height="64">
 <div><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-line">{e(settings['association_address'])}</p></div></div></header>
 <p>{e(today)}</p>
 <p><strong>{e(r['name'])}</strong><br>{e(r['address'])}<br>Account no. {e(r['account_no'])}</p>
@@ -281,7 +283,8 @@ def consumption_report(req):
             raise NotFound('That billing month is not valid.')
         settings = statements.office_settings(c)
         rows = c.all(
-            'SELECT a.phase_id, r.previous, r.present FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ?',
+            'SELECT a.phase_id, r.previous, r.present FROM readings r JOIN accounts a ON a.id = r.account_id '
+            f'WHERE r.period = ? AND {billing.READ}',
             (period,))
         phases = load_phases(c)
         month_rates = billing.period_bulk_rates(c, period)
@@ -296,7 +299,7 @@ def consumption_report(req):
     for row in rows:
         per_phase[row['phase_id']][0] += 1
         per_phase[row['phase_id']][1] += Decimal(row['present']) - Decimal(row['previous'])
-    table_rows, total_m3, total_cost, total_billed = [], Decimal(0), 0, 0
+    table_rows, bars, total_m3, total_cost, total_billed = [], [], Decimal(0), 0, 0
     for phase in phases:  # every phase in the database, in the office's order; phases with no readings are skipped
         if phase['id'] not in per_phase:
             continue
@@ -305,6 +308,7 @@ def consumption_report(req):
         water = billed.get(phase['id']) or 0
         total_m3, total_cost, total_billed = total_m3 + used, total_cost + cost, total_billed + water
         table_rows.append([phase['name'], f'{count:,}', f'{used:,}', ui.money(cost), ui.money(water)])
+        bars.append((phase['name'], used, f'{used:,} m³'))
     bulk_text = req.query.get('bulk', '').strip()
     loss_section = ''
     if bulk_text:
@@ -332,6 +336,7 @@ def consumption_report(req):
         ui.heading('Water use and system loss', f"{statements.month_label(period)} · Maynilad bulk rate ₱{rate} per m³",
                    crumbs=[REPORTS_CRUMB, 'Water use']),
         form,
+        ui.bar_chart(f'Water used by each phase, {statements.month_label(period)}', bars),
         ui.table(['Phase', 'Meters read', 'Used (m³)', 'Cost at bulk rate', 'Water billed (issued)'], table_rows,
                  empty='No readings for this month.', numeric_cols=(1, 2, 3, 4), foot=total_row),
         loss_section,
@@ -368,7 +373,8 @@ def usage_report(req):
             where, params = where + ' AND a.phase_id = ?', params + (phase_id,)
         if flag != 'all':
             flag_sql = "u.flag <> ''" if flag == 'flagged' else 'u.flag = ?'
-            where += f' AND EXISTS (SELECT 1 FROM readings u WHERE u.account_id = a.id AND u.period = ? AND {flag_sql})'
+            where += f' AND EXISTS (SELECT 1 FROM readings u WHERE u.account_id = a.id AND u.period = ? AND {flag_sql} '
+            where += f"AND u.flag <> '{billing.TAKEN_BACK}')"
             params += (period,) + (() if flag == 'flagged' else (flag,))
         total = c.scalar(f'SELECT COUNT(*) FROM accounts a{where}', params)
         pages = max(1, math.ceil(total / PAGE_SIZE))
@@ -379,8 +385,8 @@ def usage_report(req):
         used = {}
         if accounts:
             marks = ', '.join('?' for _ in accounts)
-            for r in c.all(f'SELECT account_id, period, previous, present, flag FROM readings WHERE period >= ? AND period <= ? '
-                           f'AND account_id IN ({marks})', (months[0], period) + tuple(a['id'] for a in accounts)):
+            for r in c.all('SELECT r.account_id, r.period, r.previous, r.present, r.flag FROM readings r '
+                           f'WHERE r.period >= ? AND r.period <= ? AND {billing.READ} AND r.account_id IN ({marks})', (months[0], period) + tuple(a['id'] for a in accounts)):
                 used[(r['account_id'], r['period'])] = (Decimal(r['present']) - Decimal(r['previous']), r['flag'])
     rows = []
     for a in accounts:
@@ -421,7 +427,7 @@ def alerts_page(req):
         table_rows = []
         for alert in grouped[kind]:
             link = ui.button_link(alert['link'], 'Open', kind='secondary') if alert['link'] else ''
-            resolve = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], '', 'Mark as done') if can_resolve else ''
+            resolve = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done') if can_resolve else ''
             severity = {'urgent': ui.pill('Urgent', 'danger'), 'warn': ui.pill('Check', 'warn'), 'info': ui.pill('Note', 'info')}[alert['severity']]
             table_rows.append([severity, alert['title'], db.office_day(alert['created_at']), link, resolve])
         sections.append(ui.section(label, ui.table(['', 'What', 'Since', '', ''], table_rows)))
@@ -437,6 +443,7 @@ def resolve_alert(req, c):
         raise NotFound('That alert was not found.')
     if not alerts.resolve_alert(c, alert['kind'], alert['key'], req.user):
         return Redirect('/alerts', ('info', 'That alert was already marked as done.'))
+    audit.log(c, req.user, 'alert.resolve', 'alert', req.params['id'], {'alert_state': 'open'}, {'alert_state': 'done'})
     return Redirect('/alerts', ('success', 'Alert marked as done.'))
 
 

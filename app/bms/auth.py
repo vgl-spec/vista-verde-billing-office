@@ -89,7 +89,7 @@ def create_user(c, username, display_name, password, role, *, actor=None, must_c
         })
     except db.IntegrityError:
         raise UserError('That username is already taken.') from None
-    audit.log(c, actor, 'user.create', 'user', user_id, None, {'username': cleaned, 'role': role})
+    audit.log(c, actor, 'user.create', 'user', user_id, None, {'username': cleaned, 'role': role, 'active': True})
     return user_id
 
 

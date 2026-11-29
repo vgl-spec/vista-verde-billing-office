@@ -19,7 +19,7 @@ EDIT_FIELDS = {'account_no': 'Account number', 'name': 'Name', 'address': 'Addre
                'water_source': 'Water source', 'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status'}
 STATUS_PILLS = {'active': 'success', 'disconnected': 'warn', 'closed': 'neutral'}
 KIND_LABELS = {
-    'water': 'Water', 'dues': 'Association dues', 'penalty': 'Penalty', 'system_loss': 'System loss',
+    'water': 'Water', 'dues': 'Monthly dues', 'penalty': 'Penalty', 'system_loss': 'System loss',
     'other': 'Other charge', 'opening': 'Opening balance', 'payment': 'Payment', 'reversal': 'Reversal',
     'adjustment': 'Adjustment',
 }
@@ -107,8 +107,8 @@ def search_clause(search):
 
 
 def load_phases(c):
-    """Phases in the office's order: Phase 1D (the pilot) first, then the rest by code."""
-    return c.all("SELECT id, code, name FROM phases ORDER BY CASE WHEN code = '1D' THEN 0 ELSE 1 END, code")
+    """Every phase of the village, in the office's order (1A, 1B ... 2, 3)."""
+    return c.all('SELECT id, code, name FROM phases ORDER BY code')
 
 
 # --- add ---------------------------------------------------------------------------------------------------------
@@ -118,11 +118,13 @@ def new_account_page(req):
     with db.connect() as c:
         phases = load_phases(c)
     fields = ui.join([
-        ui.select('Phase', 'phase_id', [(p['id'], p['name']) for p in phases]),
+        # Nothing preselected: a new homeowner must never land in the first phase of the list by accident.
+        ui.select('Phase', 'phase_id', [('', 'Choose the phase'), *((p['id'], p['name']) for p in phases)]),
         ui.field('Account number', 'account_no', hint='The number used in the Excel sheet.'),
         _shared_fields({}),
         ui.field('Meter number', 'meter_no', required=False),
         ui.field('Starting meter reading', 'start_reading', required=False, hint='Needed only when a meter number is entered.', attrs='inputmode="decimal"'),
+        ui.remarks(),
     ])
     body = ui.heading('Add homeowner', crumbs=[('Homeowners', '/accounts'), 'Add homeowner']) + ui.form('/accounts/new', req.user['csrf'], fields, 'Save homeowner',
                                                   secondary=ui.button_link('/accounts', 'Cancel', kind='secondary'))
@@ -147,7 +149,8 @@ def create_account(req, c):
     })
     if meter_no:
         c.insert('meters', {'account_id': account_id, 'meter_no': meter_no, 'start_reading': start_reading})
-    audit.log(c, req.user, 'account.create', 'account', account_id, None, {**values, 'phase_id': phase_id})
+    audit.log(c, req.user, 'account.create', 'account', account_id, None,
+              {**values, 'phase_id': phase_id, 'status': 'active', 'meter_no': meter_no, 'start_reading': start_reading})
     return Redirect(f'/accounts/{account_id}', ('success', f"{values['name']} was added."))
 
 
@@ -168,7 +171,8 @@ def edit_account_page(req):
         body = heading + banner + ui.raw('<fieldset class="locked-fields" disabled>') + fields + ui.raw('</fieldset>')
         return req.page('Edit homeowner', body, active='accounts', live=False)
     form_fields = ui.join([fields, editing.version_fields(account['version'], _edit_text(account)),
-                           editing.lock_marker('accounts', account['id'])])
+                           editing.lock_marker('accounts', account['id']), ui.reason('Why is it being changed?', hint=(
+                               'Required. For example: new owner per deed of sale; commercial since November.'))])
     body = heading + ui.form(f"/accounts/{account['id']}/edit", req.user['csrf'], form_fields, 'Save changes',
                              secondary=ui.button_link(f"/accounts/{account['id']}", 'Cancel', kind='secondary'))
     return req.page('Edit homeowner', body, active='accounts', live=False)
@@ -179,7 +183,7 @@ def _edit_text(account):
     return {name: account[name] or '' for name in EDIT_FIELDS}
 
 
-@route('POST', '/accounts/{id}/edit', roles=EDIT_ROLES)
+@route('POST', '/accounts/{id}/edit', roles=EDIT_ROLES, reason=True)
 def update_account(req, c):
     account = _load_account(c, req.params['id'])
     other = editing.holder_other_than(c, 'accounts', account['id'], req.user)
@@ -263,6 +267,7 @@ def account_detail(req):
         ui.button_link(f'/payments/cashier?account={account_id}', 'Record payment'),
         ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/edit', 'Edit details', kind='secondary') if can_edit else '',
+        ui.button_link(f'/activity?record=account:{account_id}', 'History', kind='secondary') if req.user['role'] == 'admin' else '',
     ])
     body = ui.join([
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}", actions=actions,
@@ -299,15 +304,13 @@ def office_notes(account):
 
 
 ADJUST_DIRECTIONS = (('credit', 'Lower the balance (credit)'), ('charge', 'Raise the balance (charge)'))
-MAX_ADJUST_REASON = 200
 
 
 def _adjust_section(req, account):
     fields = ui.join([
         ui.select('What to do', 'direction', ADJUST_DIRECTIONS),
         ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
-        ui.field('Reason', 'reason', attrs=f'maxlength="{MAX_ADJUST_REASON}"',
-                 hint='Required, kept in the audit trail. For example: board approved waiver of Sep penalty.'),
+        ui.reason(hint='Required, kept in the activity log. For example: board approved waiver of Sep penalty.'),
     ])
     form = ui.form(f"/accounts/{account['id']}/adjust", req.user['csrf'], fields, 'Save correction',
                    confirm='Change this homeowner’s balance? It is recorded with your name and the reason.')
@@ -315,7 +318,7 @@ def _adjust_section(req, account):
                       lead='For agreed corrections only. Nothing is erased: the correction is a new line in the ledger.')
 
 
-@route('POST', '/accounts/{id}/adjust', roles=('admin',))
+@route('POST', '/accounts/{id}/adjust', roles=('admin',), reason=True)
 def adjust_balance(req, c):
     """A controlled balance correction (site visit 4.8): admin only, reason required, a new ledger line, audited."""
     account = _load_account(c, req.params['id'])
@@ -323,13 +326,13 @@ def adjust_balance(req, c):
     amount = req.pesos('amount', 'Amount')
     if amount <= 0:
         raise UserError('The amount must be more than zero.')
-    reason = req.text('reason', 'Reason', limit=MAX_ADJUST_REASON)
+    reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
     signed = amount if direction == 'charge' else -amount
     entry_id = ledger.post(c, account['id'], 'adjustment', signed, period=None, memo=reason, user=req.user)
     audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
               {'amount_cents': signed, 'reason': reason, 'ledger_entry': entry_id})
     word = 'raised' if signed > 0 else 'lowered'
-    return Redirect(f"/accounts/{account['id']}", ('success', f'Balance {word} by {ui.money(amount)}. The reason is in the audit trail.'))
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Balance {word} by {ui.money(amount)}. The reason is in the activity log.'))
 
 
 def running_balance(entries):

@@ -15,7 +15,6 @@ The on-screen preview draws the form's own lines in gray; they never print excep
 """
 import hashlib
 import json
-import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
@@ -30,7 +29,6 @@ COPY_LABELS = ("Homeowner's copy", 'Office copy')
 WATER_OFFICE = 'Water Management'   # the sub-title on the office's water receipt and statement
 # What a payment line paid for, in the words printed on the receipt.
 PURPOSE_WORDS = {'bill': 'water bill', 'dues': 'monthly dues', 'misc': 'miscellaneous fees', '': 'account balance'}
-_EXCEL_TRACE = re.compile(r'\s*\(Excel [^)]*\)')   # import bookkeeping in old-balance memos; not for homeowners
 # The booklet's own words for a charge, short enough for its narrow particulars column.
 SHORT_KIND = {'water': 'Water Bill', 'system_loss': 'Sys Loss', 'penalty': 'Penalty', 'dues': 'Monthly Dues'}
 
@@ -159,7 +157,7 @@ def allocate(open_charges, amount_cents):
 def _charge_label(charge):
     if charge is None:
         return 'Advance payment (credit for future bills)'
-    return _EXCEL_TRACE.sub('', statements.describe_open_charge(charge))
+    return statements.describe_open_charge(charge)
 
 
 def short_label(charge):
@@ -170,7 +168,7 @@ def short_label(charge):
         return f'{SHORT_KIND[charge.kind]} {statements.short_month(charge.period)}'
     if charge.kind == 'opening':
         return 'Old Accounts'  # the unpaid balance carried over from the Excel statements
-    memo = _EXCEL_TRACE.sub('', charge.memo or '').removeprefix('Miscellaneous:').strip()
+    memo = statements.EXCEL_TRACE.sub('', charge.memo or '').removeprefix('Miscellaneous:').strip()
     return memo or statements.KIND_LABELS.get(charge.kind, charge.kind)
 
 
@@ -180,15 +178,8 @@ def _paid_for_words(line, allocations):
         return line['memo'].split(' · ', 1)[-1]
     if purpose == 'bill':
         periods = [ch.period for ch, _ in allocations if ch and ch.kind == 'water' and ch.period]
-        return f'Water bill {period_span(max(periods))}' if periods else 'Water bill, old balance'
+        return f'Water bill {statements.period_span(max(periods))}' if periods else 'Water bill, old balance'
     return PURPOSE_WORDS[purpose].capitalize()
-
-
-def period_span(period):
-    """'Oct 12 – Nov 11, 2026': the reading period a water bill covers, as the office writes it on receipts."""
-    start, end = statements.day_in(statements.add_months(period, -1), 12), statements.day_in(period, 11)
-    first = start.strftime('%b %d') if start.year == end.year else start.strftime('%b %d, %Y')
-    return f"{first} – {end.strftime('%b %d, %Y')}"
 
 
 # --- what lands in the particulars box ----------------------------------------------------------------------
@@ -329,7 +320,7 @@ def sample_model():
     loss = ledger.OpenCharge('l', 'system_loss', '2026-11', '2026-11-22', 'System loss', 21232, 21232)
     old = ledger.OpenCharge('o', 'opening', '2026-10', '2026-10-01', 'PREV. BILL', 11152, 11152)
     return {'payment': payment, 'allocations': [(water, 91072), (loss, 21232), (old, 11152)],
-            'paid_for': f"Water bill {period_span('2026-11')}", 'is_full': True, 'still_owed_cents': 0, 'balance_after_cents': 0,
+            'paid_for': f"Water bill {statements.period_span('2026-11')}", 'is_full': True, 'still_owed_cents': 0, 'balance_after_cents': 0,
             'is_water': True}
 
 
@@ -357,7 +348,7 @@ def _acknowledgement_copy(model, settings, copy_label, signature_url):
     return f"""<section class="rc-copy" aria-label="{e(copy_label)}">
 <p class="rc-copy-label">{e(copy_label)}</p>
 {voided}
-<header class="rc-org"><img class="rc-logo" src="/assets/vistaverde-logo.jpg" alt="" width="64" height="64">
+<header class="rc-org"><img class="rc-logo" src="/assets/vistaverde-logo.png" alt="" width="64" height="64">
   <div><p class="rc-org-name">{e(settings['association_name'])}</p><p class="rc-org-unit">{e(unit)}</p>
   <p class="rc-org-line">{e(settings['association_address'])}</p></div></header>
 <p class="rc-title"><span>{e(RECEIPT_TYPES['AR'])}</span><span class="rc-no">No. <strong>{e(payment['receipt_no'])}</strong></span></p>

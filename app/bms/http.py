@@ -9,7 +9,9 @@ Route handlers (registered with `@route`):
     raw=True handlers take (req) and return a Response, owning their own transactions. Only for
           flows the redirect model cannot express (sign in/out set cookies).
 Options: roles=(...) limits access (default: any signed-in user), public=True skips sign-in and
-CSRF (the handler must protect itself), max_body=N raises the 2 MB body cap for uploads.
+CSRF (the handler must protect itself), max_body=N raises the 2 MB body cap for uploads,
+reason=True refuses the save unless the form's `reason` says why. A reason or remark typed on any
+form (field `reason`, see ui.reason) goes onto every activity log entry that save writes.
 """
 import base64
 import hmac
@@ -26,7 +28,7 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import UserError, alerts, auth, db, ui
+from . import UserError, alerts, audit, auth, db, ui
 from .config import APP_DIR
 from .money import format_reading, parse_pesos, parse_reading
 
@@ -37,6 +39,8 @@ MAX_BODY_UPLOAD = 25 * 1024 * 1024
 MAX_FORM_FIELDS = 10000
 MAX_FIELD_NAME = 100
 CONNECTION_TIMEOUT_SECONDS = 60
+ERROR_LOG = 'errors.log'   # next to the database
+ERROR_LOG_MAX_BYTES = 1024 * 1024
 FLASH_KINDS = ('info', 'success', 'warn', 'danger')
 ASSET_ROOT = APP_DIR / 'assets'
 ASSET_TYPES = {
@@ -133,12 +137,13 @@ class Route:
     public: bool
     raw: bool
     max_body: int
+    reason: bool
 
 
 _ROUTES = []
 
 
-def route(method, pattern, *, roles=None, public=False, raw=False, max_body=MAX_BODY_DEFAULT):
+def route(method, pattern, *, roles=None, public=False, raw=False, max_body=MAX_BODY_DEFAULT, reason=False):
     if method not in ('GET', 'POST'):
         raise ValueError(f'Unsupported method {method!r}')
     if roles is not None and not set(roles) <= set(auth.ROLES):
@@ -146,7 +151,7 @@ def route(method, pattern, *, roles=None, public=False, raw=False, max_body=MAX_
 
     def register(handler):
         regex = re.compile(re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', pattern))
-        _ROUTES.append(Route(method, pattern, regex, handler, tuple(roles) if roles else (), public, raw, max_body))
+        _ROUTES.append(Route(method, pattern, regex, handler, tuple(roles) if roles else (), public, raw, max_body, reason))
         # Fewest placeholders first, so '/accounts/new' wins over '/accounts/{id}'.
         _ROUTES.sort(key=lambda r: (r.pattern.count('{'), -len(r.pattern)))
         return handler
@@ -374,9 +379,18 @@ def _dispatch(req, handler):
     req.load_form(*parse_form(handler.headers.get('Content-Type'), _read_body(handler, selected.max_body)))
     if not selected.public:
         _check_csrf(req)
-    if selected.raw or selected.public:
-        return selected.handler(req)
-    return _run_idempotent(req, selected)
+    with audit.typed_reason('' if selected.public else _typed_reason(req, selected.reason)):
+        if selected.raw or selected.public:
+            return selected.handler(req)
+        return _run_idempotent(req, selected)
+
+
+def _typed_reason(req, required):
+    """The reason or remarks on the form; refused when the action must be explained and this is not an explanation."""
+    text = req.text('reason', 'Reason', limit=ui.REASON_MAX, required=required)
+    if required and len(text) < ui.REASON_MIN:
+        raise UserError('Write the reason in a few words, so anyone reading the activity log later understands it.')
+    return text
 
 
 def _load_cookies(req):
@@ -511,7 +525,21 @@ def _static(path):
 def _log_failure(req, error):
     frames = traceback.extract_tb(error.__traceback__)
     where = ' <- '.join(f'{f.name}:{f.lineno}' for f in reversed(frames[-4:]))
-    print(f'ERROR {req.method} {req.path} {type(error).__name__} at {where}', file=sys.stderr, flush=True)
+    line = f'ERROR {req.method} {req.path} {type(error).__name__} at {where}'
+    print(line, file=sys.stderr, flush=True)
+    if req.app.config.mode == 'lan':
+        _keep_in_error_log(req.app.config.db_path.parent / ERROR_LOG, line)
+
+
+def _keep_in_error_log(path, line):
+    """The office's server window is gone after a restart; this file stays, and CHECK.bat shows it. No resident data."""
+    try:
+        if path.exists() and path.stat().st_size > ERROR_LOG_MAX_BYTES:
+            path.replace(path.with_suffix('.old.log'))
+        with path.open('a', encoding='utf-8') as log:
+            log.write(f'{db.office_minute(db.now())}  {line}\n')
+    except OSError as problem:  # a full or locked disk must not turn the error page into a dropped connection
+        print(f'ERROR the error log could not be written: {type(problem).__name__}', file=sys.stderr, flush=True)
 
 
 # --- server --------------------------------------------------------------------------------------------------------
@@ -552,14 +580,21 @@ def make_handler(app):
                     self.close_connection = True
                 self.end_headers()
                 self.wfile.write(response.body)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except (ConnectionError, TimeoutError):  # the browser closed the page before the answer arrived
                 self.close_connection = True
 
     return Handler
 
 
+class OfficeServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # A closed browser tab is everyday life, not a fault: a traceback in the server window only alarms staff.
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
 def serve(app):
-    server = ThreadingHTTPServer((app.config.host, app.config.port), make_handler(app))
+    server = OfficeServer((app.config.host, app.config.port), make_handler(app))
     server.daemon_threads = True
     if app.config.uses_tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

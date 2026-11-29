@@ -196,7 +196,7 @@ def open_day(req, c):
         'opening_note': note, 'opened_by': req.user['id'], 'opened_at': db.now()})
     audit.log(c, req.user, 'cash_drawer.open', 'cash_drawer', drawer_id, None,
               {'business_date': day, 'opening_cents': opening, 'expected_opening_cents': expected,
-               'difference_cents': None if expected is None else opening - expected, 'note': note, 'counts': counts})
+               'difference_cents': None if expected is None else opening - expected, 'counts': counts}, reason=note)
     return Redirect('/payments/cashier', ('success', f'Cash drawer opened for {_day_text(day)} with {ui.money(opening)}. '
                                                      'You can take payments now.'))
 
@@ -280,7 +280,7 @@ def close_day(req, c):
     audit.log(c, req.user, 'cash_drawer.close', 'cash_drawer', drawer['id'], None,
               {'closing_id': closing_id, 'business_date': drawer['business_date'], 'opening_cents': drawer['opening_cents'],
                'closing_cents': closing, 'earned_cents': summary.earned_cents, 'cash_collected_cents': collected,
-               'difference_cents': summary.difference_cents, 'removed_cents': removed, 'note': note, 'counts': counts})
+               'difference_cents': summary.difference_cents, 'removed_cents': removed, 'counts': counts}, reason=note)
     return Redirect(report, ('success', f"{_day_text(drawer['business_date'])} closed with {ui.money(closing)}: "
                                         f"{_result_words(summary.difference_cents)}."))
 
@@ -352,7 +352,8 @@ def day_report(req):
         names = _user_names(c, [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
     is_admin = req.user['role'] == 'admin'
     crumbs = [CASHIER_CRUMB, DAYS_CRUMB if is_admin else DRAWER_CRUMB, _day_text(day)]
-    parts = [ui.heading(f'Cash drawer, {_day_text(day)}', 'Opening and ending cash, and who counted them.', crumbs=crumbs)]
+    history = ui.button_link(f"/activity?record=cash_drawer:{drawer['id']}", 'History', kind='secondary') if is_admin else ''
+    parts = [ui.heading(f'Cash drawer, {_day_text(day)}', 'Opening and ending cash, and who counted them.', crumbs=crumbs, actions=history)]
     if standing is None:
         parts.append(ui.notice('This day is not closed yet.' + (' Its closing was voided: count the drawer and close it again.'
                                                                  if closings else ''), 'warn',
@@ -371,7 +372,8 @@ def day_report(req):
                           ('Opening difference', _result_words(drawer['opening_cents'] - drawer['expected_opening_cents']))]
     if drawer['opening_note']:
         opening_facts.append(('Opening note', drawer['opening_note']))
-    parts.append(ui.section('Opening', ui.facts(opening_facts)))
+    fix = ui.button_link(f"{HOME}/{drawer['id']}/opening", 'Correct the opening', kind='secondary') if is_admin else ''
+    parts.append(ui.section('Opening', ui.join([ui.facts(opening_facts), fix])))
     if standing:
         parts.append(ui.section('Closing', ui.facts([
             ('Closed by', f"{names.get(standing['closed_by'], 'Unknown')}, {_when(standing['closed_at'])}"),
@@ -383,9 +385,8 @@ def day_report(req):
         if is_admin:
             parts.append(ui.section('Void this closing', ui.form(
                 f"{HOME}/closings/{standing['id']}/void", req.user['csrf'],
-                ui.field('Reason', 'reason', hint='Required. The day opens again and must be counted and closed again. '
-                                                  'This closing stays in the history below.',
-                         attrs=f'maxlength="{MAX_NOTE}" autocomplete="off"'),
+                ui.reason('Why is it being voided?', hint='Required. The day opens again and must be counted and closed again. '
+                                                           'This closing stays in the history below.'),
                 'Void closing', danger=True,
                 confirm='Void this closing? The day opens again, and the drawer must be counted and closed again.')))
     parts.append(ui.section('Notes and coins', counts_table(
@@ -415,23 +416,74 @@ def day_report(req):
     return req.page('Cash drawer day', ui.join(parts), active='payments', live=('payments',))
 
 
-@route('POST', f'{HOME}/closings/{{id}}/void', roles=ADMIN_ONLY)
+@route('POST', f'{HOME}/closings/{{id}}/void', roles=ADMIN_ONLY, reason=True)
 def void_closing(req, c):
     closing = c.one('SELECT k.*, d.business_date FROM cash_drawer_closings k JOIN cash_drawers d ON d.id = k.drawer_id '
                     'WHERE k.id = ?', (req.params['id'],))
     if closing is None:
         raise NotFound('That closing was not found.')
-    reason = req.text('reason', 'Reason', limit=MAX_NOTE)
     report = f"{HOME}/{closing['drawer_id']}"
-    if not c.transition('cash_drawer_closings', closing['id'], 'status', 'posted', 'voided',
-                        {'void_reason': reason, 'voided_by': req.user['id'], 'voided_at': db.now()}):
+    if not void_standing(c, req.user, closing, req.text('reason', 'Reason', limit=MAX_NOTE)):
         return Redirect(report, ('info', 'This closing was already voided.'))
-    c.update('cash_drawers', closing['drawer_id'], {'status': 'open'}, only_if={'status': 'closed'})
-    audit.log(c, req.user, 'cash_drawer.void_closing', 'cash_drawer', closing['drawer_id'],
-              {'closing_id': closing['id'], 'status': 'posted', 'closing_cents': closing['closing_cents']},
-              {'closing_id': closing['id'], 'status': 'voided', 'reason': reason})
     return Redirect(report, ('success', f"The closing of {_day_text(closing['business_date'])} was voided. The day is open "
                                         'again: the cashier counts the drawer and closes it again.'))
+
+
+def void_standing(c, user, closing, reason, *, reverts_id=None):
+    """Void a posted closing and open its day again; False when it was already voided."""
+    if not c.transition('cash_drawer_closings', closing['id'], 'status', 'posted', 'voided',
+                        {'void_reason': reason, 'voided_by': user['id'], 'voided_at': db.now()}):
+        return False
+    c.update('cash_drawers', closing['drawer_id'], {'status': 'open'}, only_if={'status': 'closed'})
+    audit.log(c, user, 'cash_drawer.void_closing', 'cash_drawer', closing['drawer_id'],
+              {'closing_id': closing['id'], 'status': 'posted', 'closing_cents': closing['closing_cents']},
+              {'closing_id': closing['id'], 'status': 'voided'}, reason=reason, reverts_id=reverts_id)
+    return True
+
+
+# --- administrator: correcting the opening ---------------------------------------------------------------
+
+OPENING_FIELDS = ('opening_cents', 'opening_counts', 'opening_note')
+
+
+@route('GET', f'{HOME}/{{id}}/opening', roles=ADMIN_ONLY)
+def correct_opening_form(req):
+    with db.connect() as c:
+        drawer = _drawer_or_404(c, req.params['id'])
+    crumbs = [CASHIER_CRUMB, DAYS_CRUMB, (_day_text(drawer['business_date']), f"{HOME}/{drawer['id']}"), 'Correct the opening']
+    heading = ui.heading('Correct the opening cash', f"{_day_text(drawer['business_date'])} was opened with "
+                         f"{ui.money(drawer['opening_cents'])}. Type the pieces that were really in the drawer.", crumbs=crumbs)
+    form = ui.form(f"{HOME}/{drawer['id']}/opening", req.user['csrf'], ui.join([
+        # The opening as this page was drawn: a correction saved meanwhile by someone else is never overwritten unseen.
+        _hidden({'drawn_cents': drawer['opening_cents']}),
+        count_grid(cash_drawer.count_form_values(cash_drawer.load_counts(drawer['opening_counts']))),
+        ui.reason('Why was the opening wrong?', hint='Required. For example: two 500 bills were counted as 1,000.'),
+    ]), 'Save the correction', secondary=ui.button_link(f"{HOME}/{drawer['id']}", 'Cancel', kind='secondary'), attrs=COUNT_FORM)
+    return req.page('Correct the opening', ui.join([heading, ui.well(form)]), active='payments', live=False)
+
+
+@route('POST', f'{HOME}/{{id}}/opening', roles=ADMIN_ONLY, reason=True)
+def correct_opening(req, c):
+    drawer = _drawer_or_404(c, req.params['id'])
+    report = f"{HOME}/{drawer['id']}"
+    counts = cash_drawer.parse_counts(req.form)
+    if req.form.get('drawn_cents') != str(drawer['opening_cents']):
+        raise UserError('The opening of this day was corrected by someone else since this page was opened. Open it again and check.')
+    reason = req.text('reason', 'Reason', limit=MAX_NOTE)
+    new = {'opening_cents': cash_drawer.count_total(counts), 'opening_counts': cash_drawer.dump_counts(counts), 'opening_note': reason}
+    if new['opening_counts'] == drawer['opening_counts']:
+        return Redirect(report, ('info', 'The count is the same, so nothing was changed.'))
+    set_opening(c, req.user, drawer, new, reason)
+    return Redirect(report, ('success', f"The opening is now {ui.money(new['opening_cents'])}. The old count and your reason are in the activity log."))
+
+
+def set_opening(c, user, drawer, new, reason, *, reverts_id=None):
+    """Write an opening; refuses when it is not the one the caller read (someone corrected it meanwhile)."""
+    if not c.update('cash_drawers', drawer['id'], new, only_if={'opening_cents': drawer['opening_cents'],
+                                                               'opening_counts': drawer['opening_counts']}):
+        raise UserError('The opening of this day was corrected by someone else at the same moment. Open it again and check.')
+    audit.log(c, user, 'cash_drawer.correct_opening', 'cash_drawer', drawer['id'], {k: drawer[k] for k in OPENING_FIELDS}, new,
+              reason=reason, reverts_id=reverts_id)
 
 
 # --- shared pieces ---------------------------------------------------------------------------------------

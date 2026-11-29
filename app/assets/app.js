@@ -198,7 +198,7 @@
   }
 
   /* ---- Navigation highlight moves on click, not when the next page arrives. ----
-     Without this the old item stayed yellow until the server answered, so two items looked selected. */
+     Without this the old item stayed orange until the server answered, so two items looked selected. */
   function setupInstantNav() {
     document.addEventListener('click', (event) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -544,6 +544,19 @@
         }, 1500);
       }).catch(() => {
         status.textContent = 'Could not copy. Select the text and press Ctrl+C.';
+      });
+    });
+  }
+
+  /* "Tick all on this page" above a list of tick boxes (issuing bills). Boxes this person may not tick stay as they are. */
+  function setupTickAll() {
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-tick]');
+      const form = button && button.closest('form');
+      if (!form) return;
+      form.querySelectorAll('input.tick[type="checkbox"]:not(:disabled)').forEach((box) => {
+        box.checked = button.dataset.tick === 'all';
+        box.dispatchEvent(new Event('change', { bubbles: true }));
       });
     });
   }
@@ -976,6 +989,7 @@
     setupFilterAutoApply();
     setupDialogs();
     setupUnsavedGuard();
+    setupTickAll();
     document.querySelectorAll('[data-print]').forEach((button) => {
       button.addEventListener('click', () => window.print());
     });
