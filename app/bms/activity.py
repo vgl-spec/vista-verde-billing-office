@@ -42,6 +42,7 @@ ACTIONS = {
     'meter.restore': ('Meter replacement taken back', 'readings'),
     'account.create': ('Homeowner added', 'homeowners'),
     'account.update': ('Homeowner details changed', 'homeowners'),
+    'account.type_check': ('Homeowner type checked', 'homeowners'),
     'account.adjust': ('Balance corrected', 'homeowners'),
     'account.adjust_undo': ('Balance correction taken back', 'homeowners'),
     'account.import_create': ('Homeowner added from Excel', 'import'),
@@ -88,7 +89,7 @@ ACTIONS = {
 }
 
 LABELS = {
-    'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'water_source': 'Water source',
+    'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'type_check': 'Type to check', 'water_source': 'Water source',
     'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status', 'route': 'Route', 'meter_no': 'Meter no.',
     'start_reading': 'Starting reading', 'installed_on': 'Date installed', 'previous': 'Previous reading', 'present': 'Present reading',
     'read_on': 'Date read', 'flag': 'Flag', 'receipt_type': 'Receipt', 'receipt_no': 'Receipt no.', 'amount_cents': 'Amount',

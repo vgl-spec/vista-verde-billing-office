@@ -70,7 +70,7 @@ def _homeowners(c, phase, period):
                      f'AND paid_on >= ? AND paid_on < ? AND account_id IN ({in_phase}) ORDER BY paid_on, receipt_no',
                      (f'{period}-01', f'{statements.add_months(period, 1)}-01', *of_phase)):
         paid[row['account_id']].append(row)
-    accounts = c.all('SELECT id, account_no, name, address, category, status, former_owner, water_source FROM accounts '
+    accounts = c.all('SELECT id, account_no, name, address, category, type_check, status, former_owner, water_source FROM accounts '
                      'WHERE phase_id = ? ORDER BY account_no', of_phase)
     homeowners = [{
         **account, 'meter_no': meters.get(account['id'], ''), 'reading': readings.get(account['id']),
@@ -79,6 +79,10 @@ def _homeowners(c, phase, period):
     } for account in accounts]
     _number(homeowners)
     return homeowners
+
+
+def _category_label(homeowner):
+    return 'TYPE TO CHECK' if homeowner['type_check'] else homeowner['category'].upper()
 
 
 def _open_lines(entries):
@@ -126,7 +130,8 @@ def _reading_sheet(layout, homeowners, period):
         _put(row, layout.serial, homeowner['serial'])
         _put(row, layout.name, homeowner['name'])
         _put(row, layout.address, homeowner['address'])
-        _put(row, layout.type, TYPE_CODES[homeowner['category']])
+        # A question mark, never R or COMM: the office must not read a guess as a fact.
+        _put(row, layout.type, '?' if homeowner['type_check'] else TYPE_CODES[homeowner['category']])
         _put(row, layout.meter_no, homeowner['meter_no'])
         if layout.status_code and homeowner['status'] == 'disconnected':
             _put(row, layout.status_code, 'TD')
@@ -187,7 +192,7 @@ def _statement_block(layout, homeowner, period, base, first_row):
         put(line, 1, value)
     put(0, 5, 'DATE ISSUED:')
     put(0, 6, _day(model['bill']['issued_on']) if model else '')
-    put(0, 9, homeowner['category'].upper())
+    put(0, 9, _category_label(homeowner))
     put(1, 5, 'DUE DATE     :')
     put(1, 6, _day(model['bill']['due_on']) if model else '')
     put(2, 6, Cell(f'BILLING FOR THE MONTH OF {statements.month_label(period).upper()}', 'red'))
@@ -295,7 +300,7 @@ def _comparison_sheet(c, homeowners, period):
 def _subscriber_sheet(phase, homeowners):
     rows = [[Cell(f"{phase['name'].upper()} LIST OF WATER SUBSCRIBERS", 'title')],
             [Cell(words, 'table_head') for words in ('NO', 'ACCOUNT NO', 'NAME', 'ADDRESS', 'CATEGORY', 'METER NO', 'STATUS', 'WATER SOURCE')]]
-    rows += [[h['serial'], h['account_no'], h['name'], h['address'], h['category'].upper(), h['meter_no'], h['status'].upper(), h['water_source']]
+    rows += [[h['serial'], h['account_no'], h['name'], h['address'], _category_label(h), h['meter_no'], h['status'].upper(), h['water_source']]
              for h in homeowners]
     return Sheet('LIST OF WATER SUBSCRIBERS', rows, (6, 13, 34, 32, 14, 14, 14, 16), frozen_rows=2, landscape=True)
 

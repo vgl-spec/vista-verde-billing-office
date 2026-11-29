@@ -3,7 +3,7 @@ from . import db
 
 KINDS = frozenset({
     'readings_missing', 'reading_flag', 'bills_draft', 'overdue', 'disconnect_candidate',
-    'import_issue', 'sync_conflict', 'sync_error', 'policy_unconfirmed', 'copy_failed',
+    'import_issue', 'sync_conflict', 'sync_error', 'policy_unconfirmed', 'copy_failed', 'type_check',
 })
 SEVERITIES = ('info', 'warn', 'urgent')
 
@@ -22,6 +22,16 @@ def raise_alert(c, kind, key, title, link, severity='warn'):
         'resolved_at = NULL, resolved_by = NULL',
         (db.new_id(), kind, str(key), title, link, severity, db.now()),
     )
+
+
+def sync_type_checks(c):
+    """One alert while any homeowner's type still has to be confirmed (no water bill is made for them until then)."""
+    waiting = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> ''")
+    if waiting:
+        raise_alert(c, 'type_check', 'all', f'{waiting:,} homeowner{"" if waiting == 1 else "s"} get no water bill until the type '
+                    '(residential or commercial) is checked.', '/type-checks', 'warn')
+    else:
+        resolve_alert(c, 'type_check', 'all', None)
 
 
 def resolve_alert(c, kind, key, user):

@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, audit, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
 
 READ_ROLES = ('admin', 'staff', 'cashier')
@@ -13,6 +13,7 @@ PAGE_SIZE = 20
 LEDGER_ROWS_SHOWN = 100
 READING_ROWS_SHOWN = 24
 CATEGORY_OPTIONS = (('residential', 'Residential'), ('commercial', 'Commercial'))
+TYPE_TO_CHECK = 'check'  # list filter: the type is not certain (accounts.type_check)
 STATUS_OPTIONS = (('active', 'Active'), ('disconnected', 'Disconnected'), ('closed', 'Closed'))
 # The edit form's fields, for locking, versions and the merge (editing.py).
 EDIT_FIELDS = {'account_no': 'Account number', 'name': 'Name', 'address': 'Address', 'category': 'Type',
@@ -40,29 +41,32 @@ LIKE_ESCAPE = '!'
 def account_list(req):
     search = req.query.get('q', '').strip()[:80]
     status = req.list_filter('status', ('all',) + tuple(value for value, _ in STATUS_OPTIONS))
-    category = req.list_filter('type', ('all',) + tuple(value for value, _ in CATEGORY_OPTIONS))
+    category = req.list_filter('type', ('all', TYPE_TO_CHECK) + tuple(value for value, _ in CATEGORY_OPTIONS))
     where, params = search_clause(search)
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
+        if category != 'all':  # a type nobody confirmed counts as neither residential nor commercial
+            where += (' AND' if where else ' WHERE') + " a.type_check " + ('<>' if category == TYPE_TO_CHECK else '=') + " ''"
         for column, value in (('a.phase_id', phase_id), ('a.status', status), ('a.category', category)):
-            if value != 'all':
+            if value not in ('all', TYPE_TO_CHECK):
                 where, params = (where + ' AND' if where else ' WHERE') + f' {column} = ?', params + (value,)
         query = {k: v for k, v in (('q', search), ('phase', phase_id), ('status', status), ('type', category)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/accounts' + ('?' + urlencode(query) if query else ''), LIST_SORT_COLUMNS)
+        types_to_check = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> ''")
         total = c.scalar(f'SELECT COUNT(*) FROM accounts a{where}', params)
         pages = max(1, math.ceil(total / PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
         order_sql, order_params = sort.order(LIST_ORDER, 'LOWER(a.name), a.id', 'LOWER(a.name), a.id')
         rows = c.all(
-            'SELECT a.id, a.account_no, a.name, a.address, a.category, a.status, p.code AS phase, '
+            'SELECT a.id, a.account_no, a.name, a.address, a.category, a.type_check, a.status, p.code AS phase, '
             '(SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l WHERE l.account_id = a.id) AS balance_cents '
             f'FROM accounts a JOIN phases p ON p.id = a.phase_id{where} ORDER BY {order_sql} LIMIT ? OFFSET ?',
             params + order_params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
     table = ui.table(
         ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'Balance'],
         [[ui.copyable(r['account_no']), ui.copyable(r['name'], _link(f"/accounts/{r['id']}", r['name'])), r['address'], r['phase'],
-          r['category'].title(), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]), ui.money(r['balance_cents'])]
+          ui.pill('Check type', 'warn') if r['type_check'] else r['category'].title(), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]), ui.money(r['balance_cents'])]
          for r in rows],
         empty=('No homeowners match that search.' if query == {'q': search} else 'No homeowners match these filters.')
         if query else 'No homeowners have been added yet.',
@@ -71,16 +75,26 @@ def account_list(req):
     filters = ui.join([
         phase_field(phases, phase_id),
         ui.select('Status', 'status', [('all', 'Any status')] + list(STATUS_OPTIONS), value=status),
-        ui.select('Type', 'type', [('all', 'Any type')] + list(CATEGORY_OPTIONS), value=category),
+        ui.select('Type', 'type', [('all', 'Any type'), *CATEGORY_OPTIONS, (TYPE_TO_CHECK, 'To check')], value=category),
     ])
     body = ui.join([
         ui.heading('Homeowners', actions=actions),
+        types_notice(types_to_check, req.user),
         ui.search_form('/accounts', search, label='Find a homeowner', placeholder='Name, account, address', hidden=sort.params,
                        extra=filters, filtered=bool(query)),
         table,
         ui.pagination(page, pages, '/accounts?' + urlencode({**query, **sort.params}), total=total, noun='homeowner'),
     ])
     return req.page('Homeowners', body, active='accounts', live=('accounts', 'ledger_entries', 'meters'))
+
+
+def types_notice(count, user):
+    """How many homeowners get no water bill because nobody confirmed their type yet, with the way to the list."""
+    if not count:
+        return ''
+    action = ui.button_link('/type-checks', 'Check types', kind='secondary') if user['role'] in EDIT_ROLES else ''
+    return ui.notice(f'{count:,} homeowner{"" if count == 1 else "s"} get no water bill until the type (residential or commercial) is checked.',
+                     'warn', action=action)
 
 
 def phase_field(phases, value, waiting=None):
@@ -180,7 +194,7 @@ def edit_account_page(req):
 
 def _edit_text(account):
     """The record as the edit form shows it (raw form text), for the merge."""
-    return {name: account[name] or '' for name in EDIT_FIELDS}
+    return {name: account[name] or '' for name in EDIT_FIELDS} | {'category': _type_choice(account)[1]}
 
 
 @route('POST', '/accounts/{id}/edit', roles=EDIT_ROLES, reason=True)
@@ -204,7 +218,7 @@ def update_account(req, c):
                 action=f"/accounts/{account['id']}/edit", labels=EDIT_FIELDS, conflicts=conflicts,
                 saved_text=_edit_text(account), version=account['version'], who=who, when=when,
                 cancel=f"/accounts/{account['id']}"), active='accounts')
-    new_values = {**_read_account_fields(req), 'status': req.choice('status', [s for s, _ in STATUS_OPTIONS], 'status')}
+    new_values = {**_read_account_fields(req, account), 'status': req.choice('status', [s for s, _ in STATUS_OPTIONS], 'status')}
     changes = {name: value for name, value in new_values.items() if account[name] != value}
     target = f"/accounts/{account['id']}"
     editing.release(c, 'accounts', account['id'], req.user)
@@ -219,27 +233,44 @@ def update_account(req, c):
         raise UserError('Someone saved this homeowner at the same moment. Open it again to see their change.')
     audit.log(c, req.user, 'account.update', 'account', account['id'],
               {name: account[name] for name in changes}, changes)
+    alerts.sync_type_checks(c)
     return Redirect(target, ('success', 'Changes saved.' + editing.kept_note(kept, EDIT_FIELDS, who)))
 
 
 def _shared_fields(account):
     """Fields shared by the add and edit forms; `account` is {} when adding."""
+    type_options, type_value = _type_choice(account)
     return ui.join([
         ui.field('Name', 'name', value=account.get('name', '')),
         ui.field('Address', 'address', value=account.get('address', '')),
-        ui.select('Type', 'category', CATEGORY_OPTIONS, value=account.get('category', 'residential')),
+        ui.select('Type', 'category', type_options, value=type_value, required=not account.get('type_check')),
         ui.field('Water source', 'water_source', value=account.get('water_source', ''), required=False),
         ui.field('Former owner', 'former_owner', value=account.get('former_owner', ''), required=False),
         ui.field('Notes', 'notes', type='textarea', value=account.get('notes', ''), required=False),
     ])
 
 
-def _read_account_fields(req):
+def _type_choice(account):
+    """(options, chosen value). Nothing is chosen for a new homeowner or one whose type is not certain: the type sets
+    the water rate, so it is never a default. Only a homeowner already to be checked may be saved without choosing."""
+    if not account:
+        return (('', 'Choose the type'), *CATEGORY_OPTIONS), ''
+    if account['type_check']:
+        return (('', 'Not checked yet'), *CATEGORY_OPTIONS), ''
+    return CATEGORY_OPTIONS, account['category']
+
+
+def _read_account_fields(req, account=None):
+    """The form's values. `account` is the record being edited: one to be checked keeps its type when none is chosen."""
+    if account and account['type_check'] and not req.form.get('category', ''):
+        type_values = {}
+    else:
+        type_values = {'category': req.choice('category', [value for value, _ in CATEGORY_OPTIONS], 'type'), 'type_check': ''}
     return {
+        **type_values,
         'account_no': req.text('account_no', 'Account number', limit=20),
         'name': req.text('name', 'Name', limit=120),
         'address': req.text('address', 'Address', limit=200),
-        'category': req.choice('category', [value for value, _ in CATEGORY_OPTIONS], 'type'),
         'water_source': req.text('water_source', 'Water source', limit=60, required=False),
         'former_owner': req.text('former_owner', 'Former owner', limit=120, required=False),
         'notes': req.text('notes', 'Notes', limit=1000, required=False, multiline=True),
@@ -273,9 +304,10 @@ def account_detail(req):
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}", actions=actions,
                    crumbs=[('Homeowners', '/accounts'), account['name']]),
         office_notes(account),
+        _type_warning(account, can_edit),
         ui.facts([
             ('Account no.', ui.copyable(account['account_no'])), ('Phase', account['phase_name']),
-            ('Type', account['category'].title()), ('Status', account['status'].title()),
+            ('Type', ui.pill('To check', 'warn') if account['type_check'] else account['category'].title()), ('Status', account['status'].title()),
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
         ui.figures([_balance_figure(balance)]),
@@ -301,6 +333,13 @@ def office_notes(account):
     if not (account.get('notes') or '').strip():
         return ''
     return ui.notice(f"Office notes: {account['notes'].strip()}", 'warn')
+
+
+def _type_warning(account, can_edit):
+    if not account['type_check']:
+        return ''
+    action = ui.button_link(f"/accounts/{account['id']}/edit", 'Choose the type', kind='secondary') if can_edit else ''
+    return ui.notice(f"{account['type_check']}. No water bill is made until the type is checked.", 'warn', action=action)
 
 
 ADJUST_DIRECTIONS = (('credit', 'Lower the balance (credit)'), ('charge', 'Raise the balance (charge)'))

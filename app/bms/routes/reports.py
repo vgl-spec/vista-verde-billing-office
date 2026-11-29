@@ -32,6 +32,7 @@ ALERT_GROUPS = {
     'readings_missing': 'Readings still needed', 'reading_flag': 'Readings to double-check', 'bills_draft': 'Bills waiting',
     'overdue': 'Overdue balances', 'disconnect_candidate': 'Possible disconnections', 'import_issue': 'Import problems',
     'sync_conflict': 'Sync conflicts', 'sync_error': 'Sync problems', 'policy_unconfirmed': 'Rules to confirm',
+    'type_check': 'Types to check', 'copy_failed': 'Backups and Excel copies',
 }
 EXPORT_TYPES = {'csv': 'text/csv; charset=utf-8',
                 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}

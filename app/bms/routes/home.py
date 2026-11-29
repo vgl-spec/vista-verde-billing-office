@@ -54,7 +54,7 @@ def current_step(counts):
         return STEP_PRINT
     if counts['readings'] < counts['accounts']:
         return STEP_READINGS
-    if counts['bills'] < counts['readings'] or counts['drafts'] > 0:
+    if counts['bills'] + counts['held'] < counts['readings'] or counts['drafts'] > 0:
         return STEP_BILLS
     return STEP_PAYMENTS
 
@@ -64,8 +64,12 @@ def _load_counts(c, period):
         "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
         "(SELECT COUNT(*) FROM readings WHERE period = ? AND flag <> 'taken back') AS readings, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
+        # Read, but not billed: the type is not certain, so making bills is not what is left to do for them.
+        "(SELECT COUNT(*) FROM accounts a WHERE a.type_check <> '' "
+        "AND EXISTS (SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND r.flag <> 'taken back') "
+        "AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = a.id AND b.period = ? AND b.status <> 'cancelled')) AS held, "
         "(SELECT COUNT(*) FROM bills WHERE status = 'draft') AS drafts",
-        (period, period))
+        (period, period, period, period))
 
 
 def _step_items(counts, current):

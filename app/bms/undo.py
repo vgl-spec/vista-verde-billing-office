@@ -156,6 +156,7 @@ def _restore_reading(c, user, entry, before, after, reason):
     values = {k: before[k] for k in READING_FIELDS if k in before}
     c.update('readings', reading['id'], {**values, 'entered_by': user['id'], 'entered_at': db.now()})
     audit.log(c, user, 'reading.edit', 'reading', reading['id'], {k: after[k] for k in values}, values, reason=reason, reverts_id=entry['id'])
+    alerts.sync_type_checks(c)
     if bill:
         cycle.refresh_draft(c, bill['id'], cycle.plan_for(c, reading['period']), statements.office_settings(c))
     cycle.sync_readings_alert(c, reading['period'])
@@ -209,13 +210,16 @@ def _restore_meter(c, user, entry, before, after, reason):
 
 # --- homeowners ------------------------------------------------------------------------------------------------------
 
-ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'water_source', 'former_owner', 'notes', 'status', 'route')
+ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'water_source', 'former_owner', 'notes', 'status', 'route')
 
 
 def _restore_account(c, user, entry, before, after, reason):
     account = c.one('SELECT * FROM accounts WHERE id = ?', (entry['entity_id'],))
     values = {k: before[k] for k in ACCOUNT_FIELDS if k in before and k in after}
     _require(account is not None and values and all(account[k] == after[k] for k in values))
+    if values.get('type_check') and c.scalar("SELECT 1 FROM bills WHERE account_id = ? AND status <> 'cancelled' AND created_at >= ?",
+                                             (account['id'], entry['at'])):
+        raise UserError('A bill was already made with this type. Cancel or discard that bill first.')
     if 'account_no' in values and c.scalar('SELECT 1 FROM accounts WHERE phase_id = ? AND account_no = ? AND id <> ?',
                                            (account['phase_id'], values['account_no'], account['id'])):
         raise UserError(f"Account number {values['account_no']} now belongs to someone else in this phase.")
@@ -340,7 +344,7 @@ UNDO = {
     'period.change': _restore_period,
     'reading.save': _clear_reading, 'reading.edit': _restore_reading, 'reading.clear': _put_reading_back, 'meter.replace': _restore_meter,
     'account.create': _close_account, 'account.import_create': _close_account, 'account.update': _restore_account,
-    'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment,
+    'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment,
     'cash_drawer.close': _void_closing, 'cash_drawer.correct_opening': _restore_opening,
     'settings.update': _restore_settings, 'settings.receipt_form': _restore_receipt_form, 'maynilad.save': _restore_maynilad,
     'rate_plan.create': _restore_rates, 'user.role': _restore_role, 'user.create': _set_active(False),

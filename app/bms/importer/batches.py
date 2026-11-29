@@ -76,18 +76,20 @@ def stage(c, parsed, *, sha256, filename, user):
     saved = c.all('SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE a.phase_id = ?', (phase_id_of(c, parsed.phase),))
     existing = {row['account_no']: row for row in saved}
     match_homeowners(c, parsed.rows, saved, parsed.phase)
-    infer_categories(c, parsed)
+    evidence = type_evidence(c, parsed)
     row_ids, seen, issues = {}, {}, []
     for row in parsed.rows:
         row_id = db.new_id()
         row_ids[row.sheet_row] = row_id
+        proof = evidence[row.sheet_row]
         c.execute(
             'INSERT INTO import_rows (id, batch_id, sheet_row, serial, account_no, name, address, type_code, category, status, '
-            'route, meter_no, present, present_on, previous, previous_on) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'route, meter_no, present, present_on, previous, previous_on, charged_type, proven_type, type_check) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (row_id, batch_id, row.sheet_row, row.serial, row.account_no, row.name, row.address, row.type_code, row.category,
              CODE_STATUS.get(row.type_code, 'active'), row.route, row.meter_no, row.present, row.present_on,
-             row.previous, row.previous_on))
-        issues += _row_issues(row, row_id, seen, existing)
+             row.previous, row.previous_on, proof['charged'], proof['proven'], proof['type_check']))
+        issues += _row_issues(row, row_id, seen, existing, proof['sheet'])
     blocks = _link_blocks(parsed.rows, parsed.blocks)
     rows_by_sheet_row = {row.sheet_row: row for row in parsed.rows}
     for block, sheet_row, method in blocks:
@@ -188,30 +190,72 @@ def match_homeowners(c, rows, saved, phase):
         used.add(row.account_no)
 
 
-def infer_categories(c, parsed):
-    """A row with no type at all takes the type written on its statement, else the rate the office charged on
-    it. Rows that carry some other code are left for the office to explain."""
+def charged_category(row, block, plan):
+    """The one category whose rate gives the water amount the office charged on the statement, else ''. Two
+    categories can price a small use alike, and that proves nothing."""
+    if plan is None or not block.water_cents or not row.present or not row.previous:
+        return ''
+    try:
+        if parse_reading(row.present) < parse_reading(row.previous):
+            return ''
+        fits = [category for category in billing.CATEGORIES
+                if billing.calculate(row.previous, row.present, plan, category).water_cents == block.water_cents]
+    except UserError:
+        return ''
+    return fits[0] if len(fits) == 1 else ''
+
+
+def type_evidence(c, parsed):
+    """What the workbook says about each homeowner's type, from three places: the type column, the word written on
+    the statement and the rate the office charged. {sheet_row: {charged, proven, type_check}}. One source or several
+    that agree prove the type; sources that disagree, or none, leave a reason a person must settle. Sets row.category
+    to the best available type (blank when nothing is known)."""
     plan_row = billing.current_plan(c, f'{parsed.period}-01')
     plan = billing.plan_config(plan_row) if plan_row else None
     by_row = {row.sheet_row: row for row in parsed.rows}
+    statement = {}  # sheet_row -> (hint, charged) of the first current statement that shows anything
     for block, sheet_row, _ in _link_blocks(parsed.rows, parsed.blocks):
         row = by_row.get(sheet_row)
-        if row is None or row.category or not block.is_current:
+        if row is None or not block.is_current or sheet_row in statement:
             continue
-        row.category = block.category_hint if not row.type_code else ''
-        if not row.category and not row.type_code and plan and row.present and row.previous and block.water_cents:
-            fits = [category for category in billing.CATEGORIES
-                    if parse_reading(row.present) >= parse_reading(row.previous)
-                    and billing.calculate(row.previous, row.present, plan, category).water_cents == block.water_cents]
-            row.category = fits[0] if len(fits) == 1 else ''
+        charged = charged_category(row, block, plan)
+        if charged or block.category_hint:
+            statement[sheet_row] = (block.category_hint, charged)
+    evidence = {}
+    for row in parsed.rows:
+        hint, charged = statement.get(row.sheet_row, ('', ''))
+        sheet = row.category  # the parser sets it only from a written R / COMM
+        known = {sheet, hint, charged} - {''}
+        proven, reason = '', ''
+        if len(known) > 1:
+            reason = _type_conflict(sheet, hint, charged)
+            row.category = sheet or charged or hint
+        elif known:
+            proven = row.category = known.pop()
+        else:
+            row.category = ''
+            reason = ('The workbook gives no type' if not row.type_code
+                      else f'The workbook has "{row.type_code}" where the type should be')
+        evidence[row.sheet_row] = {'sheet': sheet, 'charged': charged, 'proven': proven, 'type_check': reason}
+    return evidence
 
 
-def _row_issues(row, row_id, seen, existing):
+def _type_conflict(sheet, hint, charged):
+    if sheet and charged and sheet != charged:
+        return f'Marked {sheet.capitalize()}, but charged the {charged} rate'
+    if sheet and hint and sheet != hint:
+        return f'Marked {sheet.capitalize()}, but the statement says {hint.capitalize()}'
+    return f'The statement says {hint.capitalize()}, but it was charged the {charged} rate'
+
+
+def _row_issues(row, row_id, seen, existing, sheet):
     issues = []
     where = f'Row {row.sheet_row} ({row.account_no}, {row.name})'
     if not row.address:
         issues.append(('missing_address', row_id, f'{where} has no address.'))
-    if not row.category:
+    # A status code (TD, NC...) still needs its status mapped when the evidence gave the type; a row whose type column
+    # already said R / COMM beside its status code has nothing to map.
+    if not row.category or (row.type_code and row.type_code not in CATEGORY_CODES and not sheet):
         code = f'type code "{row.type_code}"' if row.type_code else 'no type code'
         issues.append(('unknown_type', row_id, f'{where} has {code}.'))
     name = normalize_name(row.name)
@@ -424,9 +468,11 @@ def map_type_codes(c, batch_id, mapping, user):
                             (user['id'], db.now(), issue['id'])).rowcount
         if claimed:
             category, status = mapping[issue['type_code']]
-            # A meter that turned this month is not a closed account, whatever its code usually means.
-            c.execute("UPDATE import_rows SET category = ?, status = CASE WHEN ? = 'closed' AND present <> '' AND present <> previous "
-                      "THEN 'active' ELSE ? END WHERE id = ?", (category, status, status, issue['target_id']))
+            # A meter that turned this month is not a closed account, whatever its code usually means. A type the
+            # workbook already gave (written, or proved by the charge) is kept; the mapping is a guess for the whole code and never clears type_check.
+            c.execute("UPDATE import_rows SET category = CASE WHEN category <> '' THEN category ELSE ? END, "
+                      "status = CASE WHEN ? = 'closed' AND present <> '' AND present <> previous THEN 'active' ELSE ? END WHERE id = ?",
+                      (category, status, status, issue['target_id']))
             fixed[issue['type_code']] += 1
     if fixed:
         used = {code: {'category': mapping[code][0], 'status': mapping[code][1], 'homeowners': count} for code, count in fixed.items()}
@@ -462,7 +508,8 @@ def _fix_effect(c, batch_id, issue, values):
         category, status = values.get('category', ''), values.get('status', '')
         if category not in billing.CATEGORIES or status not in STATUSES:
             raise UserError('Choose the type and the status.')
-        return ('import_rows', target, {'category': category, 'status': status})
+        # One person looked at this homeowner: the type is confirmed.
+        return ('import_rows', target, {'category': category, 'status': status, 'type_check': '', 'type_chosen': 1})
     if kind == 'reading_problem':
         previous = format_reading(parse_reading(values.get('previous', '')))
         present = format_reading(parse_reading(values.get('present', '')))
@@ -547,7 +594,7 @@ def apply(c, batch_id, user):
     totals = defaultdict(int)
     for row in rows:
         block = primary.get(row['id'])
-        account_id, created = _upsert_account(c, row, block, accounts.get(row['account_no']), phase_id, user)
+        account_id, created = _upsert_account(c, row, block, accounts.get(row['account_no']), phase_id, user, period)
         totals['created' if created else 'updated'] += 1
         meter_id = _ensure_meter(c, account_id, row['meter_no'], meters)
         if block and account_id in refreshable and refreshable[account_id]['period'] < previous_period:
@@ -571,6 +618,7 @@ def apply(c, batch_id, user):
     c.execute('UPDATE import_batches SET summary = ? WHERE id = ?', (json.dumps(summary), batch_id))
     audit.log(c, user, 'import.apply', 'import_batch', batch_id, None, summary)
     alerts.resolve_alert(c, 'import_issue', batch_id, user)
+    alerts.sync_type_checks(c)
     return summary
 
 
@@ -588,11 +636,21 @@ def _opening_only(c):
     return found
 
 
-def _upsert_account(c, row, block, existing, phase_id, user):
+def _upsert_account(c, row, block, existing, phase_id, user, period):
     # Without R / COMM the office chose the type and status itself, which beats a hint read from SOA notes.
     is_office_choice = row['type_code'] not in CATEGORY_CODES
     status = block['status_hint'] if block and block['status_hint'] and not is_office_choice else row['status']
     values = {'name': row['name'], 'address': row['address'], 'category': row['category'], 'route': row['route'], 'status': status}
+    if existing is None:
+        values['type_check'] = row['type_check']
+    elif row['type_chosen']:
+        values['type_check'] = ''
+    else:
+        # A person's confirmed type is never rewritten by a workbook; a workbook that proves otherwise only asks for a re-check.
+        values.pop('category')
+        if existing['type_check'] == '' and row['proven_type'] and row['proven_type'] != existing['category']:
+            values['type_check'] = (f"The {billing_month(period)} workbook says {row['proven_type'].capitalize()}, "
+                                    f"the system says {existing['category'].capitalize()}")
     if is_office_choice:
         values['notes'] = _with_workbook_code(existing['notes'] if existing else '', row['type_code'])
     if block and block['former_owner']:

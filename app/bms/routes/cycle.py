@@ -951,12 +951,19 @@ def make_drafts(req, c):
     account_id = req.form.get('account_id', '').strip()
     only_account = ' AND r.account_id = ?' if account_id else ''
     params = (period, account_id) if account_id else (period,)
-    readings = c.all(
-        'SELECT r.*, a.category, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
+    to_bill = c.all(
+        'SELECT r.*, a.category, a.type_check, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
         f"WHERE r.period = ?{only_account} AND {READ} AND a.status <> 'closed' AND NOT EXISTS "
         "(SELECT 1 FROM bills b WHERE b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled')",
         params)
     target = '/cycle/bills?' + urlencode({'period': period, **({'account': account_id} if account_id else {})})
+    # Residential and commercial have different rates: no amount is worked out while the type is not certain.
+    readings = [r for r in to_bill if not r['type_check']]
+    held = len(to_bill) - len(readings)
+    left_out = (f' {held:,} homeowner{"" if held == 1 else "s"} {"was" if held == 1 else "were"} left out because their type '
+                'is not checked yet.') if held else ''
+    if not readings and held:
+        return Redirect(target, ('warn', 'No draft bill was made.' + left_out))
     if not readings:
         message = ('This homeowner has no reading for this month yet, or already has a bill.' if account_id
                    else 'Every homeowner with a reading already has a bill for this month.')
@@ -985,7 +992,8 @@ def make_drafts(req, c):
     audit.log(c, req.user, 'bill.make_drafts', 'period', period, None,
               {'count': len(readings), 'made_at': now, **({'for': readings[0]['name']} if account_id else {})})
     sync_drafts_alert(c, period)
-    return Redirect(target, ('success', f'Made {len(readings)} draft bill{"s" if len(readings) != 1 else ""}. Check the flagged ones, then issue.'))
+    made = f'Made {len(readings)} draft bill{"s" if len(readings) != 1 else ""}.{left_out} Check the flagged ones, then issue.'
+    return Redirect(target, ('warn' if held else 'success', made))
 
 
 # --- bills: review and issue -------------------------------------------------------------------------------
@@ -1000,13 +1008,14 @@ def bills_page(req):
         account = _load_account(c, account_id) if account_id else None
         only = ' AND b.account_id = ?' if account else ''
         params = (period, account_id) if account else (period,)
+        unbilled = (f"(SELECT COUNT(*) FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ? AND {READ} "
+                    "AND a.status <> 'closed' AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
+                    "AND b.period = r.period AND b.status <> 'cancelled')" + (' AND r.account_id = ?' if account else ''))
         summary = c.one(
-            f"SELECT (SELECT COUNT(*) FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ? AND {READ} "
-            "AND a.status <> 'closed' AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
-            "AND b.period = r.period AND b.status <> 'cancelled')" + (' AND r.account_id = ?' if account else '') + ') AS to_make, '
+            f"SELECT {unbilled} AND a.type_check = '') AS to_make, {unbilled} AND a.type_check <> '') AS held, "
             f"(SELECT COUNT(*) FROM bills b WHERE b.period = ? AND b.status = 'draft'{only}) AS drafts, "
             f"(SELECT COUNT(*) FROM bills b WHERE b.period = ? AND b.status = 'issued'{only}) AS issued",
-            params * 3)
+            params * 4)
         search = req.query.get('q', '').strip()[:80]
         phases = load_phases(c)
         phase_id = req.query.get('phase', 'all')
@@ -1041,6 +1050,7 @@ def bills_page(req):
     parts = [ui.heading('Bills', lead, actions=print_link if summary['issued'] else '', crumbs=crumbs),
              ui.figures([('Readings without a bill', f"{summary['to_make']:,}"), ('Drafts to check', f"{summary['drafts']:,}"),
                          ('Issued', f"{summary['issued']:,}")])]
+    parts.append(account_routes.types_notice(summary['held'], req.user))
     if summary['to_make']:
         parts.append(ui.section('Step 1 · Make draft bills', make_form))
     if not account:
@@ -1099,6 +1109,16 @@ def issue_bills(req, c):
         raise UserError(f'Issue at most {MAX_BILLS_PER_ISSUE} bills at a time.')
     marks = ', '.join('?' for _ in ids)
     drafts = c.all(f"SELECT * FROM bills WHERE id IN ({marks}) AND period = ? AND status = 'draft'", tuple(ids) + (period,))
+    found = len(drafts)
+    types = {row['id']: row for row in c.all(
+        f"SELECT id, category, type_check FROM accounts WHERE id IN (SELECT account_id FROM bills WHERE id IN ({marks}))", tuple(ids))}
+    unchecked = [b for b in drafts if types[b['account_id']]['type_check']]
+    # The type was changed after the draft was made, so its amounts are at the other rate: work them out again and let
+    # somebody look before they are issued.
+    stale = [b for b in drafts if b not in unchecked and json.loads(b['detail'])['category'] != types[b['account_id']]['category']]
+    drafts = [b for b in drafts if b not in unchecked and b not in stale]
+    for bill in stale:
+        refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
     held = []
     if req.user['role'] != 'admin':
         held = [b for b in drafts if json.loads(b['detail']).get('flag') == ADMIN_ONLY_FLAG]
@@ -1108,12 +1128,17 @@ def issue_bills(req, c):
     for bill in drafts:
         issue_one(c, req.user, bill, today, settings)
     sync_drafts_alert(c, period)
-    skipped = len(ids) - len(drafts) - len(held)
+    skipped = len(ids) - found
     message = f'Issued {len(drafts)} bill{"s" if len(drafts) != 1 else ""}.'
     if skipped:
         message += f' {skipped} were already issued or cancelled and were left alone.'
     if held:
         message += f' {len(held)} zero-use bill{"s" if len(held) != 1 else ""} need an administrator to issue.'
+    if unchecked:
+        message += f' {len(unchecked)} not issued: the type of the homeowner is not checked yet.'
+    if stale:
+        message += f' {len(stale)} not issued: the type was changed, so the amounts were worked out again. Check them, then issue.'
+    if held or unchecked or stale:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))
 
@@ -1361,7 +1386,9 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None):
     if reading is None:
         raise UserError('The reading of this bill was taken back. Enter the reading again, then make the draft bill.')
     detail, settings = json.loads(old['detail']), statements.office_settings(c)
-    account = c.one('SELECT id, category FROM accounts WHERE id = ?', (old['account_id'],))
+    account = c.one('SELECT id, category, type_check FROM accounts WHERE id = ?', (old['account_id'],))
+    if account['type_check']:
+        raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
     values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
                          other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
                          meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']))

@@ -82,12 +82,12 @@ def _date(value, default):
 
 def load_homeowners(c, query):
     rows = c.all(
-        'SELECT a.account_no, a.name, a.address, a.category, a.status, a.water_source, p.code AS phase, '
+        'SELECT a.account_no, a.name, a.address, a.category, a.type_check, a.status, a.water_source, p.code AS phase, '
         'COALESCE(b.balance, 0) AS balance FROM accounts a JOIN phases p ON p.id = a.phase_id LEFT JOIN '
         '(SELECT account_id, SUM(amount_cents) AS balance FROM ledger_entries GROUP BY account_id) b ON b.account_id = a.id '
         'ORDER BY p.code, a.account_no')
     return ('homeowners', ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'Water source', 'Balance (PHP)'],
-            [[r['account_no'], r['name'], r['address'], r['phase'], r['category'], r['status'], r['water_source'],
+            [[r['account_no'], r['name'], r['address'], r['phase'], 'to check' if r['type_check'] else r['category'], r['status'], r['water_source'],
               _pesos(r['balance'])] for r in rows])
 
 
