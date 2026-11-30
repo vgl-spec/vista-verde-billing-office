@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from datetime import date
 
-from . import UserError, db
+from . import NeedsConfirm, UserError, db
 from .money import format_pesos, parse_pesos
 
 # Philippine notes and coins counted by pieces, largest first, in centavos (the P20 coin and note count together).
@@ -181,18 +181,19 @@ def summarize(c, drawer, closing=None):
 # --- the cash payment rule ----------------------------------------------------------------------------
 
 def check_cash_payment(c, paid_on):
-    """Refuse a cash payment that would make a day's drawer impossible to tally.
+    """Ask before saving a cash payment that makes a day's drawer differ from what was counted.
 
-    Today's cash needs today's drawer opened first. A day already closed takes no more cash (its ending was counted);
-    an administrator voids that closing first if a payment really belongs there. Days with no drawer at all are
-    earlier history (before the drawer was used, or recorded late) and are not blocked.
+    Today's cash needs today's drawer opened first, and a day already closed was already counted. The payer is at the
+    window all the same, so both can be confirmed (NeedsConfirm); the day then shows the difference and the office gets
+    a note. Days with no drawer at all are earlier history (before the drawer was used) and need no question.
     """
     drawer = drawer_on(c, paid_on)
     if drawer is None:
         if paid_on == db.today():
-            raise UserError('Open today’s cash drawer first: Cashier > Cash drawer, count the opening cash. '
-                            'Cash payments are saved only after the day is opened.')
+            raise NeedsConfirm('Open today’s cash drawer first: Cashier > Cash drawer, count the opening cash. If the payer cannot '
+                               'wait, save this payment now and leave its money out when you count the opening cash.', 'unopened')
         return
     if drawer['status'] == 'closed':
-        raise UserError(f'The cash drawer for {db.spoken_date(date.fromisoformat(paid_on))} is already closed, so no more cash can be recorded on that day. '
-                        'If this payment really belongs to that day, an administrator voids that closing first.')
+        raise NeedsConfirm(f'The cash drawer for {db.spoken_date(date.fromisoformat(paid_on))} is already closed. This payment can be saved as a '
+                           'late entry: it counts in that day’s collections, and that day’s closing will show the difference. '
+                           'If the closing itself is wrong, it can be voided and the day counted again.', 'late')

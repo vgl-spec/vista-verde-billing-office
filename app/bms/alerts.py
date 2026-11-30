@@ -4,6 +4,7 @@ from . import db
 KINDS = frozenset({
     'readings_missing', 'reading_flag', 'bills_draft', 'overdue', 'disconnect_candidate',
     'import_issue', 'sync_conflict', 'sync_error', 'policy_unconfirmed', 'copy_failed', 'type_check',
+    'to_settle',
 })
 SEVERITIES = ('info', 'warn', 'urgent')
 
@@ -32,6 +33,18 @@ def sync_type_checks(c):
                     '(residential or commercial) is checked.', '/type-checks', 'warn')
     else:
         resolve_alert(c, 'type_check', 'all', None)
+
+
+def sync_to_settle(c):
+    """One alert while payments without a homeowner or notes of the cashier wait on Cashier > To settle."""
+    from .cashier import NAME_LATER_ID
+    names = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (NAME_LATER_ID,))
+    notes = c.scalar("SELECT COUNT(*) FROM cashier_notes WHERE status = 'open'")
+    if names or notes:
+        raise_alert(c, 'to_settle', 'all', f'{names:,} payment{"" if names == 1 else "s"} without a homeowner and {notes:,} '
+                    f'note{"" if notes == 1 else "s"} of the cashier to settle.', '/payments/to-settle', 'warn')
+    else:
+        resolve_alert(c, 'to_settle', 'all', None)
 
 
 def resolve_alert(c, kind, key, user):

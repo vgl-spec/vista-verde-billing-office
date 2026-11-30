@@ -11,6 +11,14 @@ class UserError(ValueError):
     """A problem the person can fix; the message is plain language and safe to show them."""
 
 
+class NeedsConfirm(UserError):
+    """Unusual but possible: the person may go on after reading why. `code` names what they confirm."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
 REQUEST_KEY_RETENTION = timedelta(days=30)
 USAGE = 'Usage: python app/server.py [create-admin <username>]'
 

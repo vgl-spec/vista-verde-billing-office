@@ -5,7 +5,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, db, exports, funds, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, db, exports, funds, ledger, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, route
 from ..money import format_reading
 from .accounts import load_phases, phase_field, search_clause
@@ -32,7 +32,7 @@ ALERT_GROUPS = {
     'readings_missing': 'Readings still needed', 'reading_flag': 'Readings to double-check', 'bills_draft': 'Bills waiting',
     'overdue': 'Overdue balances', 'disconnect_candidate': 'Possible disconnections', 'import_issue': 'Import problems',
     'sync_conflict': 'Sync conflicts', 'sync_error': 'Sync problems', 'policy_unconfirmed': 'Rules to confirm',
-    'type_check': 'Types to check', 'copy_failed': 'Backups and Excel copies',
+    'type_check': 'Types to check', 'to_settle': 'Cashier: to settle', 'copy_failed': 'Backups and Excel copies',
 }
 EXPORT_TYPES = {'csv': 'text/csv; charset=utf-8',
                 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}
@@ -226,7 +226,8 @@ def disconnections_report(req):
                        ui.button_link(f'/reports/disconnections/letters?ids={r["id"]}', 'Notice letter', kind='secondary')]
                       for r in shown], empty='Nobody matches this search.' if query else 'Nobody is past the allowed delay.',
                      numeric_cols=(4,), sort=sort)
-    actions = ui.button_link('/reports/disconnections/letters', 'Print all notice letters') if candidates else ''
+    actions = ui.join([ui.button_link('/reports/disconnections/letters', 'Print all notice letters'),
+                       ui.button_link('/reports/disconnections/summary', 'Print the summary list', kind='secondary')]) if candidates else ''
     months = int(settings['disconnect_after_months'])
     body = ui.join([
         ui.heading('Disconnection list', f'Unpaid for {months} month{"s" if months != 1 else ""} or more before {statements.month_label(period)}.',
@@ -259,7 +260,8 @@ def disconnection_letters(req):
 <p><strong>{e(r['name'])}</strong><br>{e(r['address'])}<br>Account no. {e(r['account_no'])}</p>
 <h1 class="letter-title">Notice of disconnection</h1>
 <p>Our records show an unpaid balance of <strong>{ui.money(r['total'])}</strong> on your water account, unpaid since
-{e(statements.month_label(r['oldest_period']))}.</p>
+{e(statements.month_label(r['oldest_period']))}:</p>
+{_unpaid_table(r['open_charges'])}
 <p>{e(settings['disconnection_note'])}</p>
 <p>Please settle the full amount at the association office within three (3) days from receipt of this notice to avoid
 disconnection. If you have already paid, please bring your official receipt to the office so we can correct our records.</p>
@@ -272,6 +274,53 @@ disconnection. If you have already paid, please bring your official receipt to t
                f'<span class="muted">{len(candidates)} letter{"s" if len(candidates) != 1 else ""}, one per page.</span></div>')
     body = ui.raw(toolbar + (letters or '<p class="doc">Nobody is past the allowed delay.</p>'))
     return Response(200, ui.document('Disconnection notices', body).encode('utf-8'))
+
+
+def _unpaid_table(open_charges):
+    """Each unpaid month by itself, as on the office's own notice."""
+    lines = defaultdict(int)
+    for charge in sorted(open_charges, key=lambda ch: (ch.period, _NOTICE_ORDER.get(ch.kind, 1))):
+        words = statements.prior_line(charge)
+        lines[f'{words}, {statements.charge_month(charge)}' if charge.kind == 'opening' else words] += charge.open_cents
+    rows = ''.join(f'<tr><td>{ui.esc(words)}</td><td class="num">{ui.money(cents)}</td></tr>' for words, cents in lines.items())
+    return (f'<table class="letter-lines"><thead><tr><th>Unpaid</th><th class="num">Amount</th></tr></thead><tbody>{rows}</tbody>'
+            f'<tfoot><tr><th>Total</th><th class="num">{ui.money(sum(lines.values()))}</th></tr></tfoot></table>')
+
+
+_NOTICE_ORDER = {'water': 0, 'system_loss': 2, 'penalty': 3, 'dues': 4}
+_SUMMARY_PARTS = {'old': 'Old', 'previous': 'Previous', 'current': 'Current', 'system_loss': 'Sys. loss', 'penalty': 'Penalty', 'dues': 'Dues'}
+
+
+@route('GET', '/reports/disconnections/summary', roles=REPORT_ROLES)
+def disconnection_summary(req):
+    """The list that goes with the notices: what each owes, and room to write who received the notice and when."""
+    with db.connect() as c:
+        settings = statements.office_settings(c)
+        current = cashier.statement_period(c)
+        candidates = disconnection_candidates(exports.aging_rows(c), billing.current_period(c), settings)
+        phases = {phase['id']: phase['code'] for phase in load_phases(c)}
+    e = ui.esc
+    rows, totals = '', defaultdict(int)
+    for r in sorted(candidates, key=lambda r: (phases.get(r['phase_id'], ''), r['name'])):
+        split = defaultdict(int)
+        for charge in r['open_charges']:
+            split['dues' if charge.purpose == 'dues' else ledger.water_part(charge, current)] += charge.open_cents
+        for part in (*_SUMMARY_PARTS, 'total'):
+            totals[part] += r['total'] if part == 'total' else split[part]
+        rows += (f"<tr><td class=\"keep\">{e(r['account_no'])}</td><td>{e(r['name'])}</td><td>{e(phases.get(r['phase_id'], ''))}</td>"
+                 + ''.join(f'<td class="num">{ui.money(split[part]) if split[part] else ""}</td>' for part in _SUMMARY_PARTS)
+                 + f'<td class="num">{ui.money(r["total"])}</td><td class="blank"></td><td class="blank"></td><td class="blank"></td></tr>')
+    head = ''.join(f'<th class="num">{label}</th>' for label in (*_SUMMARY_PARTS.values(), 'Total'))
+    foot = ''.join(f'<th class="num">{ui.money(totals[part])}</th>' for part in (*_SUMMARY_PARTS, 'total'))
+    crumbs = ui.crumbs([REPORTS_CRUMB, ('Disconnection list', '/reports/disconnections'), 'Summary'])
+    toolbar = (f'<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print</button>'
+               f'<span class="muted">{len(candidates)} homeowners. A4, landscape.</span></div>')
+    page = (f'<section class="doc dc-sheet"><header class="dc-head"><p class="soa-org-name">{e(settings["association_name"])}</p>'
+            f'<h1>Notice of disconnection: summary</h1><p>{e(statements.long_date(db.today()))}</p></header>'
+            f'<div class="dc-scroll"><table class="dc-table"><thead><tr><th>Account</th><th>Name</th><th>Phase</th>{head}<th>Received by</th><th>Date</th><th>Remarks</th></tr></thead>'
+            f'<tbody>{rows}</tbody><tfoot><tr><th colspan="3">Total</th>{foot}<th colspan="3"></th></tr></tfoot></table></div></section>')
+    body = ui.raw(toolbar + (page if candidates else '<p class="doc">Nobody is past the allowed delay.</p>'))
+    return Response(200, ui.document('Disconnection summary', body, stylesheet='print-landscape.css').encode('utf-8'))
 
 
 # --- consumption and usage -------------------------------------------------------------------------------

@@ -4,11 +4,15 @@ A water receipt is split the way the office splits it (Current / Previous / Old 
 payment line per charge paid, so the receipt, the daily report and the balance always agree. Monthly dues and
 miscellaneous receipts are payments of their own with their own (handwritten) receipt numbers. Used by the cashier
 page and by the cashier-workbook import; callers own the transaction, the role check and the duplicate-number answer.
+
+A payer at the window is never sent away (owner, 2026-12-01). Money for a bill that is not issued yet is kept for that
+month; money of a homeowner not known yet is kept on a hidden account until a person names the homeowner; anything
+unusual raises NeedsConfirm, which the cashier may confirm, instead of a refusal.
 """
 import uuid
 from dataclasses import dataclass
 
-from . import UserError, audit, billing, cash_drawer, db, ledger, receipts, statements
+from . import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, db, ledger, receipts, statements
 from .money import format_pesos
 
 MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
@@ -17,8 +21,15 @@ MAX_PAYER_NAME = 120
 WATER_MEMO = 'Water bill and balance'
 # Payers who are not homeowners (court, pool and hall rentals) are kept on one hidden account, made the first time it
 # is needed. A fixed id, so every office and every copy of the records uses the same one.
-WALK_IN_ID = str(uuid.uuid5(uuid.UUID('6f1d0000-0000-4000-8000-000000000000'), 'payers who are not homeowners'))
+_HIDDEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-000000000000')
+WALK_IN_ID = str(uuid.uuid5(_HIDDEN_NAMESPACE, 'payers who are not homeowners'))
 WALK_IN_NAME = 'Not a homeowner'
+# Payments taken before the homeowner is known (peak hours, a receipt without a name, a homeowner not in the system yet).
+NAME_LATER_ID = str(uuid.uuid5(_HIDDEN_NAMESPACE, 'payments whose homeowner is named later'))
+NAME_LATER_NAME = 'Name to follow'
+_HIDDEN_ACCOUNTS = {WALK_IN_ID: ('NOT-A-HOMEOWNER', WALK_IN_NAME), NAME_LATER_ID: ('NAME-TO-FOLLOW', NAME_LATER_NAME)}
+KEPT_PARTS = ('current', 'system_loss')   # the boxes whose money is kept for a bill not issued yet
+MAX_NOTE = 300
 
 
 @dataclass(frozen=True)
@@ -29,6 +40,7 @@ class Receipt:
     paid_on: str
     method: str
     payer_name: str = ''
+    is_drawer_settled: bool = False   # the day's drawer was asked about, or the money was counted in Excel already
 
 
 def statement_period(c):
@@ -39,9 +51,15 @@ def statement_period(c):
 
 def is_bill_waiting(c, account_id, period):
     """The homeowner was read this month but the statement is not issued: money paid now has no charge to pay yet."""
-    return bool(c.scalar(f"SELECT 1 FROM readings r WHERE r.account_id = ? AND r.period = ? AND {billing.READ} AND NOT EXISTS "
-                         "(SELECT 1 FROM bills b WHERE b.account_id = r.account_id AND b.period = r.period AND b.status = 'issued')",
-                         (account_id, period)))
+    return bool(c.scalar(f"SELECT 1 FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.account_id = ? AND r.period = ? AND {billing.READ} "
+                         "AND a.status <> 'closed' AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
+                         "AND b.period = r.period AND b.status = 'issued')", (account_id, period)))
+
+
+def dues_start(c, account_id):
+    """The first month a dues receipt may charge: the billing month, or the statement month while its bill is waiting."""
+    period, current = statement_period(c), billing.current_period(c)
+    return min(period, current) if is_bill_waiting(c, account_id, period) else current
 
 
 def account_entries(c, account_id):
@@ -51,6 +69,21 @@ def account_entries(c, account_id):
 def find_receipt(c, receipt_type, number):
     """The id of the payment already recorded under this receipt, or None."""
     return c.scalar('SELECT id FROM payments WHERE receipt_type = ? AND receipt_no = ?', (receipt_type, number))
+
+
+def unused_number(c, receipt_type, number, marks):
+    """The receipt number with the first mark behind it that no payment carries yet, or None."""
+    return next((number + mark for mark in marks if not find_receipt(c, receipt_type, number + mark)), None)
+
+
+def find_twin(c, receipt_type, number):
+    """The posted dues or miscellaneous payment with this number on another kind of paper, or None. The papers of dues and
+    fees have number series of their own, but the same receipt is easily typed once as SI and once as AR."""
+    return c.one("SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name "
+                 'FROM payments p JOIN accounts a ON a.id = p.account_id '
+                 "WHERE p.receipt_no = ? AND p.receipt_type IN ('SI', 'AR', 'OR') AND p.receipt_type <> ? AND p.status = 'posted' AND EXISTS "
+                 "(SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.kind = 'payment' AND l.applies_to IN ('dues', 'misc')) "
+                 'ORDER BY p.created_at LIMIT 1', (number, receipt_type))
 
 
 def last_receipt_no(c, receipt_type, purpose):
@@ -79,12 +112,12 @@ def split_oldest_first(aging, period, amount_cents):
     return amounts
 
 
-def water_lines(aging, period, amounts, *, allow_over=False):
+def water_lines(aging, period, amounts, *, allow_over=False, is_waiting=False):
     """[(open charge or None, centavos, part)]: which charges each box pays, oldest first inside a box. Pure.
 
     Money beyond what is owed is accepted on Current only (credit for the next bill), and only when nothing else is
-    owed; otherwise it is nearly always a typing mistake. `allow_over` keeps it, under its own box, for receipts the
-    office already gave.
+    owed; otherwise it is nearly always a typing mistake and has to be confirmed. `allow_over` keeps it, under its own
+    box. `is_waiting`: the month's bill is not issued yet, so Current and System loss have no charge to pay but are right.
     """
     lines = []
     owed = water_owed(aging, period)
@@ -94,17 +127,19 @@ def water_lines(aging, period, amounts, *, allow_over=False):
         for charge, cents in receipts.spread(mine, amounts.get(part, 0)):
             if charge is not None:
                 lines.append((charge, cents, part))
+            elif is_waiting and part in KEPT_PARTS:
+                lines.append((None, cents, part))
             elif part == 'current' and (allow_over or not any(left.values())):
                 lines.append((None, cents, ledger.ADVANCE))
             elif allow_over:
                 lines.append((None, cents, part))
             elif part == 'current':
                 others = ', '.join(f'{ledger.WATER_PARTS[key]} {format_pesos(unpaid)}' for key, unpaid in left.items() if unpaid)
-                raise UserError(f'{label}: only {format_pesos(owed[part])} is owed there, {format_pesos(owed[part] + cents)} was typed, and '
-                                f'there is still an unpaid balance: {others}. Type the extra in that box.')
+                raise NeedsConfirm(f'{label}: only {format_pesos(owed[part])} is owed there, {format_pesos(owed[part] + cents)} was typed, and '
+                                   f'there is still an unpaid balance: {others}. Type the extra in that box, unless the receipt really says this.', 'over')
             else:
-                raise UserError(f'{label}: only {format_pesos(owed[part])} is owed there, {format_pesos(owed[part] + cents)} was typed. Type '
-                                'any extra under Current bill (it becomes credit), or ask an administrator to correct the balance first.')
+                raise NeedsConfirm(f'{label}: only {format_pesos(owed[part])} is owed there, {format_pesos(owed[part] + cents)} was typed. Type any '
+                                   'extra under Current bill (it becomes credit), unless the receipt really says this.', 'over')
     return lines
 
 
@@ -113,14 +148,29 @@ def record_water(c, user, account, amounts, receipt, *, allow_over=False, import
     total = sum(amounts.values())
     if total <= 0 or any(cents < 0 for cents in amounts.values()):
         raise UserError('The amount paid must be more than zero.')
-    aging = ledger.fifo_open_charges(account_entries(c, account['id']))
-    lines = water_lines(aging, statement_period(c), amounts, allow_over=allow_over)
+    lines = _plan_water(c, account, amounts, allow_over)
     payment_id = _insert_payment(c, user, account, total, receipt)
-    for charge, cents, part in lines:
-        _post_line(c, user, account, payment_id, receipt, cents, 'bill', part, charge.entry_id if charge else None, WATER_MEMO)
+    kept_for = _post_water(c, user, account, payment_id, receipt, lines)
     _log(c, user, account, payment_id, receipt, total, 'bill', WATER_MEMO, imported_from,
-         parts={part: cents for part, cents in amounts.items() if cents})
+         parts={part: cents for part, cents in amounts.items() if cents}, **({'kept_for': kept_for} if kept_for else {}))
     return payment_id
+
+
+def _plan_water(c, account, amounts, allow_over):
+    """[(open charge or None, centavos, part, month the money is kept for or None)]."""
+    aging = ledger.fifo_open_charges(account_entries(c, account['id']))
+    period = statement_period(c)
+    is_waiting = is_bill_waiting(c, account['id'], period)
+    return [(charge, cents, part, period if charge is None and is_waiting and part in KEPT_PARTS else None)
+            for charge, cents, part in water_lines(aging, period, amounts, allow_over=allow_over, is_waiting=is_waiting)]
+
+
+def _post_water(c, user, account, payment_id, receipt, lines):
+    """Returns the month some of the money is kept for, or ''."""
+    for charge, cents, part, kept_for in lines:
+        memo = WATER_MEMO if kept_for is None else f'Water bill {statements.month_label(kept_for)}, paid before it was issued'
+        _post_line(c, user, account, payment_id, receipt, cents, 'bill', part, charge.entry_id if charge else None, memo, period=kept_for)
+    return next((kept_for for *_, kept_for in lines if kept_for), '')
 
 
 # --- monthly dues -------------------------------------------------------------------------------------------
@@ -164,40 +214,60 @@ def dues_amount(covered, new_periods, rate):
 
 def record_dues(c, user, account, months, receipt, *, imported_from=''):
     """Save one monthly dues payment; returns its id. Months not charged yet are charged by the same receipt."""
-    rate = int(statements.office_settings(c)['dues_cents'])
-    if rate <= 0:
-        raise UserError('The monthly dues amount is not set. An administrator sets it in Admin > Settings.')
+    rate = dues_rate(c)
     entries = account_entries(c, account['id'])
     most = unpaid_dues_months(ledger.fifo_open_charges(entries), rate) + MAX_DUES_AHEAD
     if not 1 <= months <= most:
         raise UserError(f'Choose from 1 to {most} months of dues.')
-    covered, new_periods = plan_dues(entries, months, billing.current_period(c), rate)
+    covered, new_periods = plan_dues(entries, months, dues_start(c, account['id']), rate)
     return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
 
 
-def record_dues_amount(c, user, account, amount_cents, receipt, *, imported_from=''):
-    """Save a dues receipt the office already gave, of any amount: unpaid dues first, then whole months ahead. What is
-    less than a month stays as dues credit, so the payment is always exactly the amount of the receipt."""
+def record_dues_amount(c, user, account, amount_cents, receipt, *, allow_years=False, imported_from=''):
+    """Save a dues receipt of any amount: unpaid dues first, then whole months ahead. What is less than a month, or more
+    than a year ahead, stays as dues credit, so the payment is always exactly the amount of the receipt."""
+    rate = dues_rate(c)
+    if amount_cents <= 0:
+        raise UserError('The amount paid must be more than zero.')
+    covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years)
+    return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
+
+
+def dues_rate(c):
     rate = int(statements.office_settings(c)['dues_cents'])
+    if rate <= 0:
+        raise UserError('The monthly dues amount is not set. An administrator sets it in Admin > Settings.')
+    return rate
+
+
+def _plan_dues_amount(c, account, amount_cents, rate, allow_years):
     entries = account_entries(c, account['id'])
-    if amount_cents <= 0 or rate <= 0:
-        raise UserError('The amount paid and the monthly dues in Admin > Settings must be more than zero.')
     aging = ledger.fifo_open_charges(entries)
     ahead = max(0, amount_cents - dues_owed(aging)) // rate
     if ahead > MAX_DUES_AHEAD:
-        raise UserError(f'This receipt pays {ahead} months of dues ahead. Check it, then record it at the cashier.')
+        if not allow_years:
+            raise NeedsConfirm(f'This receipt pays {ahead} months of dues ahead. Check the amount. If it is right, {MAX_DUES_AHEAD} months are '
+                               'charged now and the rest stays as dues credit.', 'years')
+        ahead = MAX_DUES_AHEAD
     covered = [(ch, cents) for ch, cents in receipts.spread([ch for ch in aging.open_charges if ch.purpose == 'dues'], amount_cents) if ch]
-    charged, new_periods, cursor = charged_dues_periods(entries), [], billing.current_period(c)
+    charged, new_periods, cursor = charged_dues_periods(entries), [], dues_start(c, account['id'])
     while len(new_periods) < ahead:
         if cursor not in charged:
             new_periods.append(cursor)
         cursor = statements.add_months(cursor, 1)
-    return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
+    return covered, new_periods
 
 
 def _save_dues(c, user, account, covered, new_periods, total, rate, receipt, imported_from):
-    current = statement_period(c)
     payment_id = _insert_payment(c, user, account, total, receipt)
+    label = _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate)
+    _log(c, user, account, payment_id, receipt, total, 'dues', label, imported_from,
+         dues_months=sorted({ch.period for ch, _ in covered} | set(new_periods)))
+    return payment_id
+
+
+def _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate):
+    current = statement_period(c)
     label = dues_label(covered, new_periods)
     for charge, cents in covered:
         for part, share in _dues_parts(charge, cents, current, rate):
@@ -211,9 +281,7 @@ def _save_dues(c, user, account, covered, new_periods, total, rate, receipt, imp
     credit = total - dues_amount(covered, new_periods, rate)
     if credit:
         _post_line(c, user, account, payment_id, receipt, credit, 'dues', ledger.ADVANCE, None, label)
-    _log(c, user, account, payment_id, receipt, total, 'dues', label, imported_from,
-         dues_months=sorted({ch.period for ch, _ in covered} | set(new_periods)))
-    return payment_id
+    return label
 
 
 def _dues_parts(charge, cents, current, rate):
@@ -248,30 +316,130 @@ def record_misc(c, user, account, kind, details, amount_cents, receipt, *, impor
     words = details if kind == 'others' else ledger.MISC_KINDS[kind] + (f', {details}' if details else '')
     label = f'Miscellaneous: {words}'
     payment_id = _insert_payment(c, user, account, amount_cents, receipt)
-    charge_id = ledger.post(c, account['id'], 'other', amount_cents, period=billing.current_period(c), memo=label, user=user,
-                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=kind)
-    _post_line(c, user, account, payment_id, receipt, amount_cents, 'misc', kind, charge_id, label)
+    _post_misc(c, user, account, payment_id, receipt, kind, label, amount_cents)
     _log(c, user, account, payment_id, receipt, amount_cents, 'misc', label, imported_from)
     return payment_id
 
 
+def _post_misc(c, user, account, payment_id, receipt, kind, label, amount_cents):
+    charge_id = ledger.post(c, account['id'], 'other', amount_cents, period=billing.current_period(c), memo=label, user=user,
+                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=kind)
+    _post_line(c, user, account, payment_id, receipt, amount_cents, 'misc', kind, charge_id, label)
+
+
+# --- payers without a homeowner account -------------------------------------------------------------------
+
 def walk_in_account(c, user):
     """The hidden account for payers who are not homeowners, made on first use."""
-    found = c.one('SELECT id, name, account_no FROM accounts WHERE id = ?', (WALK_IN_ID,))
+    return _hidden_account(c, user, WALK_IN_ID)
+
+
+def name_later_account(c, user):
+    """The hidden account for payments whose homeowner is named later, made on first use."""
+    return _hidden_account(c, user, NAME_LATER_ID)
+
+
+def _hidden_account(c, user, account_id):
+    found = c.one('SELECT id, name, account_no FROM accounts WHERE id = ?', (account_id,))
     if found:
         return found
     phase_id = c.scalar('SELECT id FROM phases ORDER BY code LIMIT 1')
     if phase_id is None:
         raise UserError('Add a phase first.')
+    account_no, name = _HIDDEN_ACCOUNTS[account_id]
     now = db.now()
     try:
         # Closed and hidden: never read, billed, listed or counted as a homeowner.
-        c.insert('accounts', {'id': WALK_IN_ID, 'phase_id': phase_id, 'account_no': 'NOT-A-HOMEOWNER', 'name': WALK_IN_NAME, 'address': '',
+        c.insert('accounts', {'id': account_id, 'phase_id': phase_id, 'account_no': account_no, 'name': name, 'address': '',
                               'category': 'residential', 'status': 'closed', 'is_hidden': 1, 'created_at': now, 'updated_at': now,
                               'updated_by': user['id']})
     except db.IntegrityError:
         raise UserError('Someone else recorded the first such payment at the same moment. Press Save again.') from None
-    return {'id': WALK_IN_ID, 'name': WALK_IN_NAME, 'account_no': 'NOT-A-HOMEOWNER'}
+    return {'id': account_id, 'name': name, 'account_no': account_no}
+
+
+def record_name_later(c, user, purpose, parts, receipt, *, details='', imported_from=''):
+    """Save a water or dues receipt, or a fee, whose homeowner is not known yet; returns its id. `parts` is {column or
+    kind of fee: centavos}. It counts in the day's collections at once; nothing is paid on any account until assign()."""
+    total = sum(parts.values())
+    if total <= 0 or any(cents < 0 for cents in parts.values()):
+        raise UserError('The amount paid must be more than zero.')
+    account = name_later_account(c, user)
+    if purpose == 'misc':
+        [kind] = parts
+        payment_id = record_misc(c, user, account, kind, details, total, receipt, imported_from=imported_from)
+    else:
+        label = WATER_MEMO if purpose == 'bill' else 'Monthly dues'
+        payment_id = _insert_payment(c, user, account, total, receipt)
+        for part, cents in parts.items():
+            if cents:
+                _post_line(c, user, account, payment_id, receipt, cents, purpose, part, None, label)
+        _log(c, user, account, payment_id, receipt, total, purpose, label, imported_from)
+    alerts.sync_to_settle(c)
+    return payment_id
+
+
+def assign(c, user, payment, account, *, payer_name='', reason=''):
+    """Give a payment taken without a name to its homeowner; False when somebody already did (or it was voided). A fee may
+    also turn out to be of somebody who is not a homeowner (the walk-in account, with `payer_name`).
+
+    Its lines on the hidden account are reversed and posted on the homeowner's account under the same receipt, so a
+    payment's lines are always the ones on the payment's own account (other readers rely on it).
+    """
+    moved = c.update('payments', payment['id'], {'account_id': account['id'], 'payer_name': payer_name},
+                     only_if={'account_id': NAME_LATER_ID, 'status': 'posted'})
+    if not moved:
+        return False
+    lines = c.all("SELECT id, kind, amount_cents, applies_to, part, memo FROM ledger_entries WHERE payment_id = ? AND account_id = ? "
+                  "AND kind <> 'reversal' AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL)",
+                  (payment['id'], NAME_LATER_ID))
+    for line in lines:
+        ledger.reverse(c, line['id'], f"Given to homeowner {account['account_no']}", user)
+    paid = [line for line in lines if line['kind'] == 'payment']
+    purpose, total = paid[0]['applies_to'], -sum(line['amount_cents'] for line in paid)
+    if account['id'] == WALK_IN_ID and (purpose != 'misc' or not payer_name):
+        raise UserError('Only a miscellaneous payment, with a name on it, can be of somebody who is not a homeowner.')
+    receipt = Receipt(payment['receipt_type'], payment['receipt_no'], payment['paid_on'], payment['method'])
+    kept_for = ''
+    if purpose == 'bill':
+        amounts = dict.fromkeys(ledger.WATER_PARTS, 0)
+        for line in paid:
+            amounts[line['part']] -= line['amount_cents']
+        kept_for = _post_water(c, user, account, payment['id'], receipt, _plan_water(c, account, amounts, True))
+    elif purpose == 'dues':
+        rate = dues_rate(c)
+        covered, new_periods = _plan_dues_amount(c, account, total, rate, True)
+        _post_dues(c, user, account, payment['id'], receipt, covered, new_periods, total, rate)
+    else:
+        [charge] = [line for line in lines if line['kind'] == 'other']
+        _post_misc(c, user, account, payment['id'], receipt, charge['part'], charge['memo'], total)
+    for note in c.all("SELECT id FROM cashier_notes WHERE payment_id = ? AND status = 'open'", (payment['id'],)):
+        settle_note(c, user, note['id'])  # what was written to find the homeowner by
+    audit.log(c, user, 'payment.assign', 'payment', payment['id'], {'account_id': NAME_LATER_ID, 'payer': payment['payer_name']},
+              {'account_id': account['id'], 'amount_cents': total, **({'kept_for': kept_for} if kept_for else {})}, reason=reason)
+    alerts.sync_to_settle(c)
+    return True
+
+
+# --- notes for the office ------------------------------------------------------------------------------------
+
+def leave_note(c, user, words, *, payment_id=None, account_id=None):
+    """Something the office still has to put right; it stays on the To settle list until somebody marks it done."""
+    note_id = db.new_id()
+    c.insert('cashier_notes', {'id': note_id, 'words': words[:MAX_NOTE], 'payment_id': payment_id, 'account_id': account_id,
+                               'created_by': user['id'], 'created_at': db.now()})
+    audit.log(c, user, 'cashier_note.add', 'cashier_note', note_id, None, {'words': words[:MAX_NOTE]})
+    alerts.sync_to_settle(c)
+    return note_id
+
+
+def settle_note(c, user, note_id):
+    """Mark a note done; False when it already was."""
+    if not c.transition('cashier_notes', note_id, 'status', 'open', 'done', {'done_by': user['id'], 'done_at': db.now()}):
+        return False
+    audit.log(c, user, 'cashier_note.done', 'cashier_note', note_id)
+    alerts.sync_to_settle(c)
+    return True
 
 
 # --- shared ----------------------------------------------------------------------------------------------
@@ -279,7 +447,7 @@ def walk_in_account(c, user):
 def _insert_payment(c, user, account, amount_cents, receipt):
     if receipt.paid_on > db.today():
         raise UserError('The date paid cannot be in the future.')
-    if receipt.method == 'cash':
+    if receipt.method == 'cash' and not receipt.is_drawer_settled:
         cash_drawer.check_cash_payment(c, receipt.paid_on)
     return c.insert('payments', {
         'account_id': account['id'], 'receipt_type': receipt.type, 'receipt_no': receipt.number, 'amount_cents': amount_cents,
@@ -287,8 +455,8 @@ def _insert_payment(c, user, account, amount_cents, receipt):
         'created_by': user['id'], 'created_at': db.now()})
 
 
-def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label):
-    ledger.post(c, account['id'], 'payment', -cents, period=None, memo=f'{receipt.type} {receipt.number} · {label}', user=user,
+def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label, *, period=None):
+    ledger.post(c, account['id'], 'payment', -cents, period=period, memo=f'{receipt.type} {receipt.number} · {label}', user=user,
                 payment_id=payment_id, posted_on=receipt.paid_on, applies_to=purpose, part=part, pays_id=pays_id)
 
 

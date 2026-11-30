@@ -6,9 +6,10 @@ A payment line belongs to exactly one fund, so the funds of a day always add up 
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from . import ledger, receipts
+from . import cashier, ledger, receipts
 
 FUNDS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous', 'cash_bond': 'Cash bond'}
+NAME_TO_FOLLOW = 'To follow'
 NOT_SPLIT = 'not_split'   # water payments recorded before 2026-12 have no columns
 # The columns of each fund's sheet, in the office's order.
 COLUMNS = {
@@ -37,7 +38,7 @@ class Line:
     payment_id: str
     receipt: str
     name: str
-    phase: str            # '' for a payer who is not a homeowner
+    phase: str            # '' for a payer who is not a homeowner, NAME_TO_FOLLOW when the homeowner is named later
     method: str
     particulars: str = ''
     kind: str = ''        # what a miscellaneous receipt is for (ledger.MISC_KINDS)
@@ -49,10 +50,11 @@ def day_sheets(c, day):
     """{fund: [Line, ...]} of one day's posted payments, receipts in number order."""
     rows = c.all(
         "SELECT p.id, p.receipt_type, p.receipt_no, p.method, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
-        "CASE WHEN a.is_hidden = 1 THEN '' ELSE ph.code END AS phase, l.applies_to, l.part, -l.amount_cents AS cents, l.memo, "
+        f"CASE WHEN a.id = '{cashier.NAME_LATER_ID}' THEN '{NAME_TO_FOLLOW}' WHEN a.is_hidden = 1 THEN '' ELSE ph.code END AS phase, "
+        'l.id AS line_id, l.kind, l.period, l.pays_id, l.posted_on, l.applies_to, l.part, -l.amount_cents AS cents, l.memo, '
         'ch.id AS charge_id, ch.kind AS charge_kind, ch.period AS charge_period, ch.memo AS charge_memo, ch.posted_on AS charge_posted_on '
         'FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id '
-        "JOIN ledger_entries l ON l.payment_id = p.id AND l.kind = 'payment' LEFT JOIN ledger_entries ch ON ch.id = l.pays_id "
+        "JOIN ledger_entries l ON l.payment_id = p.id AND l.account_id = p.account_id AND l.kind = 'payment' LEFT JOIN ledger_entries ch ON ch.id = l.pays_id "
         "WHERE p.paid_on = ? AND p.status = 'posted'", (day,))
     sheets = {fund: {} for fund in FUNDS}
     water_paid = defaultdict(list)
@@ -63,8 +65,9 @@ def day_sheets(c, day):
         line.cents += row['cents']
         if fund == 'water':
             line.columns[row['part'] if row['part'] in COLUMNS['water'] else NOT_SPLIT] += row['cents']
-            if row['charge_id']:
-                water_paid[row['id']].append(receipts.Allocation(_charge(row), row['cents'], row['part']))
+            charge = _charge(row)
+            if charge:
+                water_paid[row['id']].append(receipts.Allocation(charge, row['cents'], row['part']))
         else:
             line.particulars = row['memo'].split(' · ', 1)[-1].removeprefix('Miscellaneous: ')
             if fund == 'dues':
@@ -77,6 +80,10 @@ def day_sheets(c, day):
 
 
 def _charge(row):
+    if ledger.is_kept_for_month(row):
+        return receipts.kept_charge({**row, 'id': row['line_id'], 'amount_cents': -row['cents']})
+    if not row['charge_id']:
+        return None
     entry = {'id': row['charge_id'], 'kind': row['charge_kind'], 'period': row['charge_period'], 'memo': row['charge_memo'],
              'posted_on': row['charge_posted_on'], 'amount_cents': row['cents']}
     return receipts.as_open_charge(entry, row['cents'])

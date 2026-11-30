@@ -4,12 +4,12 @@ import math
 from datetime import date
 from urllib.parse import urlencode
 
-from .. import UserError, audit, billing, cash_drawer, cashier, db, ledger, receipts, statements, ui
-from ..http import DATE_PATTERN, NotFound, Redirect, Response, route
+from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, receipts, statements, ui
+from ..http import DATE_PATTERN, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, parse_pesos
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
 from .accounts import load_phases, office_notes, phase_field, search_clause
-from . import drawer
+from . import cycle, drawer
 from .signatures import signature_url
 
 CASHIER_ROLES = ('admin', 'staff', 'cashier')
@@ -29,6 +29,18 @@ PAY_PURPOSES = {'bill': 'Water Bills', 'dues': 'Monthly Dues', 'misc': 'Miscella
 # Receipt; dues and fees get the handwritten Service Invoice (setup visit, 2026-11-30), an AR or an OR if it runs out.
 TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('SI', 'AR', 'OR'), 'misc': ('SI', 'AR', 'OR')}
 HANDWRITTEN = 'SI'
+# What a person can confirm at the window (NeedsConfirm.code) -> the note the office finds on To settle, '' when the
+# payment needs nothing more done.
+CONFIRMABLE = {
+    'over': '', 'years': '', 'twin': 'The same number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
+    'dues_twin': 'The same dues receipt number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
+    'number': 'The receipt number was already used, so a letter was added. Check which payment really has the number.',
+    'dues_number': 'The dues receipt number was already used, so a letter was added. Check which payment really has the number.',
+    'late': 'Saved after the drawer of its day was closed. That day’s closing shows the difference.',
+    'unopened': 'Saved before the drawer of the day was opened. Its cash must not be in the opening count.',
+}
+DUPLICATE_MARKS = ('-B', '-C', '-D', '-E', '-F', '-G', '-H')
+MAX_CARRIED_FIELDS = 40
 PURPOSE_SHORT = {'bill': 'Water bill', 'dues': 'Dues', 'misc': 'Misc', '': 'Balance'}
 # Sortable columns of the paged lists: column index -> public key, and key -> SQL (whitelists).
 PAYMENT_SORT_COLUMNS = {0: 'date', 1: 'receipt', 2: 'name', 3: 'account', 5: 'method', 6: 'amount', 7: 'status'}
@@ -47,6 +59,10 @@ def cashier_page(req):
         if req.query.get('walkin') == 'yes':
             _, banner = drawer.cashier_banner(c)
             return req.page('Cashier', ui.join([banner, _walk_in_card(req, c)]), active='payments', live=('payments',))
+        if req.query.get('walkin') == 'later':
+            _, banner = drawer.cashier_banner(c)
+            tab = req.list_filter('tab', PAY_PURPOSES, default='bill')
+            return req.page('Cashier', ui.join([banner, _name_later_card(req, c, tab)]), active='payments')
         if account_id:
             tab = req.list_filter('tab', PAY_PURPOSES, default='bill')
             account = c.one('SELECT * FROM accounts WHERE id = ? AND is_hidden = 0', (account_id,))
@@ -78,11 +94,19 @@ def cashier_page(req):
              ui.copyable(r['name'], ui.raw(f'<a href="/payments/cashier?account={ui.esc(r["id"])}">{ui.esc(r["name"])}</a>')), r['address'],
              ui.money(r['balance_cents']), ui.button_link(f'/payments/cashier?account={r["id"]}', 'Take payment')] for r in results]
     parts = [ui.heading('Cashier', 'Find the homeowner, then record the payment and the receipt you gave.',
-                        actions=ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary')), banner, search_form]
+                        actions=_other_payers()), banner, search_form]
     if search:
         parts.append(ui.table(['Account', 'Name', 'Address', 'Balance', ''], rows, empty='Nobody matches that search. Check the spelling.',
                               numeric_cols=(3,), keys=[r['id'] for r in results]))
+        if not results:
+            parts.append(ui.notice('Is the payer not in the system yet, or is there no time to look? Take the payment now and name the homeowner '
+                                   'later.', action=ui.button_link('/payments/cashier?walkin=later', 'Name to follow')))
     return req.page('Cashier', ui.join(parts), active='payments')
+
+
+def _other_payers():
+    return ui.join([ui.button_link('/payments/cashier?walkin=later', 'Name to follow', kind='secondary'),
+                    ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary')])
 
 
 def _account_card(req, c, account, tab):
@@ -105,11 +129,11 @@ def _account_card(req, c, account, tab):
                      'current': key == tab, 'dot': owed[key] > 0} for key, label in PAY_PURPOSES.items()])
     fields = [ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'
                      f'<input type="hidden" name="purpose" value="{ui.esc(tab)}">')]
-    dues = _dues_select(entries, aging, rate, billing.current_period(c), paid_through)
+    dues = _dues_select(entries, aging, rate, cashier.dues_start(c, account['id']), paid_through)
     if tab == 'bill':
         fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
     elif tab == 'dues':
-        fields += [dues, _receipt_fields(c, tab)]
+        fields += [dues, _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
@@ -133,26 +157,49 @@ def _account_card(req, c, account, tab):
                             keys=[ch.entry_id for ch in open_charges]),
                    lead='Each box pays only the charges of its own column, oldest first.' if tab == 'bill'
                         else 'This payment pays only these charges, oldest first.'),
+        ui.section('Leave a note for the office', note_form(req, account_id=account['id']),
+                   lead='Something to put right later. It stays on Cashier > To settle until it is done.'),
     ])
 
 
+def note_form(req, *, account_id='', payment_id=''):
+    return ui.form('/payments/to-settle/notes', req.user['csrf'],
+                   ui.join([hidden('account_id', account_id), hidden('payment_id', payment_id), ui.field('Note', 'words', attrs=f'maxlength="{cashier.MAX_NOTE}" autocomplete="off"')]), 'Leave the note')
+
+
 def _unissued_notice(c, account):
-    """A payment taken before the month's bill is issued shows as a negative balance: say so before it happens."""
-    period = billing.current_period(c)
-    if account['status'] == 'closed' or not cashier.is_bill_waiting(c, account['id'], period):
+    """The bill is not issued yet, but the payer is here: say what it will be and that the money is kept for it."""
+    period = cashier.statement_period(c)
+    if not cashier.is_bill_waiting(c, account['id'], period):
         return ''
-    why = ('its type (residential or commercial) is not checked yet.' if account['type_check']
-           else 'Issue it first in Reading & SOA > Bills and statements.')
-    return ui.notice(f'The {statements.month_label(period)} bill of this homeowner is not issued yet, so it is not in the amounts below: {why}', 'warn')
+    month = statements.month_label(period)
+    why = ('its type (residential or commercial) is not checked yet' if account['type_check']
+           else 'it is waiting in Reading & SOA > Bills and statements')
+    return ui.notice(f'The {month} bill of this homeowner is not issued yet: {why}. Take the payment anyway: what is typed under Current bill '
+                     f'and System loss is kept for the {month} bill and pays it the moment it is issued. {_estimate(c, account, period)}', 'warn')
 
 
-def _water_fields(owed, current):
+def _estimate(c, account, period):
+    """What the month's bill will be, worked out from the reading: for each rate while the type is not checked."""
+    reading = c.one('SELECT previous, present FROM readings WHERE account_id = ? AND period = ?', (account['id'], period))
+    try:
+        rates = billing.plan_config(cycle.plan_for(c, period))
+        kinds = billing.CATEGORIES if account['type_check'] else (account['category'],)
+        bills = [(kind, billing.calculate(reading['previous'], reading['present'], rates, kind)) for kind in kinds]
+    except UserError:  # no rate for the month, or a reading that cannot be worked out: the payment is taken without a guide
+        return ''
+    loss = cycle.system_loss_line(bills[0][1].usage, billing.period_bulk_rates(c, period))
+    words = ' or '.join(f'{format_pesos(bill.water_cents)} if {kind}' if len(bills) > 1 else format_pesos(bill.water_cents) for kind, bill in bills)
+    return f'By its reading the water will be {words}' + (f", plus system loss {format_pesos(loss['amount_cents'])}." if loss else '.')
+
+
+def _water_fields(owed, current, *, with_owed=True):
     """One box per column of the office's receipt. Amounts shown are a guide: the server works out every peso again."""
     previous = statements.add_months(current, -1)
     hints = {'current': statements.month_label(current), 'previous': statements.month_label(previous),
              'old': f'before {statements.month_label(previous)}', 'system_loss': 'any month', 'penalty': 'any month'}
     boxes = [ui.field(label, f'amount_{part}', value=format_pesos(owed[part]) if owed[part] > 0 else '', required=False,
-                      hint=f'{hints[part]}: {format_pesos(owed[part])} owed', attrs='inputmode="decimal" autocomplete="off" data-sum-pesos')
+                      hint=hints[part] + (f': {format_pesos(owed[part])} owed' if with_owed else ''), attrs='inputmode="decimal" autocomplete="off" data-sum-pesos')
              for part, label in ledger.WATER_PARTS.items()]
     return ui.join([ui.raw('<div class="pay-parts">'), *boxes, ui.raw('</div>')])
 
@@ -161,10 +208,15 @@ def _dues_with_water(c, dues_select, owed_dues):
     return ui.join([
         ui.checkbox('Monthly dues are paid too', 'with_dues', checked=owed_dues > 0,
                     hint='Untick when no dues are paid. Dues have their own handwritten receipt, saved together with this one.'),
-        ui.raw('<div class="pay-parts" data-if="with_dues">'), dues_select,
+        ui.raw('<div class="pay-parts" data-if="with_dues">'), dues_select, _dues_amount_field(),
         ui.field('Dues receipt number (handwritten)', 'dues_receipt_no', hint=_last_used(c, HANDWRITTEN, 'dues'),
                  attrs=f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'),
         ui.raw('</div>')])
+
+
+def _dues_amount_field():
+    return ui.field('Or another dues amount', 'dues_amount', required=False, attrs='inputmode="decimal" autocomplete="off" data-sum-dues',
+                    hint='Only when it is not whole months: part of a month, or the amount on the receipt.')
 
 
 def _total_line():
@@ -231,6 +283,32 @@ def _walk_in_card(req, c):
         ui.well(ui.form('/payments/cashier', req.user['csrf'], fields, 'Save miscellaneous payment'))])
 
 
+def _name_later_card(req, c, tab):
+    """Amounts first, names later (peak hours): the receipt counts today and waits on To settle for its homeowner."""
+    tabs = ui.tabs([{'label': label, 'href': '/payments/cashier?' + urlencode({'walkin': 'later', 'tab': key}), 'current': key == tab}
+                    for key, label in PAY_PURPOSES.items()])
+    if tab == 'bill':
+        what = _water_fields(dict.fromkeys(ledger.WATER_PARTS, 0), cashier.statement_period(c), with_owed=False)
+    elif tab == 'dues':
+        what = ui.field('Dues paid', 'dues_amount', attrs='inputmode="decimal" autocomplete="off"')
+    else:
+        what = _misc_fields()
+    fields = ui.join([
+        ui.raw(f'<input type="hidden" name="walkin" value="later"><input type="hidden" name="purpose" value="{ui.esc(tab)}">'),
+        _receipt_fields(c, tab), what, _total_line() if tab == 'bill' else '',
+        ui.field('Name on the receipt', 'payer_name', required=False, attrs=f'maxlength="{cashier.MAX_PAYER_NAME}" autocomplete="off"'),
+        ui.field('Phase, address or any other mark', 'later_note', required=False, hint='Whatever helps to find the homeowner afterwards.',
+                 attrs=f'maxlength="{cashier.MAX_PAYER_NAME}" autocomplete="off"'),
+        _paid_fields()])
+    return ui.join([
+        ui.heading('Name to follow', 'For peak hours, a receipt without a name, or a homeowner who is not in the system yet. The payment counts '
+                                     'in today’s collections; choose its homeowner afterwards.',
+                   actions=ui.join([ui.button_link('/payments/to-settle', 'Name them now', kind='secondary'),
+                                    ui.button_link('/payments/cashier', 'Find a homeowner', kind='secondary')]),
+                   crumbs=[CASHIER_CRUMB, 'Name to follow']),
+        tabs, ui.well(ui.form('/payments/cashier', req.user['csrf'], fields, 'Save and take the next', attrs='data-sum'))])
+
+
 def dues_paid_through(entries, aging):
     """The latest billing month whose dues are fully paid ('' when none)."""
     reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
@@ -242,6 +320,33 @@ def dues_paid_through(entries, aging):
 
 @route('POST', '/payments/cashier', roles=CASHIER_ROLES)
 def record_payment(req, c):
+    try:
+        return _record_payment(req, c)
+    except NeedsConfirm as question:
+        raise _ask(req, question) from None
+
+
+def _ask(req, question):
+    """Nothing is saved yet. The same entry comes back with the answer, so nothing has to be typed again."""
+    carried = [(name, value) for name, value in req.form.items() if name not in ('csrf', 'key', f'ok_{question.code}')]
+    if question.code not in CONFIRMABLE or len(carried) > MAX_CARRIED_FIELDS:
+        return UserError(str(question))
+    fields = ui.join(hidden(name, value) for name, value in carried + [(f'ok_{question.code}', 'yes')])
+    account_id = req.form.get('account_id', '')
+    back = '/payments/cashier?' + urlencode({'account': account_id} if account_id else {'walkin': req.form.get('walkin', '')})
+    body = ui.join([
+        ui.heading('Check this first', 'Nothing is saved yet.', crumbs=[CASHIER_CRUMB, 'Check this first']),
+        ui.notice(str(question), 'warn'),
+        ui.well(ui.form('/payments/cashier', req.user['csrf'], fields, 'It is right, save it',
+                        secondary=ui.button_link(back, 'Go back and change it', kind='secondary')))])
+    return ShowPage('Check this first', body, active='payments', status=200)
+
+
+def hidden(name, value):
+    return ui.raw(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">')
+
+
+def _record_payment(req, c):
     if 'purpose' in req.form:
         purpose = req.choice('purpose', PAY_PURPOSES, 'payment type')
         allowed = TAB_RECEIPTS[purpose]
@@ -256,47 +361,137 @@ def record_payment(req, c):
     receipt_no = req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH)
     paid_on = req.date('paid_on', 'Date paid')
     method = req.choice('method', OFFERED_METHODS, 'payment method')
-    is_walk_in = req.checkbox('walkin')
-    payer_name = req.text('payer_name', 'Name of the payer', limit=cashier.MAX_PAYER_NAME) if is_walk_in else ''
-    if is_walk_in and purpose != 'misc':
+    who = req.form.get('walkin', '')
+    if who not in ('', 'yes', 'later'):
+        raise UserError('That kind of payer is not known. Reload the page and try again.')
+    payer_name = req.text('payer_name', 'Name of the payer', limit=cashier.MAX_PAYER_NAME, required=who == 'yes') if who else ''
+    if who == 'yes' and purpose != 'misc':
         raise UserError('A payer who is not a homeowner can only make a miscellaneous payment.')
-    with_dues = purpose == 'bill' and req.checkbox('with_dues')
+    with_dues = purpose == 'bill' and who == '' and req.checkbox('with_dues')
     dues_receipt_no = req.text('dues_receipt_no', 'Dues receipt number', limit=MAX_RECEIPT_LENGTH) if with_dues else ''
+    confirmed = {code for code in CONFIRMABLE if req.checkbox(f'ok_{code}')}
 
-    existing = cashier.find_receipt(c, receipt_type, receipt_no)
-    if existing:
-        # A second payment would only hide the first one; show the recorded receipt instead.
-        return Redirect(f'/payments/{existing}', ('warn', f'{receipt_type} {receipt_no} is already recorded, shown below. '
-                                                          'Nothing new was saved.'))
-    if with_dues and cashier.find_receipt(c, HANDWRITTEN, dues_receipt_no):
-        raise UserError(f'{HANDWRITTEN} {dues_receipt_no} is already recorded. Check the dues receipt number. Nothing was saved.')
-
-    if is_walk_in:
+    if who == 'yes':
         account = cashier.walk_in_account(c, req.user)
+    elif who == 'later':
+        account = cashier.name_later_account(c, req.user)
     else:
         account = c.one('SELECT id, name, account_no FROM accounts WHERE id = ? AND is_hidden = 0', (req.form.get('account_id', ''),))
         if account is None:
             raise UserError('Choose the homeowner again; that account was not found.')
-    receipt = cashier.Receipt(receipt_type, receipt_no, paid_on, method, payer_name)
-    if purpose == 'bill':
-        payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt)
+    recorded = _recorded_already(c, receipt_type, receipt_no, account, payer_name)
+    if recorded:
+        # A second payment would only hide the first one; show the recorded receipt instead.
+        return Redirect(f'/payments/{recorded}', ('warn', f'{receipt_type} {receipt_no} is already recorded, shown below. '
+                                                          'Nothing new was saved.'))
+    number = _number_to_use(c, receipt_type, receipt_no, 'number', confirmed)
+    dues_number = _number_to_use(c, HANDWRITTEN, dues_receipt_no, 'dues_number', confirmed) if with_dues else ''
+    if purpose != 'bill':
+        _check_twin(c, receipt_type, receipt_no, 'twin', confirmed)
+    if with_dues:
+        _check_twin(c, HANDWRITTEN, dues_receipt_no, 'dues_twin', confirmed)
+
+    receipt = cashier.Receipt(receipt_type, number, paid_on, method, payer_name, bool(confirmed & {'late', 'unopened'}))
+    if who == 'later':
+        payment_id = _record_name_later(req, c, purpose, receipt)
+    elif purpose == 'bill':
+        payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt, allow_over='over' in confirmed)
     elif purpose == 'dues':
-        payment_id = cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0), receipt)
+        payment_id = _record_dues(req, c, account, receipt, confirmed)
     else:
-        # A page opened before the update had no list of kinds: what was typed is then the whole description.
-        kind = req.choice('misc_kind', ledger.MISC_KINDS, 'kind of miscellaneous payment') if 'misc_kind' in req.form else 'others'
-        details = req.text('misc_details', 'What the miscellaneous payment is for', limit=cashier.MAX_MISC_DETAILS, required=kind == 'others')
+        kind, details = _typed_misc(req)
         payment_id = cashier.record_misc(c, req.user, account, kind, details, req.pesos('misc_amount', 'Amount paid'), receipt)
-    target = f'/payments/{payment_id}/done'
+    _leave_notes(req, c, payment_id, confirmed - {'dues_twin', 'dues_number'})
     saved = c.scalar('SELECT amount_cents FROM payments WHERE id = ?', (payment_id,))
+    if who == 'later':
+        return Redirect('/payments/cashier?' + urlencode({'walkin': 'later', 'tab': purpose}),
+                        ('success', f'{receipt_type} {number}, {ui.money(saved)}, saved. Choose its homeowner later on Cashier > To settle.'))
+    target = f'/payments/{payment_id}/done'
     message = f"Payment of {ui.money(saved)} saved for {payer_name or account['name']}."
     if with_dues:
-        dues_id = cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0),
-                                      cashier.Receipt(HANDWRITTEN, dues_receipt_no, paid_on, method))
+        dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled), confirmed)
+        _leave_notes(req, c, dues_id, confirmed & {'dues_twin', 'dues_number'})
         dues_cents = c.scalar('SELECT amount_cents FROM payments WHERE id = ?', (dues_id,))
         target += f'?with={dues_id}'
         message = f"{ui.money(saved)} for water and {ui.money(dues_cents)} for monthly dues saved for {account['name']}."
     return Redirect(target, ('success', message))
+
+
+_NUMBER_SQL = ('SELECT p.id, p.account_id, p.status, p.amount_cents, p.paid_on, p.payer_name, '
+               "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name FROM payments p JOIN accounts a ON a.id = p.account_id "
+               'WHERE p.receipt_type = ? AND p.receipt_no = ?')
+
+
+def _recorded_already(c, receipt_type, number, account, payer_name):
+    """The payment this very receipt already is (same payer), or None. Looks behind the marks too, so a confirmed entry
+    that is sent again finds the payment it made."""
+    for mark in ('', *DUPLICATE_MARKS):
+        found = c.one(_NUMBER_SQL, (receipt_type, number + mark))
+        if found is None:
+            return None
+        if found['status'] == 'posted' and found['account_id'] == account['id'] and found['payer_name'] == payer_name:
+            return found['id']
+    return None
+
+
+def _number_to_use(c, receipt_type, number, code, confirmed):
+    """The number as typed, or with a letter behind it when another payment has it and the cashier confirmed."""
+    other = c.one(_NUMBER_SQL, (receipt_type, number))
+    if other is None:
+        return number
+    if code not in confirmed:
+        status = ', voided' if other['status'] == 'voided' else ''
+        raise NeedsConfirm(f"{receipt_type} {number} is already recorded for {other['name']}: {format_pesos(other['amount_cents'])} on "
+                           f"{statements.long_date(other['paid_on'])}{status}. If the number was typed wrong, go back and correct it. If the "
+                           f'receipt in your hand really has this number, save it: it is recorded as {number}{DUPLICATE_MARKS[0]} and the office '
+                           'is told to correct it.', code)
+    unused = cashier.unused_number(c, receipt_type, number, DUPLICATE_MARKS)
+    if unused is None:
+        raise UserError(f'{receipt_type} {number} was used too many times. Type the number with a word behind it, for example {number}-X.')
+    return unused
+
+
+def _check_twin(c, receipt_type, number, code, confirmed):
+    twin = None if code in confirmed else cashier.find_twin(c, receipt_type, number)
+    if twin:
+        raise NeedsConfirm(f"The number {number} is already recorded as {twin['receipt_type']} {number} for {twin['name']}: "
+                           f"{format_pesos(twin['amount_cents'])} on {statements.long_date(twin['paid_on'])}. If it is the same receipt, do not "
+                           'save it again. If it is another receipt, save it.', code)
+
+
+def _typed_misc(req):
+    # A page opened before the update had no list of kinds: what was typed is then the whole description.
+    kind = req.choice('misc_kind', ledger.MISC_KINDS, 'kind of miscellaneous payment') if 'misc_kind' in req.form else 'others'
+    return kind, req.text('misc_details', 'What the miscellaneous payment is for', limit=cashier.MAX_MISC_DETAILS, required=kind == 'others')
+
+
+def _record_dues(req, c, account, receipt, confirmed):
+    text = req.text('dues_amount', 'Dues amount', limit=32, required=False)
+    if text:
+        return cashier.record_dues_amount(c, req.user, account, parse_pesos(text), receipt, allow_years='years' in confirmed)
+    return cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0), receipt)
+
+
+def _record_name_later(req, c, purpose, receipt):
+    details = ''
+    if purpose == 'bill':
+        parts = _boxes(req)
+    elif purpose == 'dues':
+        parts = {'current': req.pesos('dues_amount', 'Dues paid')}
+    else:
+        kind, details = _typed_misc(req)
+        parts = {kind: req.pesos('misc_amount', 'Amount paid')}
+    payment_id = cashier.record_name_later(c, req.user, purpose, parts, receipt, details=details)
+    note = req.text('later_note', 'Phase, address or any other mark', limit=cashier.MAX_PAYER_NAME, required=False)
+    if note:
+        cashier.leave_note(c, req.user, note, payment_id=payment_id)
+    return payment_id
+
+
+def _leave_notes(req, c, payment_id, confirmed):
+    for code in CONFIRMABLE:
+        if code in confirmed and CONFIRMABLE[code]:
+            cashier.leave_note(c, req.user, CONFIRMABLE[code], payment_id=payment_id)
 
 
 def _typed_water_amounts(req, c, account):
@@ -307,6 +502,10 @@ def _typed_water_amounts(req, c, account):
             raise UserError('The amount paid must be more than zero.')
         aging = ledger.fifo_open_charges(cashier.account_entries(c, account['id']))
         return cashier.split_oldest_first(aging, cashier.statement_period(c), amount)
+    return _boxes(req)
+
+
+def _boxes(req):
     amounts = {}
     for part, label in ledger.WATER_PARTS.items():
         text = req.text(f'amount_{part}', label, limit=32, required=False)
@@ -460,7 +659,7 @@ def payment_list(req):
         pages = max(1, math.ceil(totals['n'] / PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
         order_sql, order_params = sort.order(PAYMENT_ORDER, 'p.paid_on DESC, p.created_at DESC', 'p.created_at DESC, p.id')
-        rows = c.all("SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, p.method, p.status, "
+        rows = c.all("SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, p.method, p.status, "
                      "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no "
                      f'{base_sql} '
                      f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + order_params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
@@ -477,7 +676,7 @@ def payment_list(req):
     table = ui.table(
         ['Date', 'Receipt', 'Name', 'Account', 'For', 'Method', 'Amount', 'Status'],
         [[statements.long_date(r['paid_on']), ui.copyable(r['receipt_no'], ui.raw(f'<a href="/payments/{ui.esc(r["id"])}">{ui.esc(receipts.receipt_label(r))}</a>')),
-          ui.copyable(r['name']), ui.copyable(r['account_no']) if r['account_no'] else 'Not a homeowner', paid_for.get(r['id'], ''), METHODS[r['method']], ui.money(r['amount_cents']),
+          ui.copyable(r['name']), ui.copyable(r['account_no']) if r['account_no'] else cashier.NAME_LATER_NAME if r['account_id'] == cashier.NAME_LATER_ID else 'Not a homeowner', paid_for.get(r['id'], ''), METHODS[r['method']], ui.money(r['amount_cents']),
           ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Posted', 'success')] for r in rows],
         empty='No payments match these filters.', numeric_cols=(6,), sort=sort, keys=[r['id'] for r in rows])
     exports = ui.join([ui.button_link('/exports/payments?' + urlencode({**query, 'format': fmt}), label, kind='secondary')
@@ -501,7 +700,7 @@ def _paid_for(c, payment_ids):
         return {}
     marks = ', '.join('?' for _ in payment_ids)
     found = {}
-    for row in c.all(f"SELECT payment_id, applies_to FROM ledger_entries WHERE kind = 'payment' AND payment_id IN ({marks})",
+    for row in c.all(f"SELECT DISTINCT payment_id, applies_to FROM ledger_entries WHERE kind = 'payment' AND payment_id IN ({marks})",
                      tuple(payment_ids)):
         found.setdefault(row['payment_id'], set()).add(row['applies_to'])
     order = ['bill', 'dues', 'misc', '']
@@ -513,7 +712,9 @@ def payment_detail(req):
     with db.connect() as c:
         payment = load_payment(c, req.params['id'])
     status = ui.pill('Voided', 'neutral') if payment['status'] == 'voided' else ui.pill('Posted', 'success')
-    facts = [('Payer, not a homeowner', payment['payer_name']) if payment['is_hidden']
+    is_unnamed = payment['account_id'] == cashier.NAME_LATER_ID
+    facts = [('Name to follow', payment['payer_name'] or '(no name yet)') if is_unnamed
+             else ('Payer, not a homeowner', payment['payer_name']) if payment['is_hidden']
              else ('Homeowner', f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])),
@@ -527,7 +728,11 @@ def payment_detail(req):
     if req.user['role'] == 'admin':
         actions.append(ui.button_link(f"/activity?record=payment:{payment['id']}", 'History', kind='secondary'))
     parts = [ui.heading(f'Receipt {label}', actions=ui.join(actions), crumbs=[CASHIER_CRUMB, PAYMENTS_CRUMB, f'Receipt {label}']),
-             ui.facts(facts)]
+             ui.notice('This payment has no homeowner yet.', 'warn', action=ui.button_link(f"/payments/to-settle/{payment['id']}", 'Choose the homeowner'))
+             if is_unnamed and payment['status'] == 'posted' else '',
+             ui.facts(facts),
+             ui.section('Leave a note for the office', note_form(req, payment_id=payment['id']),
+                        lead='Something wrong with this receipt? It stays on Cashier > To settle until it is done.')]
     if payment['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this payment', ui.form(
             f"/payments/{payment['id']}/void", req.user['csrf'],
@@ -586,6 +791,7 @@ def void_posted(c, user, payment, reason, *, reverts_id=None):
         return False
     # The receipt's payment lines and the dues months / miscellaneous charge it created go back together.
     reverse_lines(c, 'payment_id', payment['id'], f"Void {receipts.receipt_label(payment)}: {reason}", user)
+    alerts.sync_to_settle(c)
     audit.log(c, user, 'payment.void', 'payment', payment['id'], {'status': 'posted'},
               {'status': 'voided', 'amount_cents': payment['amount_cents'], 'reason': reason}, reason=reason, reverts_id=reverts_id)
     return True
@@ -606,10 +812,14 @@ def restore_voided(c, user, payment_id, reason, *, reverts_id=None):
     payment = load_payment(c, payment_id)
     if payment['status'] != 'voided':
         raise UserError('This payment is not voided, so there is nothing to bring back.')
-    lines = c.all("SELECT id, kind, amount_cents, period, memo, applies_to, part, pays_id FROM ledger_entries WHERE payment_id = ? AND kind <> 'reversal' "
-                  'ORDER BY created_at, id', (payment_id,))
+    lines = c.all("SELECT id, kind, amount_cents, period, memo, applies_to, part, pays_id FROM ledger_entries WHERE payment_id = ? "
+                  "AND account_id = ? AND kind <> 'reversal' ORDER BY created_at, id", (payment_id, payment['account_id']))
     if payment['method'] == 'cash':
-        cash_drawer.check_cash_payment(c, payment['paid_on'])
+        try:
+            cash_drawer.check_cash_payment(c, payment['paid_on'])
+        except NeedsConfirm:
+            raise UserError('The cash drawer of that day is closed or not open, and this payment changes its cash. Void its closing (or open the '
+                            'day) first, then bring the payment back.') from None
     for line in lines:
         # Dues months this receipt paid ahead may have been charged by another receipt since.
         if line['kind'] == 'dues' and c.scalar(
@@ -628,6 +838,7 @@ def restore_voided(c, user, payment_id, reason, *, reverts_id=None):
             c, payment['account_id'], line['kind'], line['amount_cents'], period=line['period'], memo=line['memo'], user=user,
             payment_id=new_id, posted_on=payment['paid_on'], applies_to=line['applies_to'], part=line['part'],
             pays_id=new_ids.get(line['pays_id'], line['pays_id']))
+    alerts.sync_to_settle(c)
     audit.log(c, user, 'payment.restore', 'payment', new_id, {'receipt_no': payment['receipt_no'], 'status': 'voided'},
               {'receipt_no': receipt_no, 'status': 'posted', 'amount_cents': payment['amount_cents'], 'paid_on': payment['paid_on'],
                'method': payment['method'], 'restored_from': payment_id}, reason=reason, reverts_id=reverts_id)
@@ -637,9 +848,9 @@ def restore_voided(c, user, payment_id, reason, *, reverts_id=None):
 def _unused_number(c, payment, mark):
     """The payment's receipt number with a mark behind it that no other payment carries: 1501-R, 1501-R2, ..."""
     base = payment['receipt_no']
-    for suffix in (mark, *(f'{mark}{n}' for n in range(2, 20))):
-        if not cashier.find_receipt(c, payment['receipt_type'], base + suffix):
-            return base + suffix
+    unused = cashier.unused_number(c, payment['receipt_type'], base, (mark, *(f'{mark}{n}' for n in range(2, 20))))
+    if unused:
+        return unused
     raise UserError(f'Receipt {base} was voided too many times. Record the payment again with a new receipt.')
 
 
@@ -671,6 +882,24 @@ def cancel_issued(c, user, bill, reason, *, reverts_id=None):
     audit.log(c, user, 'bill.cancel', 'bill', bill['id'], {'status': 'issued'},
               {'status': 'cancelled', 'total_cents': bill['total_cents'], 'reason': reason}, reason=reason, reverts_id=reverts_id)
     return True
+
+
+# --- finding the homeowner of a payment ----------------------------------------------------------------
+
+_BALANCE_SQL = ('SELECT a.id, a.account_no, a.name, a.address, COALESCE((SELECT SUM(l.amount_cents) FROM ledger_entries l '
+                'WHERE l.account_id = a.id), 0) AS balance_cents FROM accounts a')
+
+
+def find_homeowners(c, search):
+    where, params = search_clause(search)
+    return c.all(f'{_BALANCE_SQL}{where} AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?', params + (SEARCH_RESULTS,))
+
+
+def owing_exactly(c, cents):
+    """Homeowners whose newest statement (without its dues) is exactly this amount: for a water receipt without a name."""
+    return c.all(f"{_BALANCE_SQL} JOIN bills b ON b.account_id = a.id WHERE b.period = ? AND b.status = 'issued' "
+                 'AND b.total_cents - b.dues_cents = ? AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?',
+                 (cashier.statement_period(c), cents, SEARCH_RESULTS)) if cents else []
 
 
 # --- helpers -------------------------------------------------------------------------------------------------

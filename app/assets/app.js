@@ -336,7 +336,12 @@
       });
       const select = form.querySelector('select[data-sum-map]');
       const counted = select && !(select.closest('[data-if]') || {}).hidden;
-      const dues = counted ? JSON.parse(select.dataset.sumMap)[select.value] || 0 : 0;
+      let dues = counted ? JSON.parse(select.dataset.sumMap)[select.value] || 0 : 0;
+      const other = form.querySelector('input[data-sum-dues]');
+      const otherText = counted && other ? other.value.trim().replace(/^₱\s*/, '') : '';
+      if (otherText !== '') {
+        if (pesosPattern.test(otherText)) dues = Math.round(parseFloat(otherText.replace(/,/g, '')) * 100); else valid = false;
+      }
       if (!valid) output.textContent = 'Check the amounts above';
       else output.textContent = peso(water + dues) + (dues ? ` (water ${peso(water)}, dues ${peso(dues)})` : '');
     };

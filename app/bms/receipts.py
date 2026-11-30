@@ -134,6 +134,8 @@ def load_receipt(c, payment_id):
         if line['pays_id'] in charges_by_id:
             charge = charges_by_id[line['pays_id']]
             allocations.append(Allocation(as_open_charge(charge, -line['amount_cents']), -line['amount_cents'], line['part']))
+        elif ledger.is_kept_for_month(line):
+            allocations.append(Allocation(kept_charge(line), -line['amount_cents'], line['part']))
         elif line['part'] not in ('', ledger.STATEMENT):  # credit for the next bill, under the box it was typed in
             allocations.append(Allocation(None, -line['amount_cents'], line['part']))
         else:  # recorded before 2026-12, without naming its charges
@@ -164,6 +166,12 @@ class Allocation:
 def as_open_charge(entry, cents):
     return ledger.OpenCharge(entry['id'], entry['kind'], ledger.charge_period(entry), entry['posted_on'], entry['memo'],
                              entry['amount_cents'], cents, ledger.charge_purpose(entry))
+
+
+def kept_charge(line):
+    """The charge a payment line is kept for, as the receipt names it: that month's bill, not issued when it was paid."""
+    kind = 'system_loss' if line['part'] == 'system_loss' else 'water'
+    return ledger.OpenCharge(line['id'], kind, line['period'], line['posted_on'], '', -line['amount_cents'], -line['amount_cents'])
 
 
 def _line_may_pay(line, charge):

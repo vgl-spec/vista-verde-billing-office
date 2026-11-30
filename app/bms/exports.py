@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from . import UserError, billing, db, funds, ledger, receipts, statements, xlsx
+from . import UserError, billing, cashier, db, funds, ledger, receipts, statements, xlsx
 from .http import DATE_PATTERN, PERIOD_PATTERN
 
 ALL_ROLES = ('admin', 'staff', 'cashier')
@@ -128,12 +128,12 @@ def load_payments(c, query):
                  'u.display_name, COALESCE(s.bill, 0) AS bill, COALESCE(s.dues, 0) AS dues, COALESCE(s.misc, 0) AS misc, COALESCE(s.bond, 0) AS bond, '
                  'COALESCE(s.details, \'\') AS details '
                  'FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN users u ON u.id = p.created_by '
-                 "LEFT JOIN (SELECT payment_id, SUM(CASE WHEN applies_to IN ('', 'bill') THEN -amount_cents ELSE 0 END) AS bill, "
+                 "LEFT JOIN (SELECT payment_id, account_id, SUM(CASE WHEN applies_to IN ('', 'bill') THEN -amount_cents ELSE 0 END) AS bill, "
                  "SUM(CASE WHEN applies_to = 'dues' THEN -amount_cents ELSE 0 END) AS dues, "
                  f"SUM(CASE WHEN applies_to = 'misc' AND part <> '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS misc, "
                  f"SUM(CASE WHEN applies_to = 'misc' AND part = '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS bond, "
                  "MAX(CASE WHEN applies_to = 'misc' THEN memo ELSE '' END) AS details "
-                 "FROM ledger_entries WHERE kind = 'payment' GROUP BY payment_id) s ON s.payment_id = p.id "
+                 "FROM ledger_entries WHERE kind = 'payment' GROUP BY payment_id, account_id) s ON s.payment_id = p.id AND s.account_id = p.account_id "
                  'WHERE p.paid_on >= ? AND p.paid_on <= ? ORDER BY p.paid_on, p.receipt_no', (start, end))
     return (f'payments-{start}-to-{end}', ['Date paid', 'Receipt', 'Receipt no.', 'Account no.', 'Name', 'Amount (PHP)', 'Water bill (PHP)',
                                            'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Cash bond (PHP)', 'Miscellaneous details', 'Method', 'Status',
@@ -158,7 +158,8 @@ def aging_rows(c):
         aging = ledger.fifo_open_charges(entries)
         buckets = statements.bucket_open_charges(aging.open_charges, today)
         oldest = min((ch.period for ch in aging.open_charges), default='')
-        result.append({**accounts[account_id], 'buckets': buckets, 'total': sum(buckets), 'oldest_period': oldest})
+        result.append({**accounts[account_id], 'buckets': buckets, 'total': sum(buckets), 'oldest_period': oldest,
+                       'open_charges': aging.open_charges})
     result.sort(key=lambda r: (-r['total'], r['account_no']))
     return result
 
@@ -184,14 +185,14 @@ def collection_split(c, start, end):
     """Posted collections by fund and by phase (water, dues, miscellaneous and cash bonds are banked separately)."""
     found = {r['fund']: r for r in c.all(
         f"SELECT {funds.FUND_SQL} AS fund, COUNT(DISTINCT p.id) AS n, -SUM(l.amount_cents) AS total "
-        "FROM ledger_entries l JOIN payments p ON p.id = l.payment_id "
+        "FROM ledger_entries l JOIN payments p ON p.id = l.payment_id AND p.account_id = l.account_id "
         "WHERE l.kind = 'payment' AND p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? "
         f'GROUP BY {funds.FUND_SQL}', (start, end))}
     by_fund = [found[fund] for fund in funds.FUNDS if fund in found]
     by_phase = c.all(
-        f"SELECT CASE WHEN a.is_hidden = 1 THEN '{NOT_HOMEOWNERS}' ELSE ph.name END AS phase, COUNT(*) AS n, SUM(p.amount_cents) AS total "
+        f"SELECT CASE WHEN a.id = '{cashier.NAME_LATER_ID}' THEN '{cashier.NAME_LATER_NAME}' WHEN a.is_hidden = 1 THEN '{NOT_HOMEOWNERS}' ELSE ph.name END AS phase, COUNT(*) AS n, SUM(p.amount_cents) AS total "
         "FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id "
-        "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? GROUP BY a.is_hidden, ph.name ORDER BY a.is_hidden, ph.name",
+        "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? GROUP BY 1, a.is_hidden ORDER BY a.is_hidden, 1",
         (start, end))
     return by_fund, by_phase
 

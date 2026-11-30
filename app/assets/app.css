@@ -779,6 +779,8 @@ html.sheet-open { overflow: hidden; }
 .figure-opening .figure-label, .figure-opening .figure-value, .figure-good .figure-value { color: var(--success); }
 .figure-closing .figure-label, .figure-closing .figure-value, .figure-bad .figure-value { color: var(--danger); }
 .figure-warn .figure-value { color: var(--warn); }
+/* A word before the amount ("Short ₱1,450.00") goes on its own line when five figures share a row; the amount never breaks. */
+.figure-good .figure-value, .figure-bad .figure-value, .figure-warn .figure-value { white-space: normal; }
 
 /* Cash count grid: pieces typed per note/coin, the line amount and the total update as the cashier types. */
 .cash-count td { vertical-align: middle; }
@@ -1206,6 +1208,12 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   .rp-test .rp-g { display: block; }
 }
 .ack-sign, .letter-sign, .letter-ack { margin-top: 1.5rem; }
+.letter-lines { width: 100%; max-width: 34rem; margin-block: 0.6rem; border-collapse: collapse; }
+.letter-lines th, .letter-lines td { padding: 0.15rem 0.5rem; border-bottom: 1px solid var(--line); text-align: left; }
+.letter-lines .num { text-align: right; font-variant-numeric: tabular-nums; }
+.dc-table .blank { min-width: 16mm; }
+.dc-table .keep { white-space: nowrap; }
+@media screen { .dc-scroll { overflow-x: auto; } }
 .letter p + p { margin-top: 0.6rem; }
 .letter-title { margin: 1rem 0 0.75rem; font-size: 1.3rem; text-transform: uppercase; letter-spacing: 0.04em; }
 

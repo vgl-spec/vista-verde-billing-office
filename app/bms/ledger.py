@@ -62,7 +62,8 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
 
     `entry_id` lets a caller derive a deterministic id (uuid5) so the same charge can never be posted twice,
     even from two nodes that later sync. `applies_to` is the line's purpose (see PURPOSES), `part` its column in the
-    office's daily report, `pays_id` the one charge a payment line pays.
+    office's daily report, `pays_id` the one charge a payment line pays. A payment line has a `period` only when it is
+    kept for that month's bill (is_kept_for_month).
     """
     _check_entry(kind, amount_cents, period)
     if applies_to and applies_to not in PURPOSES:
@@ -157,6 +158,8 @@ def fifo_open_charges(entries):
 
     1. A payment line that names its charge (pays_id) pays exactly that charge. What the charge does not need, or a
        charge that was taken back since, turns the money into credit for the line's purpose.
+       A payment line that names a month instead is kept for that month's bill, not issued yet when it was paid: it pays
+       no older balance in the meantime. Once that bill (or a later one) is there, what is left is ordinary credit.
     2. A payment line tagged with a purpose (monthly dues, say) pays charges of that purpose, oldest first. What it
        does not use stays as credit for that purpose only (dues paid ahead never pay an old water bill).
     3. Untagged credits (payments recorded before tick boxes existed, opening credits, adjustments) then pay
@@ -171,6 +174,7 @@ def fifo_open_charges(entries):
     remaining = {e['id']: e['amount_cents'] for e in charges}
 
     targeted = defaultdict(int)
+    kept = defaultdict(int)     # (purpose, month) -> money kept for that month's bill
     statement_credit = general = 0
     for entry in live:
         if entry['amount_cents'] >= 0:
@@ -180,25 +184,37 @@ def fifo_open_charges(entries):
             applied = min(credit, remaining[entry['pays_id']])
             remaining[entry['pays_id']] -= applied
             credit -= applied
-        if entry.get('part') == STATEMENT:
+        if is_kept_for_month(entry):
+            kept[entry['applies_to'], entry['period']] += credit
+        elif entry.get('part') == STATEMENT:
             statement_credit += credit
         elif entry.get('applies_to'):
             targeted[entry['applies_to']] += credit
         else:
             general += credit
 
+    left_by_purpose = defaultdict(int)
+    for (purpose, month), credit in sorted(kept.items()):
+        credit = _pay_oldest(charges, remaining, credit,
+                             lambda entry, purpose=purpose, month=month: charge_purpose(entry) == purpose and charge_period(entry) == month)
+        is_billed = any(entry.get('bill_id') and charge_purpose(entry) == purpose and charge_period(entry) >= month for entry in charges)
+        (targeted if is_billed else left_by_purpose)[purpose] += credit
     targeted['bill'] += _pay_oldest(charges, remaining, statement_credit, _on_statement)
-    left_by_purpose = {}
     for purpose, credit in targeted.items():
         credit = _pay_oldest(charges, remaining, credit, lambda entry, purpose=purpose: charge_purpose(entry) == purpose)
         if credit:
-            left_by_purpose[purpose] = credit
+            left_by_purpose[purpose] += credit
     general = _pay_oldest(charges, remaining, general, lambda entry: True)
 
     open_charges = [OpenCharge(entry['id'], entry['kind'], charge_period(entry), entry['posted_on'], entry['memo'],
                                entry['amount_cents'], remaining[entry['id']], charge_purpose(entry))
                     for entry in charges if remaining[entry['id']]]
-    return Aging(open_charges, general + sum(left_by_purpose.values()), left_by_purpose)
+    return Aging(open_charges, general + sum(left_by_purpose.values()), {purpose: credit for purpose, credit in left_by_purpose.items() if credit})
+
+
+def is_kept_for_month(entry):
+    """A payment line kept for a bill that was not issued yet: it names the month, not a charge."""
+    return entry['kind'] == 'payment' and bool(entry['period']) and bool(entry.get('applies_to')) and not entry.get('pays_id')
 
 
 def _pay_oldest(charges, remaining, credit, is_payable):

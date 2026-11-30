@@ -6,22 +6,23 @@ from urllib.parse import urlencode
 from .. import UserError, audit, cashier, db, ledger, receipts, statements, ui
 from ..http import DATE_PATTERN, MAX_BODY_UPLOAD, NotFound, Redirect, Response, route
 from ..importer import cashbook
-from .accounts import search_clause
 from .importer import workbook_problem
-from .payments import CASHIER_CRUMB, CASHIER_ROLES, OFFERED_METHODS
+from .payments import CASHIER_CRUMB, CASHIER_ROLES, OFFERED_METHODS, hidden, find_homeowners, owing_exactly
 
 HOME = '/payments/excel'
 CRUMB = ('Excel receipts', HOME)
 PAGE_SIZE = 50
-SEARCH_RESULTS = 20
-# The November balances brought in from the statements already count the payments up to November 21, 2026.
-FIRST_DAY = '2026-11-23'
+# The balances brought in from the November statements count the payments up to November 20, 2026. Checked on the records:
+# homeowners who paid their October bill up to the 20th owe no October here; those who paid it on the 21st still do.
+FIRST_DAY = '2026-11-21'
 FUND_LABELS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous'}
 _OPEN = f'NOT {cashbook.RECORDED_SQL} AND r.is_left_out = 0'
 VIEWS = {
     'ready': ('Ready to record', cashbook.READY_SQL),
-    'choose': ('Choose the homeowner', f"{_OPEN} AND r.problem = '' AND r.account_id IS NULL"),
+    'choose': ('No homeowner yet', cashbook.UNNAMED_SQL),
+    'same': ('Same number found', f"{_OPEN} AND r.problem = '' AND {cashbook.TWIN_SQL}"),
     'by_hand': ('Type at the cashier', f"{_OPEN} AND r.problem <> ''"),
+    'named': ('Name now known', cashbook.NAMED_SQL),
     'recorded': ('Recorded', cashbook.RECORDED_SQL),
     'left_out': ('Left out', f'NOT {cashbook.RECORDED_SQL} AND r.is_left_out = 1'),
 }
@@ -51,17 +52,32 @@ def _page(req, problem='', status=200):
     parts = [
         ui.notice(problem, 'danger') if problem else '',
         ui.heading('Excel receipts', 'Payments the office wrote in its Excel workbook, recorded here without typing them again.',
+                   actions=ui.button_link('/payments/excel/compare', 'Compare with Excel', kind='secondary') if counts['n'] else '',
                    crumbs=[CASHIER_CRUMB, 'Excel receipts']),
         ui.notice('Uploading records nothing yet. Names left blank in Excel can be typed in Excel and the workbook uploaded again: '
                   'a receipt is never added twice.'),
         ui.section('Upload the workbook', upload)]
     if counts['n']:
         parts.append(ui.tabs([{'label': f'{label} ({counts[key]:,})', 'href': f'{HOME}?show={key}', 'current': key == show,
-                               'dot': key in ('ready', 'choose', 'by_hand') and counts[key] > 0} for key, (label, _) in VIEWS.items()]))
+                               'dot': key in ('ready', 'choose', 'same', 'by_hand', 'named') and counts[key] > 0} for key, (label, _) in VIEWS.items()]))
         if show == 'ready' and counts['ready']:
             most = min(counts['ready'], cashbook.LOAD_LIMIT)
             parts.append(ui.form(f'{HOME}/load', req.user['csrf'], ui.remarks(), f'Record these {most:,} payments',
                                  confirm=f'Record {most:,} payments on the homeowners’ accounts? Check the names below first.'))
+        if show == 'choose' and counts['choose']:
+            most = min(counts['choose'], cashbook.LOAD_LIMIT)
+            parts += [ui.notice('These can be recorded now under Name to follow, so each day’s collections are complete. Choose their homeowners '
+                                'afterwards, one by one on Cashier > To settle, or type the names in Excel and upload the workbook again.'),
+                      ui.form(f'{HOME}/load-unnamed', req.user['csrf'], ui.remarks(), f'Record these {most:,} under Name to follow',
+                              confirm=f'Record {most:,} payments without a homeowner? They count in the collections of their days and wait on '
+                                      'Cashier > To settle.')]
+        if show == 'named' and counts['named']:
+            most = min(counts['named'], cashbook.LOAD_LIMIT)
+            parts.append(ui.form(f'{HOME}/name', req.user['csrf'], ui.remarks(), f'Give these {most:,} payments to their homeowners',
+                                 confirm=f'Give {most:,} recorded payments to the homeowners below? Check the names first.'))
+        if show == 'same' and counts['same']:
+            parts.append(ui.notice('The number of these receipts is already recorded on another kind of paper, with another amount or day. Open '
+                                   'each one and say whether it is the same receipt.', 'warn'))
         if show == 'by_hand' and counts['by_hand']:
             parts.append(ui.notice('These cannot be recorded from Excel. Type each one at the cashier with its receipt number; it then '
                                    'leaves this list by itself.', 'warn'))
@@ -119,6 +135,22 @@ def load(req, c):
     return Redirect(HOME, ('warn' if held else 'success', f'{recorded:,} payments recorded.{more}'))
 
 
+@route('POST', f'{HOME}/load-unnamed', roles=CASHIER_ROLES)
+def load_unnamed(req, c):
+    recorded, held = cashbook.load_unnamed(c, req.user)
+    if not recorded and not held:
+        return Redirect(f'{HOME}?show=choose', ('info', 'There is nothing left to record.'))
+    more = f' {held:,} could not be recorded: the reason is in the Note column.' if held else ''
+    return Redirect(f'{HOME}?show=choose', ('warn' if held else 'success', f'{recorded:,} payments recorded under Name to follow.{more}'))
+
+
+@route('POST', f'{HOME}/name', roles=CASHIER_ROLES)
+def name_recorded(req, c):
+    named = cashbook.name_recorded(c, req.user)
+    return Redirect(f'{HOME}?show=named', ('success', f'{named:,} payments given to their homeowners.') if named
+                    else ('info', 'There is nothing left to name.'))
+
+
 @route('GET', f'{HOME}/{{id}}', roles=CASHIER_ROLES)
 def receipt_page(req):
     search = req.query.get('q', '').strip()[:80]
@@ -126,7 +158,11 @@ def receipt_page(req):
         row = _load(c, req.params['id'])
         account = c.one('SELECT id, name, account_no, is_hidden FROM accounts WHERE id = ?', (row['account_id'],)) if row['account_id'] else None
         is_recorded = _is_recorded(c, row)
-        results = _search(c, search) if search else _suggestions(c, row)
+        is_unnamed = bool(row['payment_id'] and c.scalar("SELECT 1 FROM payments WHERE id = ? AND account_id = ? AND status = 'posted'",
+                                                        (row['payment_id'], cashier.NAME_LATER_ID)))
+        results = find_homeowners(c, search) if search else _suggestions(c, row)
+        twin = c.one("SELECT p.*, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name FROM payments p JOIN accounts a ON a.id = p.account_id "
+                     'WHERE p.id = ?', (row['twin_id'],)) if row['twin_id'] and not row['is_not_twin'] else None
     labels = {**ledger.WATER_PARTS, **ledger.MISC_KINDS}
     split = ', '.join(f'{labels.get(part, part)} {ui.money(cents)}' for part, cents in json.loads(row['amounts']).items())
     label = f"{row['receipt_type']} {row['receipt_no']}"
@@ -137,11 +173,15 @@ def receipt_page(req):
         facts.append(('Homeowner', account['name'] if account['is_hidden'] else f"{account['name']} ({account['account_no']})"))
     parts = [ui.heading(f'Receipt {label}', crumbs=[CASHIER_CRUMB, CRUMB, label]), ui.facts(facts)]
     if is_recorded:
-        parts.append(ui.notice('This receipt is recorded. To correct it, open it in Payments.', 'success'))
+        unnamed = is_unnamed and ui.button_link(f"/payments/to-settle/{row['payment_id']}", 'Choose the homeowner')
+        parts.append(ui.notice('This receipt is recorded under Name to follow.' if unnamed else
+                               'This receipt is recorded. To correct it, open it in Payments.', 'warn' if unnamed else 'success', action=unnamed or ''))
         return req.page(f'Receipt {label}', ui.join(parts), active='payments')
     if row['problem']:
         parts.append(ui.notice(f"{row['problem']} Type it at the cashier with its receipt number.", 'warn',
                                action=ui.button_link('/payments/cashier', 'Open the cashier')))
+    elif twin and not row['is_left_out']:
+        parts.append(_twin_section(req, row, twin))
     elif not row['is_left_out']:
         parts += [ui.notice(row['note'], 'warn') if row['note'] else '', _choose_section(req, row, search, results)]
     parts.append(_leave_out_section(req, row))
@@ -159,21 +199,31 @@ def _choose_section(req, row, search, results):
     if results:
         choices = [(a['id'], f"{a['name']} · {a['account_no']} · {a['address']} · {ui.money(a['balance_cents'])}") for a in results]
         fields = ui.join([ui.select('Homeowner', 'account_id', [('', 'Choose ...')] + choices), methods])
-        parts.append(ui.form(action, req.user['csrf'], ui.join([_hidden('action', 'pick'), fields]), 'This is the homeowner'))
+        parts.append(ui.form(action, req.user['csrf'], ui.join([hidden('action', 'pick'), fields]), 'This is the homeowner'))
     else:
         parts.append(ui.notice('Nobody matches that search. Check the spelling.' if search else 'No homeowner fits by name or amount. Search above.'))
     if row['fund'] == 'misc':
-        fields = ui.join([_hidden('action', 'walkin'), ui.field('Name of the payer', 'payer_name', value=row['payer_name'],
+        fields = ui.join([hidden('action', 'walkin'), ui.field('Name of the payer', 'payer_name', value=row['payer_name'],
                                                                 attrs=f'maxlength="{cashier.MAX_PAYER_NAME}" autocomplete="off"'), methods])
         parts.append(ui.form(action, req.user['csrf'], fields, 'The payer is not a homeowner'))
     return ui.section('Whose payment is it?', ui.join(parts),
                       lead='Look at the office copy of the receipt. The list shows homeowners with a similar name, or who owe exactly this amount.')
 
 
+def _twin_section(req, row, twin):
+    action = f"{HOME}/{row['id']}"
+    return ui.section('Is it the same receipt?', ui.join([
+        ui.notice(f"{receipts.receipt_label(twin)} is already recorded for {twin['name']}: {statements.long_date(twin['paid_on'])}, "
+                  f"{str(ui.money(twin['amount_cents']))}. In Excel this receipt is {statements.long_date(row['paid_on'])}, "
+                  f"{str(ui.money(row['amount_cents']))}.", 'warn', action=ui.button_link(f"/payments/{twin['id']}", 'Open it', kind='secondary')),
+        ui.form(action, req.user['csrf'], ui.join([hidden('action', 'same'), ui.remarks()]), 'Same receipt, do not record it again'),
+        ui.form(action, req.user['csrf'], ui.join([hidden('action', 'not_same'), ui.remarks()]), 'Another receipt, record it too')]))
+
+
 def _leave_out_section(req, row):
     left_out = row['is_left_out']
     return ui.section('Bring it back' if left_out else 'Leave it out', ui.form(
-        f"{HOME}/{row['id']}", req.user['csrf'], ui.join([_hidden('action', 'bring_back' if left_out else 'leave_out'), ui.remarks()]),
+        f"{HOME}/{row['id']}", req.user['csrf'], ui.join([hidden('action', 'bring_back' if left_out else 'leave_out'), ui.remarks()]),
         'Bring this receipt back' if left_out else 'Leave this receipt out'),
         lead='' if left_out else 'For a receipt that should not be recorded here. It can be brought back.')
 
@@ -181,7 +231,7 @@ def _leave_out_section(req, row):
 @route('POST', f'{HOME}/{{id}}', roles=CASHIER_ROLES)
 def change_receipt(req, c):
     row = _load(c, req.params['id'])
-    action = req.choice('action', ('pick', 'walkin', 'leave_out', 'bring_back'), 'action')
+    action = req.choice('action', ('pick', 'walkin', 'leave_out', 'bring_back', 'same', 'not_same'), 'action')
     if _is_recorded(c, row):
         return Redirect(f"{HOME}/{row['id']}", ('info', 'This receipt is already recorded.'))
     if action in ('leave_out', 'bring_back'):
@@ -189,6 +239,13 @@ def change_receipt(req, c):
                     only_if={'is_left_out': int(action == 'bring_back'), 'payment_id': ''}):
             audit.log(c, req.user, f'cashbook.{action}', 'cashbook', row['id'])
         return Redirect(HOME, ('success', 'Left out.' if action == 'leave_out' else 'Brought back.'))
+    if action in ('same', 'not_same'):
+        changes = {'payment_id': row['twin_id']} if action == 'same' else {'is_not_twin': 1}
+        # Conditional: only while it is still open and the question still stands.
+        if row['twin_id'] and c.update('cashbook_rows', row['id'], changes, only_if={'payment_id': '', 'is_not_twin': 0}):
+            audit.log(c, req.user, f'cashbook.{action}', 'cashbook', row['id'], None, {'payment_id': row['twin_id']})
+        return Redirect(f'{HOME}?show=same', ('success', 'Not recorded again: it is the payment already there.' if action == 'same'
+                                              else 'It can be recorded as a payment of its own.'))
     if row['problem']:
         raise UserError('This receipt cannot be recorded from Excel. Type it at the cashier.')
     changes = {'method': req.choice('method', OFFERED_METHODS, 'payment method'), 'note': '', 'is_picked': 1}
@@ -213,26 +270,12 @@ def change_receipt(req, c):
 
 # --- helpers ---------------------------------------------------------------------------------------------
 
-_BALANCE_SQL = ('SELECT a.id, a.account_no, a.name, a.address, COALESCE((SELECT SUM(l.amount_cents) FROM ledger_entries l '
-                'WHERE l.account_id = a.id), 0) AS balance_cents FROM accounts a')
-
-
-def _search(c, search):
-    where, params = search_clause(search)
-    return c.all(f'{_BALANCE_SQL}{where} AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?', params + (SEARCH_RESULTS,))
-
-
 def _suggestions(c, row):
     """Homeowners sharing the first word of the name; with no name on a water receipt, those whose bill is this amount."""
     words = row['payer_name'].replace(',', ' ').split()
     if words:
-        return _search(c, words[0])
-    if row['fund'] != 'water':
-        return []
-    current = json.loads(row['amounts']).get('current', 0)
-    return c.all(f"{_BALANCE_SQL} JOIN bills b ON b.account_id = a.id WHERE b.period = ? AND b.status = 'issued' "
-                 'AND b.total_cents - b.dues_cents = ? AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?',
-                 (cashier.statement_period(c), current, SEARCH_RESULTS)) if current else []
+        return find_homeowners(c, words[0])
+    return owing_exactly(c, json.loads(row['amounts']).get('current', 0)) if row['fund'] == 'water' else []
 
 
 def _load(c, row_id):
@@ -244,10 +287,6 @@ def _load(c, row_id):
 
 def _is_recorded(c, row):
     return bool(row['payment_id'] or cashier.find_receipt(c, row['receipt_type'], row['receipt_no']))
-
-
-def _hidden(name, value):
-    return ui.raw(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">')
 
 
 def _int(text):

@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 
 from .. import UserError, audit, cash_drawer, db, statements, ui
 from ..cash_drawer import DENOMINATIONS, LOOSE_COINS
-from ..http import NotFound, Redirect, Response, ShowPage, route
+from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import parse_pesos
 from ..receipts import METHOD_LABELS, receipt_label
 
@@ -75,11 +75,11 @@ def cashier_banner(c):
     if drawer is None:
         if blocker:
             return BLOCKED, ui.join(parts)
-        parts.append(ui.notice('Today’s cash drawer is not open yet. Cash payments can be saved after the opening cash '
-                               'is counted.', 'warn', action=ui.button_link(HOME, 'Start the day')))
+        parts.append(ui.notice('Today’s cash drawer is not open yet. Count the opening cash before taking cash payments.', 'warn', action=ui.button_link(HOME, 'Start the day')))
         return NOT_OPENED, ui.join(parts)
     if drawer['status'] == 'closed':
-        parts.append(ui.notice('Today’s cash drawer is closed. Cash payments dated today are no longer accepted.', 'info',
+        parts.append(ui.notice('Today’s cash drawer is closed. A late payer can still pay: the payment is saved as a late entry, or the '
+                               'closing is voided and the day counted again.', 'info',
                                action=ui.button_link(f"{HOME}/{drawer['id']}", 'Day report', kind='secondary')))
         return CLOSED, ui.join(parts)
     summary = cash_drawer.summarize(c, drawer)
@@ -469,7 +469,7 @@ def day_report(req):
             ('Taken out for the bank after counting', ui.money(standing['removed_cents'])),
             ('Left in the drawer for the next day', ui.money(summary.left_in_drawer_cents)),
             ('Closing note', standing['note'] or '—')])))
-        if is_admin:
+        if _may_void(req, day):
             parts.append(ui.section('Void this closing', ui.form(
                 f"{HOME}/closings/{standing['id']}/void", req.user['csrf'],
                 ui.reason('Why is it being voided?', hint='Required. The day opens again and must be counted and closed again. '
@@ -505,17 +505,24 @@ def day_report(req):
     return req.page('Cash drawer day', ui.join(parts), active='payments', live=('payments',))
 
 
-@route('POST', f'{HOME}/closings/{{id}}/void', roles=ADMIN_ONLY, reason=True)
+@route('POST', f'{HOME}/closings/{{id}}/void', roles=DRAWER_ROLES, reason=True)
 def void_closing(req, c):
     closing = c.one('SELECT k.*, d.business_date FROM cash_drawer_closings k JOIN cash_drawers d ON d.id = k.drawer_id '
                     'WHERE k.id = ?', (req.params['id'],))
     if closing is None:
         raise NotFound('That closing was not found.')
     report = f"{HOME}/{closing['drawer_id']}"
+    if not _may_void(req, closing['business_date']):
+        raise HttpError(403, 'Only an administrator can void the closing of an earlier day.')
     if not void_standing(c, req.user, closing, req.text('reason', 'Reason', limit=MAX_NOTE)):
         return Redirect(report, ('info', 'This closing was already voided.'))
     return Redirect(report, ('success', f"The closing of {_day_text(closing['business_date'])} was voided. The day is open "
                                         'again: the cashier counts the drawer and closes it again.'))
+
+
+def _may_void(req, day):
+    """The cashier may open TODAY again for a late payer; earlier days are the administrator's."""
+    return req.user['role'] == 'admin' or day == db.today()
 
 
 def void_standing(c, user, closing, reason, *, reverts_id=None):
