@@ -43,14 +43,15 @@ def account_list(req):
     status = req.list_filter('status', ('all',) + tuple(value for value, _ in STATUS_OPTIONS))
     category = req.list_filter('type', ('all', TYPE_TO_CHECK) + tuple(value for value, _ in CATEGORY_OPTIONS))
     where, params = search_clause(search)
+    where += (' AND' if where else ' WHERE') + ' a.is_hidden = 0'
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
         if category != 'all':  # a type nobody confirmed counts as neither residential nor commercial
-            where += (' AND' if where else ' WHERE') + " a.type_check " + ('<>' if category == TYPE_TO_CHECK else '=') + " ''"
+            where += " AND a.type_check " + ('<>' if category == TYPE_TO_CHECK else '=') + " ''"
         for column, value in (('a.phase_id', phase_id), ('a.status', status), ('a.category', category)):
             if value not in ('all', TYPE_TO_CHECK):
-                where, params = (where + ' AND' if where else ' WHERE') + f' {column} = ?', params + (value,)
+                where, params = where + f' AND {column} = ?', params + (value,)
         query = {k: v for k, v in (('q', search), ('phase', phase_id), ('status', status), ('type', category)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/accounts' + ('?' + urlencode(query) if query else ''), LIST_SORT_COLUMNS)
         types_to_check = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> ''")

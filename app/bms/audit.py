@@ -78,9 +78,9 @@ def _account(c, entity_id):
 
 
 def _payment(c, entity_id):
-    row = c.one('SELECT p.receipt_type, p.receipt_no, a.id, a.account_no, a.name FROM payments p '
+    row = c.one('SELECT p.receipt_type, p.receipt_no, p.payer_name, a.id, a.account_no, a.name FROM payments p '
                 'JOIN accounts a ON a.id = p.account_id WHERE p.id = ?', (entity_id,))
-    return (f"{row['receipt_type']} {row['receipt_no']} of {_homeowner(row)}", row['id']) if row else None
+    return (f"{row['receipt_type']} {row['receipt_no']} of {row['payer_name'] or _homeowner(row)}", None if row['payer_name'] else row['id']) if row else None
 
 
 def _bill(c, entity_id):
@@ -106,6 +106,16 @@ def _user(c, entity_id):
 def _cash_drawer(c, entity_id):
     day = c.scalar('SELECT business_date FROM cash_drawers WHERE id = ?', (entity_id,))
     return (f'Cash drawer of {_day(day)}', None) if day else None
+
+
+def _deposit(c, entity_id):
+    row = c.one('SELECT business_date, fund FROM deposit_counts WHERE id = ?', (entity_id,))
+    return (f"Cash for the bank, {row['fund'].replace('_', ' ')}, {_day(row['business_date'])}", None) if row else None
+
+
+def _cashbook(c, entity_id):
+    row = c.one('SELECT receipt_type, receipt_no FROM cashbook_rows WHERE id = ?', (entity_id,))
+    return (f"Workbook receipt {row['receipt_type']} {row['receipt_no']}", None) if row else ('Cashier workbook', None)
 
 
 def _rate_plan(c, entity_id):
@@ -147,6 +157,7 @@ def _sync_node(c, entity_id):
 
 _READERS = {
     'account': _account, 'payment': _payment, 'bill': _bill, 'reading': _reading, 'user': _user, 'cash_drawer': _cash_drawer,
+    'deposit': _deposit, 'cashbook': _cashbook,
     'rate_plan': _rate_plan, 'import_batch': _import_batch, 'alert': _alert, 'period': _period, 'setting': _setting,
     'settings': _setting, 'export': _export, 'sync_node': _sync_node,
 }

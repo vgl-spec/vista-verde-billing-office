@@ -3,8 +3,10 @@
 Entries are never edited or deleted: a correction posts a `reversal` that points at the original
 (UNIQUE reverses_id, so an entry can be reversed at most once).
 """
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from . import UserError, db
 from .billing import PERIOD_PATTERN
@@ -15,6 +17,23 @@ POSTABLE_KINDS = CHARGE_KINDS | SIGNED_KINDS | {'payment'}  # 'reversal' only vi
 # What a line is for (column applies_to). A payment line tagged with a purpose pays charges of that purpose
 # first; an untagged credit (older payments, opening credits, adjustments) pays the oldest charges first.
 PURPOSES = ('bill', 'dues', 'misc')
+# The office's columns for money received (its daily sheet "W"), in the order its statement and receipt list them.
+WATER_PARTS = {'current': 'Current bill', 'previous': 'Previous bill', 'old': 'Old accounts', 'system_loss': 'System loss',
+               'penalty': 'Penalty'}
+ADVANCE = 'advance'            # money no charge was waiting for: credit for the next bill (or dues month)
+STATEMENT = 'statement'        # recorded before 2026-12: paid the water bill and the dues printed on the same statement
+# What a miscellaneous receipt is for: the columns of the office's sheet "M". A cash bond is a deposit and goes to a
+# bank account of its own, so it is also a fund of its own (reports by fund).
+CASH_BOND = 'cash_bond'
+MISC_KINDS = {'rentals': 'Rental (court, pool, hall, space)', 'sticker': 'Sticker', 'permit': 'Business permit / certification',
+              'membership': 'Membership', 'construction': 'Construction / fencing / right of way permit',
+              'connection': 'New connection / reconnection', CASH_BOND: 'Cash bond', 'others': 'Others'}
+PARTS = frozenset(WATER_PARTS) | frozenset(MISC_KINDS) | {ADVANCE, STATEMENT, ''}
+_MONTH_NUMBERS = {name: number for number, name in enumerate(
+    ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), start=1)}
+_MEMO_TRACE = re.compile(r'\(EXCEL [^)]*\)\s*$')   # where an imported balance came from; not part of its words
+_MEMO_MONTH = re.compile(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?(?:\s*\d{1,2}(?!\d))?(?:\s*,?\s*(20\d\d))?')
+_MEMO_WATER_MONTH = re.compile(r'^WATER BILL, [A-Z]+ 20\d\d$')  # 'Water bill, September 2026': the month the period STARTED
 
 
 @dataclass(frozen=True)
@@ -38,17 +57,22 @@ class Aging:
 
 
 def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None, payment_id=None, posted_on=None,
-         entry_id=None, applies_to=''):
+         entry_id=None, applies_to='', part='', pays_id=None):
     """Post one ledger entry and return its id. The sign must match the kind (fail closed).
 
     `entry_id` lets a caller derive a deterministic id (uuid5) so the same charge can never be posted twice,
-    even from two nodes that later sync. `applies_to` is the line's purpose (see PURPOSES).
+    even from two nodes that later sync. `applies_to` is the line's purpose (see PURPOSES), `part` its column in the
+    office's daily report, `pays_id` the one charge a payment line pays.
     """
     _check_entry(kind, amount_cents, period)
     if applies_to and applies_to not in PURPOSES:
         raise ValueError(f'Unknown purpose {applies_to!r}; use one of {PURPOSES}.')
     if applies_to and kind != 'payment' and (amount_cents < 0 or kind not in CHARGE_KINDS | {'opening'}):
         raise ValueError('Only payments and charges carry a purpose.')
+    if part not in PARTS:
+        raise ValueError(f'Unknown part {part!r}.')
+    if pays_id and kind != 'payment':
+        raise ValueError('Only a payment line pays a charge.')
     row = {
         'account_id': account_id,
         'posted_on': posted_on or db.today(),
@@ -61,6 +85,8 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
         'created_by': user['id'] if user else None,
         'created_at': db.now(),
         'applies_to': applies_to,
+        'part': part,
+        'pays_id': pays_id,
     }
     if entry_id:
         row['id'] = entry_id
@@ -103,7 +129,7 @@ def balance(c, account_id):
 
 def aging(c, account_id):
     entries = c.all(
-        'SELECT id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to '
+        'SELECT id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to, part, pays_id '
         'FROM ledger_entries WHERE account_id = ?',
         (account_id,),
     )
@@ -111,27 +137,33 @@ def aging(c, account_id):
 
 
 def charge_purpose(entry):
-    """Which tick box on the cashier screen pays this charge: dues, a cashier miscellaneous charge, or the bill.
+    """Which part of the cashier pays this charge: dues, a miscellaneous charge, or the water bill.
 
-    Dues printed on a water statement (setting "dues on the water bill") are part of that bill, so they go
-    with the bill; dues charged on their own (at the cashier, or old balances) are the "monthly dues" box.
+    Every dues charge is paid with the dues receipt, also the one printed on a water statement: the office banks
+    dues and water in different accounts (setup visit, 2026-11-30).
     """
     if entry.get('applies_to'):  # tagged when posted: cashier misc charges, imported dues arrears
         return entry['applies_to']
-    return 'dues' if entry['kind'] == 'dues' and not entry.get('bill_id') else 'bill'
+    return 'dues' if entry['kind'] == 'dues' else 'bill'
+
+
+def _on_statement(entry):
+    """Paid by a payment taken before 2026-12, which covered the whole water statement with its dues."""
+    return charge_purpose(entry) == 'bill' or (entry['kind'] == 'dues' and bool(entry.get('bill_id')))
 
 
 def fifo_open_charges(entries):
     """Match credits to charges; what is left open is owed, oldest first.
 
-    1. A payment line tagged with a purpose (the cashier ticked "monthly dues", say) pays charges of that
-       purpose, oldest first. What it does not use stays as credit for that purpose only (dues paid ahead
-       never pay an old water bill).
-    2. Untagged credits (payments recorded before tick boxes existed, opening credits, adjustments) then pay
+    1. A payment line that names its charge (pays_id) pays exactly that charge. What the charge does not need, or a
+       charge that was taken back since, turns the money into credit for the line's purpose.
+    2. A payment line tagged with a purpose (monthly dues, say) pays charges of that purpose, oldest first. What it
+       does not use stays as credit for that purpose only (dues paid ahead never pay an old water bill).
+    3. Untagged credits (payments recorded before tick boxes existed, opening credits, adjustments) then pay
        whatever is still open, oldest first; penalties before principal within a period.
 
     Reversed entries and their reversals cancel out and are skipped. Pure function over dicts with
-    id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id and (optional) applies_to.
+    id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id and (optional) applies_to, part, pays_id.
     """
     reversed_ids = {entry['reverses_id'] for entry in entries if entry['reverses_id']}
     live = [e for e in entries if e['kind'] != 'reversal' and e['id'] not in reversed_ids]
@@ -139,46 +171,108 @@ def fifo_open_charges(entries):
     remaining = {e['id']: e['amount_cents'] for e in charges}
 
     targeted = defaultdict(int)
-    general = 0
+    statement_credit = general = 0
     for entry in live:
-        if entry['amount_cents'] < 0:
-            purpose = entry.get('applies_to') or ''
-            if purpose:
-                targeted[purpose] += -entry['amount_cents']
-            else:
-                general += -entry['amount_cents']
+        if entry['amount_cents'] >= 0:
+            continue
+        credit = -entry['amount_cents']
+        if entry.get('pays_id') in remaining:
+            applied = min(credit, remaining[entry['pays_id']])
+            remaining[entry['pays_id']] -= applied
+            credit -= applied
+        if entry.get('part') == STATEMENT:
+            statement_credit += credit
+        elif entry.get('applies_to'):
+            targeted[entry['applies_to']] += credit
+        else:
+            general += credit
 
+    targeted['bill'] += _pay_oldest(charges, remaining, statement_credit, _on_statement)
     left_by_purpose = {}
     for purpose, credit in targeted.items():
-        for entry in charges:
-            if credit == 0:
-                break
-            if charge_purpose(entry) == purpose:
-                applied = min(credit, remaining[entry['id']])
-                remaining[entry['id']] -= applied
-                credit -= applied
+        credit = _pay_oldest(charges, remaining, credit, lambda entry, purpose=purpose: charge_purpose(entry) == purpose)
         if credit:
             left_by_purpose[purpose] = credit
+    general = _pay_oldest(charges, remaining, general, lambda entry: True)
 
-    open_charges = []
-    for entry in charges:
-        applied = min(general, remaining[entry['id']])
-        general -= applied
-        left = remaining[entry['id']] - applied
-        if left:
-            open_charges.append(OpenCharge(
-                entry['id'], entry['kind'], _charge_period(entry), entry['posted_on'], entry['memo'],
-                entry['amount_cents'], left, charge_purpose(entry)))
+    open_charges = [OpenCharge(entry['id'], entry['kind'], charge_period(entry), entry['posted_on'], entry['memo'],
+                               entry['amount_cents'], remaining[entry['id']], charge_purpose(entry))
+                    for entry in charges if remaining[entry['id']]]
     return Aging(open_charges, general + sum(left_by_purpose.values()), left_by_purpose)
 
 
-def _charge_period(entry):
-    return entry['period'] or entry['posted_on'][:7]
+def _pay_oldest(charges, remaining, credit, is_payable):
+    """Spend credit on the payable charges, oldest first; returns what is left of it."""
+    for entry in charges:
+        if credit == 0:
+            break
+        if is_payable(entry):
+            applied = min(credit, remaining[entry['id']])
+            remaining[entry['id']] -= applied
+            credit -= applied
+    return credit
+
+
+# --- which column of the office's daily sheet a charge belongs to ----------------------------------------
+
+def water_part(charge, current_period):
+    """Current / Previous / Old accounts / System loss / Penalty, as the office splits a water receipt.
+
+    Current is the newest statement's month, Previous the month before it, Old everything earlier. System loss and
+    penalties have columns of their own whatever their month. `charge` is an OpenCharge.
+    """
+    words = _MEMO_TRACE.sub('', (charge.memo or '').upper()) if charge.kind == 'opening' else ''
+    if charge.kind == 'system_loss' or 'LOSS' in words:
+        return 'system_loss'
+    if charge.kind == 'penalty' or 'PENALT' in words:
+        return 'penalty'
+    return month_part(charge.period, current_period)
+
+
+def month_part(period, current_period):
+    if period >= current_period:
+        return 'current'
+    return 'previous' if period == month_before(current_period) else 'old'
+
+
+def charge_period(entry):
+    """The billing month a charge is for. A balance imported from Excel was posted with the month before the import;
+    its own month is in its words ("PREV. BILL, AUG. 12, 2026 SEPT. 11, 2026" is the September bill)."""
+    period = entry['period'] or entry['posted_on'][:7]
+    return old_balance_period(entry['memo'] or '', period) if entry['kind'] == 'opening' else period
+
+
+@lru_cache(maxsize=4096)
+def old_balance_period(memo, posted_period):
+    """The billing month named by an imported balance's words, never later than the month it was posted with; that
+    month itself when the words name none."""
+    words = _MEMO_TRACE.sub('', memo.upper()).strip()
+    months = _MEMO_MONTH.findall(words)
+    if not months:
+        return posted_period
+    name, year = months[-1]
+    number = _MONTH_NUMBERS[name]
+    if not year:  # 'BALANCE WATER ( SEPT. BILL )': the latest such month up to the one it was posted with
+        year = int(posted_period[:4]) - (number > int(posted_period[5:]))
+    period = f'{int(year):04d}-{number:02d}'
+    if _MEMO_WATER_MONTH.match(words):
+        period = month_after(period)
+    return min(period, posted_period)
+
+
+def month_before(period):
+    year, month = int(period[:4]), int(period[5:])
+    return f'{year - (month == 1):04d}-{(month - 2) % 12 + 1:02d}'
+
+
+def month_after(period):
+    year, month = int(period[:4]), int(period[5:])
+    return f'{year + (month == 12):04d}-{month % 12 + 1:02d}'
 
 
 def _charge_order(entry):
     # Penalty first inside a period is the proposed policy, flagged for the office to confirm.
-    return (_charge_period(entry), 0 if entry['kind'] == 'penalty' else 1, entry['posted_on'], entry['created_at'], entry['id'])
+    return (charge_period(entry), 0 if entry['kind'] == 'penalty' else 1, entry['posted_on'], entry['created_at'], entry['id'])
 
 
 def _check_entry(kind, amount_cents, period):

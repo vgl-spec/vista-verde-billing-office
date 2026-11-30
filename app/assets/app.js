@@ -313,6 +313,42 @@
     });
   }
 
+  // Cashier: the total of the boxes as the cashier types, and the dues boxes only while "dues are paid too" is ticked.
+  // A guide only: the server works out every amount again on save.
+  function setupPaySum() {
+    const pesosPattern = /^(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$/;
+    const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const refresh = (form) => {
+      form.querySelectorAll('[data-if]').forEach((block) => {
+        const box = form.querySelector(`input[type="checkbox"][name="${block.dataset.if}"]`);
+        block.hidden = box !== null && !box.checked;
+        // A hidden required box would stop the save without a word; a disabled one is not checked and not sent.
+        block.querySelectorAll('input').forEach((input) => { input.disabled = block.hidden; });
+      });
+      const output = form.querySelector('[data-sum-total]');
+      if (!output) return;
+      let water = 0;
+      let valid = true;
+      form.querySelectorAll('input[data-sum-pesos]').forEach((box) => {
+        const text = box.value.trim().replace(/^₱\s*/, '');
+        if (text === '') return;
+        if (pesosPattern.test(text)) water += Math.round(parseFloat(text.replace(/,/g, '')) * 100); else valid = false;
+      });
+      const select = form.querySelector('select[data-sum-map]');
+      const counted = select && !(select.closest('[data-if]') || {}).hidden;
+      const dues = counted ? JSON.parse(select.dataset.sumMap)[select.value] || 0 : 0;
+      if (!valid) output.textContent = 'Check the amounts above';
+      else output.textContent = peso(water + dues) + (dues ? ` (water ${peso(water)}, dues ${peso(dues)})` : '');
+    };
+    const onChange = (event) => {
+      const form = event.target instanceof Element ? event.target.closest('form[data-sum]') : null;
+      if (form) refresh(form);
+    };
+    document.addEventListener('input', onChange);
+    document.addEventListener('change', onChange);
+    document.querySelectorAll('form[data-sum]').forEach(refresh);
+  }
+
   // Ticking clock showing the SERVER's time in Manila (UTC+8, no daylight saving), never the laptop's: the server
   // stamps every payment, so its clock is the one staff must check. The laptop only measures time passing since load.
   function setupLiveClock() {
@@ -995,6 +1031,7 @@
     });
     setupLiveConsumption();
     setupCashCount();
+    setupPaySum();
     setupLiveClock();
     document.querySelectorAll('[data-theme-toggle]').forEach((button) => {
       button.addEventListener('click', toggleTheme);

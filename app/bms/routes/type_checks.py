@@ -24,6 +24,7 @@ def type_checks_page(req):
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
         waiting = {row['phase_id']: row['n'] for row in c.all(
             "SELECT phase_id, COUNT(*) AS n FROM accounts WHERE type_check <> '' GROUP BY phase_id")}
+        active = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> '' AND status = 'active'")
         if phase_id != 'all':
             where, params = where + ' AND a.phase_id = ?', params + (phase_id,)
         total = c.scalar(f'SELECT COUNT(*) FROM accounts a{where}', params)
@@ -31,10 +32,11 @@ def type_checks_page(req):
         page_text = req.query.get('page', '')
         page = min(max(int(page_text) if page_text.isascii() and page_text.isdigit() else 1, 1), pages)
         rows = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.status, a.type_check FROM accounts a{where} '
-                     'ORDER BY a.account_no, a.id LIMIT ? OFFSET ?', params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
+                     "ORDER BY CASE WHEN a.status = 'active' THEN 0 ELSE 1 END, a.account_no, a.id LIMIT ? OFFSET ?", params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
     query = {k: v for k, v in (('q', search), ('phase', phase_id)) if v and v != 'all'}
     parts = [
-        ui.heading('Check types', crumbs=[('Homeowners', '/accounts'), 'Check types']),
+        ui.heading('Check types', f'{active:,} of them are active homeowners and come first; the rest are disconnected or closed and can wait.'
+                   if waiting else '', crumbs=[('Homeowners', '/accounts'), 'Check types']),
         ui.notice('No water bill is made for these homeowners until their type is chosen here, because residential and '
                   'commercial have different rates. Choose only the ones you have verified.', 'warn') if waiting else '',
         ui.search_form('/type-checks', search, label='Find a homeowner', placeholder='Name, account, address',

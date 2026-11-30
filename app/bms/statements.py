@@ -114,6 +114,16 @@ def short_month(period):
     return day_in(period, 1).strftime('%b %Y')
 
 
+def dues_month(period):
+    """The month the office names on dues: the statement of November collects the dues of October ("OCT 2026 MD")."""
+    return add_months(period, -1)
+
+
+def charge_month(charge):
+    """The month to print beside a charge."""
+    return short_month(dues_month(charge.period) if charge.kind == 'dues' else charge.period)
+
+
 def long_date(iso_day):
     """'2026-11-05' -> 'November 5, 2026'; '' when there is no date."""
     return db.spoken_date(date.fromisoformat(iso_day)) if iso_day else ''
@@ -125,13 +135,13 @@ def weekday_date(iso_day):
 
 
 def period_covered(period):
-    start, end = day_in(add_months(period, -1), 12), day_in(period, 11)
+    start, end = period_days(period)
     return f"{db.spoken_date(start)} to {db.spoken_date(end)}"
 
 
 # --- aging ---------------------------------------------------------------------------------------
 
-LEDGER_COLUMNS = 'id, account_id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to, payment_id'
+LEDGER_COLUMNS = 'id, account_id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to, payment_id, part, pays_id'
 
 
 def entries_by_account(c, account_filter_sql, params=()):
@@ -159,7 +169,7 @@ def describe_open_charge(charge):
     if memo and charge.kind in ('other', 'opening', 'adjustment', 'system_loss'):
         # A memo that already names the charge ("System loss: 15 m³ × ₱20.27") replaces the label instead of repeating it.
         label = memo if memo.lower().startswith(label.lower()) else f'{label} ({memo})'
-    return f'{label} – {short_month(charge.period)}'
+    return f'{label} – {charge_month(charge)}'
 
 
 # Old balances carry the words of their workbook ("PREV. BILL SEPT. 12 ... OCT. 11"). A statement says one short line per
@@ -173,7 +183,7 @@ _PRIOR_KIND_WORDS = {'water': 'Water bill', 'dues': 'Monthly dues', 'penalty': '
 def prior_line(charge):
     """One unpaid charge as a line of the statement's previous balance."""
     if charge.kind in _PRIOR_KIND_WORDS:
-        return f'{_PRIOR_KIND_WORDS[charge.kind]}, {short_month(charge.period)}'
+        return f'{_PRIOR_KIND_WORDS[charge.kind]}, {charge_month(charge)}'
     memo = EXCEL_TRACE.sub('', charge.memo or '')
     if charge.kind == 'opening':
         return next((words for pattern, words in _OLD_BALANCE_WORDS if pattern.search(memo)), memo or KIND_LABELS['opening'])
@@ -287,7 +297,8 @@ def _statement_copy(model, settings, copy_label):
     payments_table = ('<p class="soa-cap">Payments received since the last statement (already deducted above)</p>'
                       f'<table class="soa-table"><tbody>{payment_rows}</tbody></table>' if payment_rows
                       else '<p class="soa-cap soa-none">No payments received since the last statement.</p>')
-    dues_label = f"Monthly dues ({detail['dues_months']} month{'s' if detail['dues_months'] != 1 else ''})"
+    dues_label = (f"Monthly dues, {month_label(dues_month(period))}" if detail['dues_months'] == 1
+                  else f"Monthly dues ({detail['dues_months']} months)")
     dues_row = (f'<tr{DUES_ROW}><td colspan="3">{e(dues_label)}</td><td class="num">{ui.money(bill["dues_cents"])}</td></tr>'
                 if detail['dues_months'] else '')
     loss = detail.get('system_loss')
@@ -352,9 +363,14 @@ def _statement_copy(model, settings, copy_label):
 </section>"""
 
 
+def period_days(period):
+    """(first day, last day) of the reading period a water bill covers: the 12th of the month before to the 11th."""
+    return day_in(add_months(period, -1), 12), day_in(period, 11)
+
+
 def period_span(period):
     """'Oct 12 – Nov 11, 2026': the reading period a water bill covers, as the office writes it on receipts and statements."""
-    start, end = day_in(add_months(period, -1), 12), day_in(period, 11)
+    start, end = period_days(period)
     first = start.strftime('%b %d') if start.year == end.year else start.strftime('%b %d, %Y')
     return f"{first} – {end.strftime('%b %d, %Y')}"
 

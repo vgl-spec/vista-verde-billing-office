@@ -5,7 +5,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, db, exports, statements, ui
+from .. import UserError, alerts, audit, billing, db, exports, funds, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, route
 from ..money import format_reading
 from .accounts import load_phases, phase_field, search_clause
@@ -43,6 +43,7 @@ EXPORT_TYPES = {'csv': 'text/csv; charset=utf-8',
 @route('GET', '/reports', roles=REPORT_ROLES)
 def reports_home(req):
     items = [
+        ('/payments/daily', 'Daily collections', 'One day’s receipts per fund, in the office’s columns, and the cash counted for the bank.'),
         ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier.'),
         ('/reports/aging', 'Unpaid balances', 'Who owes, and for how long: 0–30, 31–60, 61–90 and over 90 days.'),
         ('/reports/disconnections', 'Disconnection list', 'Homeowners past the allowed delay, with printable notice letters.'),
@@ -80,20 +81,19 @@ def collections_report(req):
     start, end = exports.date_range(req.query)
     with db.connect() as c:
         by_method, by_cashier, voided = exports.collection_summary(c, start, end)
-        by_purpose, by_phase = exports.collection_split(c, start, end)
+        by_fund, by_phase = exports.collection_split(c, start, end)
     total = sum(r['total'] for r in by_method)
-    split = {r['purpose']: r['total'] for r in by_purpose}
+    split = {r['fund']: r['total'] for r in by_fund}
     body = ui.join([
         ui.heading('Collections', f'{statements.long_date(start)} to {statements.long_date(end)}',
                    actions=_export_buttons('collections', {'from': start, 'to': end}), crumbs=[REPORTS_CRUMB, 'Collections']),
         _range_form('/reports/collections', start, end),
-        ui.figures([('Total received', str(ui.money(total))), ('Water bills', str(ui.money(split.get('bill', 0) + split.get('', 0)))),
-                    ('Monthly dues', str(ui.money(split.get('dues', 0)))), ('Miscellaneous', str(ui.money(split.get('misc', 0)))),
+        ui.figures([('Total received', str(ui.money(total))), *((label, str(ui.money(split.get(fund, 0)))) for fund, label in funds.FUNDS.items()),
                     ('Payments', f"{sum(r['n'] for r in by_method):,}"),
                     ('Voided (not counted)', f"{voided['n']:,}", str(ui.money(voided['total'])))]),
         ui.section('What was paid for', ui.table(
             ['Paid for', 'Payments', 'Total'],
-            [[exports.PURPOSE_LABELS.get(r['purpose'], r['purpose']), f"{r['n']:,}", ui.money(r['total'])] for r in by_purpose],
+            [[funds.FUNDS[r['fund']], f"{r['n']:,}", ui.money(r['total'])] for r in by_fund],
             empty='No payments in this range.', numeric_cols=(1, 2)),
             lead='One receipt can pay several parts, so it is counted once in each part it paid.'),
         ui.section('By phase', ui.join([
@@ -464,7 +464,7 @@ def export(req):
         stem, headers, rows = dataset.loader(c, req.query)
     with db.transaction() as c:  # short write: the heavy read above must not hold the write lock
         audit.log(c, req.user, 'export', 'export', req.params['name'], None,
-                  {'format': fmt, 'rows': len(rows), **{k: v for k, v in req.query.items() if k in ('period', 'phase', 'from', 'to')}})
+                  {'format': fmt, 'rows': len(rows), **{k: v for k, v in req.query.items() if k in ('period', 'phase', 'from', 'to', 'date')}})
     data = exports.to_csv(headers, rows) if fmt == 'csv' else exports.to_xlsx(dataset.title, headers, rows)
     return Response.download(data, EXPORT_TYPES[fmt], f'{stem}-{db.today()}.{fmt}')
 

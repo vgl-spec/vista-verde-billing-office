@@ -355,6 +355,7 @@ _NOTHING = 'Nothing was changed by this, so there is nothing to undo.'
 _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
+    'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',
     'bill.discard_drafts': 'Press “Make draft bills” on the Bills page to make them again.',
     'bill.add_charge': 'This entry is from before charges could be undone. Remove the charge from the draft bill.',
     'bill.remove_charge': 'This entry is from before charges could be undone. Add the charge to the draft bill again.',
@@ -363,6 +364,14 @@ NOT_UNDOABLE = {
     'account.adjust_undo': 'Correct the balance again on the homeowner’s page.',
     'cash_drawer.open': 'A day stays open once opened. If the count was wrong, use “Correct the opening” on that day’s page.',
     'cash_drawer.void_closing': 'Count the drawer and close the day again. The voided closing stays in the day’s history.',
+    'cash_drawer.take_out': 'Void it on that day’s page in Cashier > Cash drawer.',
+    'cash_drawer.void_take_out': 'Record the cash taken to the bank again on the Cash drawer page.',
+    'cashbook.upload': 'Nothing is recorded by uploading. Leave out the receipts that should not be loaded.',
+    'cashbook.pick': 'Choose another homeowner for the receipt. If it is recorded already, void the payment.',
+    'cashbook.leave_out': 'Bring it back in Cashier > Excel receipts.',
+    'cashbook.bring_back': 'Leave it out again in Cashier > Excel receipts.',
+    'cashbook.load': 'Each payment has its own entry and can be voided by itself.',
+    'deposit.count': 'Count the cash again in Cashier > Daily collections.',
     'user.password_change': 'Passwords are never kept, so the old one cannot come back. Reset the password in Admin > Users.',
     'user.require_password_change': 'The person chooses a new password at their next sign-in; nothing else changes.',
     'signature.save': 'The person saves the right picture again in My signature.',

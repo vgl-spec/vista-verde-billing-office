@@ -51,6 +51,7 @@ def drawer_home(req):
     elif closing is None:
         parts += [ui.figures(open_figures(summary)), ui.raw('<div class="form-actions">'),
                   ui.button_link(f"{HOME}/{drawer['id']}/close", 'Close the day: count the ending cash'),
+                  ui.button_link(f"{HOME}/{drawer['id']}/take-out", 'Take cash to the bank', kind='secondary'),
                   ui.button_link(f"{HOME}/{drawer['id']}", 'Day report', kind='secondary'), ui.raw('</div>')]
     else:
         parts += [ui.notice('Today is closed. Cash payments dated today are no longer accepted.', 'info'),
@@ -126,16 +127,23 @@ def _start_card(today, previous_drawer, previous_closing):
 def open_figures(summary):
     return [('Opening balance', str(ui.money(summary.opening_cents)), '', 'opening'),
             ('Cash taken today', str(ui.money(summary.cash_collected_cents))),
-            ('Should be in the drawer', str(ui.money(summary.expected_in_drawer_cents)), 'Opening + cash taken today'),
+            *_taken_out_figure(summary),
+            ('Should be in the drawer', str(ui.money(summary.expected_in_drawer_cents)), 'Opening + cash taken today'
+             + (' − taken to the bank' if summary.taken_out_cents else '')),
             ('Check, GCash, bank today', str(ui.money(summary.other_collected_cents)), 'Not in the drawer')]
 
 
 def closed_figures(summary):
     return [('Opening balance', str(ui.money(summary.opening_cents)), '', 'opening'),
             ('Ending balance', str(ui.money(summary.closing_cents)), '', 'closing'),
-            ('Earned today', str(ui.money(summary.earned_cents)), 'Ending minus opening'),
+            *_taken_out_figure(summary),
+            ('Earned today', str(ui.money(summary.earned_cents)), 'Ending minus opening' + (' + taken to the bank' if summary.taken_out_cents else '')),
             ('Cash collected today', str(ui.money(summary.cash_collected_cents)), 'Collection for the day, cash'),
             _result_figure(summary.difference_cents)]
+
+
+def _taken_out_figure(summary):
+    return [('Taken to the bank today', str(ui.money(summary.taken_out_cents)))] if summary.taken_out_cents else []
 
 
 # --- opening -------------------------------------------------------------------------------------------
@@ -263,7 +271,8 @@ def close_day(req, c):
     if removed > closing:
         raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
     collected, other = cash_drawer.day_collections(c, drawer['business_date'])
-    summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None)
+    summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None,
+                                     cash_drawer.taken_out(c, drawer['id']))
     note = req.text('note', 'Note', limit=MAX_NOTE, required=False)
     needs_note = summary.difference_cents != 0
     if req.form.get('confirmed') != 'yes' or (needs_note and not note):
@@ -280,7 +289,8 @@ def close_day(req, c):
     audit.log(c, req.user, 'cash_drawer.close', 'cash_drawer', drawer['id'], None,
               {'closing_id': closing_id, 'business_date': drawer['business_date'], 'opening_cents': drawer['opening_cents'],
                'closing_cents': closing, 'earned_cents': summary.earned_cents, 'cash_collected_cents': collected,
-               'difference_cents': summary.difference_cents, 'removed_cents': removed, 'counts': counts}, reason=note)
+               'difference_cents': summary.difference_cents, 'removed_cents': removed, 'taken_out_cents': summary.taken_out_cents,
+               'counts': counts}, reason=note)
     return Redirect(report, ('success', f"{_day_text(drawer['business_date'])} closed with {ui.money(closing)}: "
                                         f"{_result_words(summary.difference_cents)}."))
 
@@ -308,6 +318,82 @@ def _close_review(req, drawer, counts, removed, summary, note, *, missing_note):
                         ('Left in the drawer for tomorrow', ui.money(summary.left_in_drawer_cents))]),
               counts_table(counts), ui.well(form)]
     return ui.join(parts)
+
+
+# --- cash taken to the bank while the day is open ----------------------------------------------------------
+
+@route('GET', f'{HOME}/{{id}}/take-out', roles=DRAWER_ROLES)
+def take_out_form(req):
+    with db.connect() as c:
+        drawer = _drawer_or_404(c, req.params['id'])
+        summary = cash_drawer.summarize(c, drawer)
+    if drawer['status'] == 'closed':
+        return Response.redirect(f"{HOME}/{drawer['id']}")
+    form = ui.form(f"{HOME}/{drawer['id']}/take-out", req.user['csrf'], ui.join([
+        # What had been taken out when this page was drawn: the same trip is never recorded twice from two computers.
+        _hidden({'drawn_cents': summary.taken_out_cents}),
+        ui.field('Cash taken out', 'amount', attrs='inputmode="decimal" autocomplete="off" autofocus'),
+        ui.field('Note', 'note', required=False, hint='Who takes it and where, for example: deposit of the dues account.',
+                 attrs=f'maxlength="{MAX_NOTE}" autocomplete="off"'),
+    ]), 'Save', secondary=ui.button_link(HOME, 'Cancel', kind='secondary'))
+    body = ui.join([
+        ui.heading('Take cash to the bank', f"{_day_text(drawer['business_date'])}. The day stays open; count the drawer only at the end of the day.",
+                   crumbs=[CASHIER_CRUMB, DRAWER_CRUMB, 'Take cash to the bank']),
+        ui.figures(open_figures(summary)), ui.well(form)])
+    return req.page('Take cash to the bank', body, active='payments', live=False)
+
+
+@route('POST', f'{HOME}/{{id}}/take-out', roles=DRAWER_ROLES)
+def take_out(req, c):
+    drawer = _drawer_or_404(c, req.params['id'])
+    amount = req.pesos('amount', 'Cash taken out')
+    note = req.text('note', 'Note', limit=MAX_NOTE, required=False)
+    if amount <= 0:
+        raise UserError('Cash taken out must be more than zero.')
+    # Holds the day's row until this is saved, so two trips are recorded one after the other and never past a closing.
+    if not c.update('cash_drawers', drawer['id'], {'status': 'open'}, only_if={'status': 'open'}):
+        raise UserError('This day is already closed. An administrator voids the closing first.')
+    summary = cash_drawer.summarize(c, drawer)
+    if req.form.get('drawn_cents') != str(summary.taken_out_cents):
+        raise UserError('Somebody else recorded cash taken to the bank since this page was opened. Open it again and check.')
+    if amount > summary.expected_in_drawer_cents:
+        raise UserError(f'Only {ui.money(summary.expected_in_drawer_cents)} should be in the drawer, so {ui.money(amount)} cannot be taken out.')
+    takeout_id = c.insert('cash_drawer_takeouts', {'drawer_id': drawer['id'], 'status': 'posted', 'amount_cents': amount, 'note': note,
+                                                   'taken_by': req.user['id'], 'taken_at': db.now()})
+    audit.log(c, req.user, 'cash_drawer.take_out', 'cash_drawer', drawer['id'], None,
+              {'takeout_id': takeout_id, 'business_date': drawer['business_date'], 'amount_cents': amount}, reason=note)
+    return Redirect(HOME, ('success', f'{ui.money(amount)} taken to the bank was saved. The day stays open.'))
+
+
+@route('POST', f'{HOME}/take-outs/{{id}}/void', roles=ADMIN_ONLY, reason=True)
+def void_take_out(req, c):
+    takeout = c.one('SELECT t.*, d.status AS day_status FROM cash_drawer_takeouts t JOIN cash_drawers d ON d.id = t.drawer_id WHERE t.id = ?',
+                    (req.params['id'],))
+    if takeout is None:
+        raise NotFound('That record was not found.')
+    report = f"{HOME}/{takeout['drawer_id']}"
+    if takeout['day_status'] == 'closed' and takeout['status'] == 'posted':
+        raise UserError('This day is closed. Void its closing first, then void this, then count and close the day again.')
+    reason = req.text('reason', 'Reason', limit=MAX_NOTE)
+    if not c.transition('cash_drawer_takeouts', takeout['id'], 'status', 'posted', 'voided',
+                        {'void_reason': reason, 'voided_by': req.user['id'], 'voided_at': db.now()}):
+        return Redirect(report, ('info', 'This was already voided.'))
+    audit.log(c, req.user, 'cash_drawer.void_take_out', 'cash_drawer', takeout['drawer_id'],
+              {'takeout_id': takeout['id'], 'amount_cents': takeout['amount_cents'], 'status': 'posted'},
+              {'takeout_id': takeout['id'], 'status': 'voided'}, reason=reason)
+    return Redirect(report, ('success', f"{ui.money(takeout['amount_cents'])} taken to the bank was voided."))
+
+
+def _takeouts_section(req, rows, names, is_open):
+    """The trips to the bank of one day; an administrator voids a wrong one while the day is open."""
+    table = ui.table(['Time', 'By', 'Amount', 'Note', 'Status'],
+                     [[_when(t['taken_at']), names.get(t['taken_by'], 'Unknown'), ui.money(t['amount_cents']), t['note'] or '—',
+                       ui.pill('Voided', 'neutral') if t['status'] == 'voided' else ui.pill('Posted', 'success')] for t in rows],
+                     numeric_cols=(2,), fixed_order=True)
+    forms = [ui.form(f"{HOME}/take-outs/{t['id']}/void", req.user['csrf'], ui.reason('Why is it being voided?'),
+                     f"Void {ui.money(t['amount_cents'])} taken {_when(t['taken_at'])}", danger=True, confirm='Void this record?')
+             for t in rows if t['status'] == 'posted' and is_open and req.user['role'] == 'admin']
+    return ui.section('Taken to the bank during the day', ui.join([table, *forms]))
 
 
 # --- administrator: the days and voiding a closing -------------------------------------------------------
@@ -343,13 +429,14 @@ def day_report(req):
         closings = c.all('SELECT * FROM cash_drawer_closings WHERE drawer_id = ? ORDER BY closed_at', (drawer['id'],))
         standing = next((k for k in closings if k['status'] == 'posted'), None)
         summary = cash_drawer.summarize(c, drawer, standing)
-        cash_rows = c.all("SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.created_at, a.name, "
+        cash_rows = c.all("SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.created_at, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
                           "COALESCE(u.display_name, '') AS cashier FROM payments p JOIN accounts a ON a.id = p.account_id "
                           "LEFT JOIN users u ON u.id = p.created_by WHERE p.status = 'posted' AND p.method = 'cash' "
                           'AND p.paid_on = ? ORDER BY p.created_at', (day,))
         other_rows = c.all("SELECT method, COUNT(*) AS n, SUM(amount_cents) AS total FROM payments WHERE status = 'posted' "
                            "AND method <> 'cash' AND paid_on = ? GROUP BY method ORDER BY method", (day,))
-        names = _user_names(c, [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
+        takeouts = c.all('SELECT * FROM cash_drawer_takeouts WHERE drawer_id = ? ORDER BY taken_at', (drawer['id'],))
+        names = _user_names(c, [t['taken_by'] for t in takeouts] + [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
     is_admin = req.user['role'] == 'admin'
     crumbs = [CASHIER_CRUMB, DAYS_CRUMB if is_admin else DRAWER_CRUMB, _day_text(day)]
     history = ui.button_link(f"/activity?record=cash_drawer:{drawer['id']}", 'History', kind='secondary') if is_admin else ''
@@ -379,7 +466,7 @@ def day_report(req):
             ('Closed by', f"{names.get(standing['closed_by'], 'Unknown')}, {_when(standing['closed_at'])}"),
             ('Ending balance', ui.money(standing['closing_cents'])),
             ('Cash collected when closed', ui.money(standing['cash_collected_cents'])),
-            ('Taken out for the bank', ui.money(standing['removed_cents'])),
+            ('Taken out for the bank after counting', ui.money(standing['removed_cents'])),
             ('Left in the drawer for the next day', ui.money(summary.left_in_drawer_cents)),
             ('Closing note', standing['note'] or '—')])))
         if is_admin:
@@ -392,6 +479,8 @@ def day_report(req):
     parts.append(ui.section('Notes and coins', counts_table(
         cash_drawer.load_counts(drawer['opening_counts']),
         cash_drawer.load_counts(standing['closing_counts']) if standing else None)))
+    if takeouts:
+        parts.append(_takeouts_section(req, takeouts, names, drawer['status'] == 'open'))
     parts.append(ui.section('Cash collected this day', ui.table(
         ['Time', 'Receipt', 'Homeowner', 'Recorded by', 'Amount'],
         [[_when(r['created_at']), ui.raw(f'<a href="/payments/{ui.esc(r["id"])}">{ui.esc(receipt_label(r))}</a>'), r['name'],
@@ -408,7 +497,7 @@ def day_report(req):
         parts.append(ui.section('Closing history', ui.table(
             ['Closed', 'By', 'Ending', 'Result then', 'Status', 'Voided by', 'Reason'],
             [[_when(k['closed_at']), names.get(k['closed_by'], 'Unknown'), ui.money(k['closing_cents']),
-              _result_words(k['closing_cents'] - drawer['opening_cents'] - k['cash_collected_cents']),
+              _result_words(k['closing_cents'] + summary.taken_out_cents - drawer['opening_cents'] - k['cash_collected_cents']),
               ui.pill('Voided', 'neutral') if k['status'] == 'voided' else ui.pill('Standing', 'success'),
               f"{names.get(k['voided_by'], 'Unknown')}, {_when(k['voided_at'])}" if k['status'] == 'voided' else '—',
               k['void_reason'] or '—'] for k in closings], numeric_cols=(2,)),
@@ -541,8 +630,14 @@ def _day_rows(c, drawers):
         collected = {r['paid_on']: r['total'] for r in c.all(
             "SELECT paid_on, SUM(amount_cents) AS total FROM payments WHERE status = 'posted' AND method = 'cash' "
             f'AND paid_on IN ({marks}) GROUP BY paid_on', tuple(days))}
+    taken = {}
+    if drawers:
+        marks = ', '.join('?' for _ in drawers)
+        taken = {r['drawer_id']: r['total'] for r in c.all(
+            "SELECT drawer_id, SUM(amount_cents) AS total FROM cash_drawer_takeouts WHERE status = 'posted' "
+            f'AND drawer_id IN ({marks}) GROUP BY drawer_id', tuple(d['id'] for d in drawers))}
     names = _user_names(c, [d['opened_by'] for d in drawers] + [d['closed_by'] for d in drawers])
-    return [{**d, 'cash_now': collected.get(d['business_date'], 0), 'opened_name': names.get(d['opened_by'], 'Unknown'),
+    return [{**d, 'cash_now': collected.get(d['business_date'], 0), 'taken_out': taken.get(d['id'], 0), 'opened_name': names.get(d['opened_by'], 'Unknown'),
              'closed_name': names.get(d['closed_by'], '')} for d in drawers]
 
 
@@ -550,7 +645,7 @@ def _day_table(rows, sort):
     table_rows = []
     for r in rows:
         closed = r['closing_cents'] is not None
-        earned = r['closing_cents'] - r['opening_cents'] if closed else None
+        earned = r['closing_cents'] + r['taken_out'] - r['opening_cents'] if closed else None
         result = (ui.pill(_result_words(earned - r['cash_now']), _result_kind(earned - r['cash_now'])) if closed
                   else ui.pill('Open', 'info'))
         table_rows.append([ui.raw(f'<a href="{HOME}/{ui.esc(r["id"])}">{ui.esc(_day_text(r["business_date"]))}</a>'),

@@ -13,6 +13,8 @@ from ..http import (FLASH_COOKIE, PASSWORD_CHANGE_PATH, SESSION_COOKIE, HttpErro
 
 PRE_SESSION_COOKIE = 'bms_pre'
 PRE_SESSION_TTL_SECONDS = 3600
+WEAK_PASSWORD = ('Your password is easy to guess. Choose another one: open the menu with your name, then Change password. '
+                 'Use a few unrelated words that have nothing to do with the office.')
 SIGN_IN_FAILED = 'That username or password is not right.'
 TOO_MANY_ATTEMPTS = 'Too many tries. Please wait a few minutes and try again.'
 GATE_BUCKET_PREFIX = 'setup:'
@@ -81,7 +83,9 @@ def login(req):
             audit.log(c, user, 'auth.sign_in', 'user', user['id'], None, {'computer': req.peer})
     if user is None:
         return _public_page(req, 'Sign in', _login_body(token, SIGN_IN_FAILED), token, status=403)
-    response = Response.redirect('/')
+    # A reminder only (the office decides): the password itself is known here and nowhere else.
+    weak = auth.is_easy_to_guess(password, username)
+    response = Response.redirect('/', ('warn', WEAK_PASSWORD) if weak else None)
     response.set_cookie(SESSION_COOKIE, session_token, secure=req.secure_cookies, max_age=int(auth.SESSION_TTL.total_seconds()))
     return response
 

@@ -58,6 +58,7 @@ class Layout:
     new_meter_no: int = 0       # replaces meter_no when it holds one
     route: int = 0
     status_code: int = 0        # NC / SB / RC / TD in a column of their own
+    has_copies: bool = False    # each month's statements are a copy of the sheet: 'PH 1F', 'PH 1F (2)', 'PH 1F (3)'
 
     @property
     def link_columns(self):
@@ -83,6 +84,8 @@ LAYOUTS = (
     Layout('1D', 'MRPH 1D', 9, serial=2, name=3, address=4, type=5, route=6, meter_no=7, present=8, present_on=9,
            previous=10, previous_on=11, soa_sheets=('PH1D', 'PH1DCONT', '1D SOUTH SOA'), name_columns=(1, 2)),
     _reading_sheet('1E', 'R-1E', 4, ('PH 1E',), (1,)),
+    Layout('1F', 'R-1F', 7, serial=1, name=2, address=3, type=4, meter_no=5, present=6, present_on=7, previous=8, previous_on=9,
+           soa_sheets=('PH 1F',), name_columns=(1,), has_copies=True),
     Layout('1G', 'MRPH1G', 14, serial=1, name=2, address=3, type=13, status_code=6, meter_no=7, present=8, present_on=9,
            previous=10, previous_on=11, soa_sheets=('PH1G',), name_columns=(1,)),
     # Data starts on row 11 or 12 depending on the month; heading rows have no whole-number serial.
@@ -157,7 +160,13 @@ def parse(data, dues_cents):
         layouts = [layout for layout in LAYOUTS if layout.meter_sheet in names]
         if not layouts:
             raise UserError(_unknown_layout(formulas.sheetnames))
-        return [_parse_phase(layout, names, formulas, values, dues_cents) for layout in layouts]
+        readings = [found for layout in layouts if (found := _read_meters(layout, values[names[layout.meter_sheet]]))]
+        if not readings:
+            raise UserError('No numbered homeowner rows were found in the meter reading sheet '
+                            + ' or '.join(f'"{layout.meter_sheet}"' for layout in layouts) + '.')
+        # A file made from another phase's file keeps that phase's old sheets (the 1F file holds an old 1C and Phase 3).
+        newest = max(period for _, _, _, period in readings)
+        return [_parse_phase(*found, names, formulas, values, dues_cents) for found in readings if found[3] == newest]
     finally:
         formulas.close()
         values.close()
@@ -172,21 +181,47 @@ def _unknown_layout(sheetnames):
             'Give this file to the developer (on a USB drive, not by email) so its layout can be added.')
 
 
-def _parse_phase(layout, names, formulas, values, dues_cents):
-    grid = _grid(values[names[layout.meter_sheet]], MRPH_MAX_ROW, 16)
+def _read_meters(layout, sheet):
+    """(layout, rows, skipped, period) of one meter reading sheet, or None when it holds no homeowner."""
+    grid = _grid(sheet, MRPH_MAX_ROW, 16)
     rows, skipped = _meter_rows(grid, layout)
     if not rows:
-        raise UserError(f'No numbered homeowner rows were found in the meter reading sheet "{layout.meter_sheet}".')
+        return None
     period = _period_of_readings(rows) or _find_period(grid[:HEADER_ROWS])
     if period is None:
         raise UserError(f'Could not find the billing month of Phase {layout.phase}: the meter reading sheet '
                         f'"{layout.meter_sheet}" has no reading dates and no month in its title.')
-    blocks = []
-    for sheet in layout.soa_sheets:
-        if sheet in names:
-            blocks += _soa_blocks(sheet, _grid(formulas[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL),
-                                  _grid(values[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL), period, dues_cents, layout)
+    return layout, rows, skipped, period
+
+
+def _parse_phase(layout, rows, skipped, period, names, formulas, values, dues_cents):
+    def blocks_of(sheet):
+        return _soa_blocks(sheet, _grid(formulas[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL),
+                           _grid(values[names[sheet]], SOA_MAX_ROW, SOA_MAX_COL), period, dues_cents, layout)
+    if layout.has_copies:
+        blocks = _blocks_of_the_month(layout, names, blocks_of, period)
+    else:
+        blocks = [block for sheet in layout.soa_sheets if sheet in names for block in blocks_of(sheet)]
     return Workbook(layout.phase, period, rows, blocks, dues_cents, skipped)
+
+
+def _blocks_of_the_month(layout, names, blocks_of, period):
+    """The statements of this month among the copies of the statement sheet. The office puts the one it works on
+    first; an older copy of the same month beside it has fewer of the old balances."""
+    pattern = re.compile('|'.join(rf'{re.escape(sheet)}(?: ?\(\d+\))?' for sheet in layout.soa_sheets))
+    sheets = [sheet for sheet in names if pattern.fullmatch(sheet)]
+    for sheet in sheets:
+        blocks = blocks_of(sheet)
+        issued = Counter(block.issued_on[:7] for block in blocks if block.issued_on).most_common(1)
+        # A single sheet without any date is this month's, as in the other phases (the system's own Excel copy).
+        if issued and issued[0][0] == period or not issued and len(sheets) == 1:
+            return blocks
+    raise UserError(f'Nothing was imported. The meter readings of Phase {layout.phase} are of {period_words(period)}, but no statement sheet '
+                    f'({", ".join(layout.soa_sheets)}) in this file has statements issued in that month, so the old balances are not in it.')
+
+
+def period_words(period):
+    return f"{date(int(period[:4]), int(period[5:]), 1):%B %Y}"
 
 
 def _period_of_readings(rows):

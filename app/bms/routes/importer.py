@@ -49,7 +49,7 @@ def _upload_page(req, problem='', status=200):
     rows = [[_link(f"/import/{b['id']}", b['filename']), f"Phase {b['phase']}", _month(b['period']), db.office_day(b['uploaded_at']),
              ui.pill('Applied', 'success') if b['status'] == 'applied' else ui.pill('Being checked', 'warn')] for b in recent]
     form = ui.form('/import', req.user['csrf'], ui.field('Excel workbook (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
-                                                         hint='The monthly SOA workbook of any phase (1A, 1B, 1C with 3, 1D, 1E, 1G, 2). Up to 25 MB.'),
+                                                         hint='The monthly SOA workbook of any phase (1A, 1B, 1C with 3, 1D, 1E, 1F, 1G, 2). Up to 25 MB.'),
                    'Upload and check', multipart=True)
     body = ui.join([
         ui.notice(problem, 'danger') if problem else '',
@@ -68,7 +68,7 @@ def upload(req):
     upload_file = req.files.get('workbook')
     if upload_file is None or not upload_file.data:
         return _upload_page(req, 'Choose the Excel file first.', 400)
-    problem = _workbook_problem(upload_file)
+    problem = workbook_problem(upload_file)
     if problem:
         return _upload_page(req, problem, 400)
     digest = hashlib.sha256(upload_file.data).hexdigest()
@@ -98,7 +98,7 @@ def upload(req):
     return Response.redirect(f'/import/{staged[0]}', ('success', f'Workbook read: {found}. Check the list below.'))
 
 
-def _workbook_problem(upload_file):
+def workbook_problem(upload_file):
     """Judge the file by its bytes, not its name: staff rename files, and Excel saves several formats."""
     data = upload_file.data
     if data.startswith(OLE_MAGIC):

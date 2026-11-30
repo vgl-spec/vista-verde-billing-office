@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from . import UserError, billing, db, ledger, statements, xlsx
+from . import UserError, billing, db, funds, ledger, receipts, statements, xlsx
 from .http import DATE_PATTERN, PERIOD_PATTERN
 
 ALL_ROLES = ('admin', 'staff', 'cashier')
 OFFICE_ROLES = ('admin', 'staff')
+NOT_HOMEOWNERS = 'Not homeowners'
 FORMULA_START = ('=', '+', '-', '@', '\t', '\r')
 
 
@@ -85,7 +86,7 @@ def load_homeowners(c, query):
         'SELECT a.account_no, a.name, a.address, a.category, a.type_check, a.status, a.water_source, p.code AS phase, '
         'COALESCE(b.balance, 0) AS balance FROM accounts a JOIN phases p ON p.id = a.phase_id LEFT JOIN '
         '(SELECT account_id, SUM(amount_cents) AS balance FROM ledger_entries GROUP BY account_id) b ON b.account_id = a.id '
-        'ORDER BY p.code, a.account_no')
+        'WHERE a.is_hidden = 0 ORDER BY p.code, a.account_no')
     return ('homeowners', ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'Water source', 'Balance (PHP)'],
             [[r['account_no'], r['name'], r['address'], r['phase'], 'to check' if r['type_check'] else r['category'], r['status'], r['water_source'],
               _pesos(r['balance'])] for r in rows])
@@ -122,21 +123,23 @@ def load_bills(c, query):
 def load_payments(c, query):
     start, end = date_range(query)
     # What each receipt paid for, one column per cashier tab (older payments count as water bill).
-    rows = c.all('SELECT p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.status, p.void_reason, a.account_no, a.name, '
-                 'u.display_name, COALESCE(s.bill, 0) AS bill, COALESCE(s.dues, 0) AS dues, COALESCE(s.misc, 0) AS misc, '
+    rows = c.all('SELECT p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.status, p.void_reason, '
+                 "CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
+                 'u.display_name, COALESCE(s.bill, 0) AS bill, COALESCE(s.dues, 0) AS dues, COALESCE(s.misc, 0) AS misc, COALESCE(s.bond, 0) AS bond, '
                  'COALESCE(s.details, \'\') AS details '
                  'FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN users u ON u.id = p.created_by '
                  "LEFT JOIN (SELECT payment_id, SUM(CASE WHEN applies_to IN ('', 'bill') THEN -amount_cents ELSE 0 END) AS bill, "
                  "SUM(CASE WHEN applies_to = 'dues' THEN -amount_cents ELSE 0 END) AS dues, "
-                 "SUM(CASE WHEN applies_to = 'misc' THEN -amount_cents ELSE 0 END) AS misc, "
+                 f"SUM(CASE WHEN applies_to = 'misc' AND part <> '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS misc, "
+                 f"SUM(CASE WHEN applies_to = 'misc' AND part = '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS bond, "
                  "MAX(CASE WHEN applies_to = 'misc' THEN memo ELSE '' END) AS details "
                  "FROM ledger_entries WHERE kind = 'payment' GROUP BY payment_id) s ON s.payment_id = p.id "
                  'WHERE p.paid_on >= ? AND p.paid_on <= ? ORDER BY p.paid_on, p.receipt_no', (start, end))
     return (f'payments-{start}-to-{end}', ['Date paid', 'Receipt', 'Receipt no.', 'Account no.', 'Name', 'Amount (PHP)', 'Water bill (PHP)',
-                                           'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Miscellaneous details', 'Method', 'Status',
+                                           'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Cash bond (PHP)', 'Miscellaneous details', 'Method', 'Status',
                                            'Void reason', 'Recorded by'],
             [[r['paid_on'], r['receipt_type'], r['receipt_no'], r['account_no'], r['name'], _pesos(r['amount_cents']), _pesos(r['bill']),
-              _pesos(r['dues']), _pesos(r['misc']), r['details'].split(' · ', 1)[-1] if r['details'] else '', r['method'],
+              _pesos(r['dues']), _pesos(r['misc']), _pesos(r['bond']), r['details'].split(' · ', 1)[-1] if r['details'] else '', r['method'],
               r['status'], r['void_reason'], r['display_name'] or ''] for r in rows])
 
 
@@ -177,32 +180,38 @@ def collection_summary(c, start, end):
     return by_method, by_cashier, voided
 
 
-# What a payment line paid for (ledger applies_to) -> the report's label. '' = recorded before the tick boxes.
-PURPOSE_LABELS = {'bill': 'Water bill and balance', 'dues': 'Monthly dues', 'misc': 'Miscellaneous',
-                  '': 'Earlier payments (oldest charges first)'}
-
-
 def collection_split(c, start, end):
-    """Posted collections by purpose and by phase (site visit: water, dues and misc are filed separately)."""
-    by_purpose = c.all(
-        "SELECT l.applies_to AS purpose, COUNT(DISTINCT p.id) AS n, -SUM(l.amount_cents) AS total "
+    """Posted collections by fund and by phase (water, dues, miscellaneous and cash bonds are banked separately)."""
+    found = {r['fund']: r for r in c.all(
+        f"SELECT {funds.FUND_SQL} AS fund, COUNT(DISTINCT p.id) AS n, -SUM(l.amount_cents) AS total "
         "FROM ledger_entries l JOIN payments p ON p.id = l.payment_id "
         "WHERE l.kind = 'payment' AND p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? "
-        'GROUP BY l.applies_to', (start, end))
-    order = list(PURPOSE_LABELS)
-    by_purpose = sorted(by_purpose, key=lambda r: order.index(r['purpose']) if r['purpose'] in order else len(order))
+        f'GROUP BY {funds.FUND_SQL}', (start, end))}
+    by_fund = [found[fund] for fund in funds.FUNDS if fund in found]
     by_phase = c.all(
-        "SELECT ph.name AS phase, COUNT(*) AS n, SUM(p.amount_cents) AS total FROM payments p "
-        "JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id "
-        "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? GROUP BY ph.name ORDER BY ph.name", (start, end))
-    return by_purpose, by_phase
+        f"SELECT CASE WHEN a.is_hidden = 1 THEN '{NOT_HOMEOWNERS}' ELSE ph.name END AS phase, COUNT(*) AS n, SUM(p.amount_cents) AS total "
+        "FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id "
+        "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? GROUP BY a.is_hidden, ph.name ORDER BY a.is_hidden, ph.name",
+        (start, end))
+    return by_fund, by_phase
+
+
+def load_daily(c, query):
+    """One day's receipts, every fund, in the columns of the office's daily sheets."""
+    day = _date(query.get('date'), db.today())
+    columns = {**ledger.WATER_PARTS, ledger.ADVANCE: 'Advance', funds.NOT_SPLIT: 'Not split'}
+    rows = [[funds.FUNDS[fund], line.receipt, line.name, line.phase, ledger.MISC_KINDS.get(line.kind, ''), line.particulars,
+             receipts.METHOD_LABELS[line.method], _pesos(line.cents), *(_pesos(line.columns.get(part, 0)) for part in columns)]
+            for fund, lines in funds.day_sheets(c, day).items() for line in lines]
+    return (f'daily-collections-{day}', ['Fund', 'Receipt', 'Name', 'Phase', 'Kind', 'Particulars', 'Paid by', 'Amount (PHP)',
+                                         *columns.values()], rows)
 
 
 def load_collections(c, query):
     start, end = date_range(query)
     by_method, by_cashier, voided = collection_summary(c, start, end)
-    by_purpose, by_phase = collection_split(c, start, end)
-    rows = [['For', PURPOSE_LABELS.get(r['purpose'], r['purpose']), r['n'], _pesos(r['total'])] for r in by_purpose]
+    by_fund, by_phase = collection_split(c, start, end)
+    rows = [['For', funds.FUNDS[r['fund']], r['n'], _pesos(r['total'])] for r in by_fund]
     rows += [['By phase', r['phase'], r['n'], _pesos(r['total'])] for r in by_phase]
     rows += [['By method', r['method'], r['n'], _pesos(r['total'])] for r in by_method]
     rows += [['By cashier', r['cashier'] or 'Other office', r['n'], _pesos(r['total'])] for r in by_cashier]
@@ -215,6 +224,7 @@ DATASETS = {
     'readings': Dataset('Readings', OFFICE_ROLES, load_readings),
     'bills': Dataset('Bills', OFFICE_ROLES, load_bills),
     'payments': Dataset('Payments', ALL_ROLES, load_payments),
+    'daily': Dataset('Daily collections', ALL_ROLES, load_daily),
     'aging': Dataset('Unpaid balances', OFFICE_ROLES, load_aging),
     'collections': Dataset('Collections', OFFICE_ROLES, load_collections),
 }

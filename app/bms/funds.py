@@ -1,0 +1,116 @@
+"""The day's collections the way the office reports and banks them: water, monthly dues, miscellaneous and cash bonds
+are separate sheets and separate bank accounts (setup visit, 2026-11-30). Reads only.
+
+A payment line belongs to exactly one fund, so the funds of a day always add up to its collections.
+"""
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from . import ledger, receipts
+
+FUNDS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous', 'cash_bond': 'Cash bond'}
+NOT_SPLIT = 'not_split'   # water payments recorded before 2026-12 have no columns
+# The columns of each fund's sheet, in the office's order.
+COLUMNS = {
+    'water': {'current': 'Current', 'previous': 'Previous', 'old': 'Old', 'system_loss': 'Sys. loss', 'penalty': 'Penalty',
+              ledger.ADVANCE: 'Advance', NOT_SPLIT: 'Not split'},
+    'dues': {'current': 'Current', 'previous': 'Previous', 'old': 'Old', ledger.ADVANCE: 'Advance', NOT_SPLIT: 'Not split'},
+    'misc': {}, 'cash_bond': {},
+}
+_OPTIONAL_COLUMNS = (ledger.ADVANCE, NOT_SPLIT)   # shown only on days that have them
+# The same rule as fund_of(), for totals counted by the database.
+FUND_SQL = (f"CASE WHEN l.applies_to = 'dues' THEN 'dues' WHEN l.applies_to = 'misc' AND l.part = '{ledger.CASH_BOND}' THEN 'cash_bond' "
+            "WHEN l.applies_to = 'misc' THEN 'misc' ELSE 'water' END")
+
+
+def fund_of(applies_to, part):
+    if applies_to == 'dues':
+        return 'dues'
+    if applies_to == 'misc':
+        return 'cash_bond' if part == ledger.CASH_BOND else 'misc'
+    return 'water'
+
+
+@dataclass
+class Line:
+    """One receipt on a fund's sheet."""
+    payment_id: str
+    receipt: str
+    name: str
+    phase: str            # '' for a payer who is not a homeowner
+    method: str
+    particulars: str = ''
+    kind: str = ''        # what a miscellaneous receipt is for (ledger.MISC_KINDS)
+    cents: int = 0
+    columns: dict = field(default_factory=lambda: defaultdict(int))
+
+
+def day_sheets(c, day):
+    """{fund: [Line, ...]} of one day's posted payments, receipts in number order."""
+    rows = c.all(
+        "SELECT p.id, p.receipt_type, p.receipt_no, p.method, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
+        "CASE WHEN a.is_hidden = 1 THEN '' ELSE ph.code END AS phase, l.applies_to, l.part, -l.amount_cents AS cents, l.memo, "
+        'ch.id AS charge_id, ch.kind AS charge_kind, ch.period AS charge_period, ch.memo AS charge_memo, ch.posted_on AS charge_posted_on '
+        'FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id '
+        "JOIN ledger_entries l ON l.payment_id = p.id AND l.kind = 'payment' LEFT JOIN ledger_entries ch ON ch.id = l.pays_id "
+        "WHERE p.paid_on = ? AND p.status = 'posted'", (day,))
+    sheets = {fund: {} for fund in FUNDS}
+    water_paid = defaultdict(list)
+    for row in rows:
+        fund = fund_of(row['applies_to'], row['part'])
+        line = sheets[fund].setdefault(row['id'], Line(row['id'], f"{row['receipt_type']} {row['receipt_no']}", row['name'], row['phase'],
+                                                       row['method']))
+        line.cents += row['cents']
+        if fund == 'water':
+            line.columns[row['part'] if row['part'] in COLUMNS['water'] else NOT_SPLIT] += row['cents']
+            if row['charge_id']:
+                water_paid[row['id']].append(receipts.Allocation(_charge(row), row['cents'], row['part']))
+        else:
+            line.particulars = row['memo'].split(' · ', 1)[-1].removeprefix('Miscellaneous: ')
+            if fund == 'dues':
+                line.columns[row['part'] if row['part'] in COLUMNS['dues'] else NOT_SPLIT] += row['cents']
+            else:
+                line.kind = row['part'] or 'others'
+    for payment_id, allocations in water_paid.items():
+        sheets['water'][payment_id].particulars = receipts.office_period_words(allocations)
+    return {fund: sorted(lines.values(), key=_receipt_order) for fund, lines in sheets.items()}
+
+
+def _charge(row):
+    entry = {'id': row['charge_id'], 'kind': row['charge_kind'], 'period': row['charge_period'], 'memo': row['charge_memo'],
+             'posted_on': row['charge_posted_on'], 'amount_cents': row['cents']}
+    return receipts.as_open_charge(entry, row['cents'])
+
+
+def _receipt_order(line):
+    kind, _, number = line.receipt.partition(' ')
+    return (kind, not number.isdigit(), int(number) if number.isdigit() else 0, number)
+
+
+def used_columns(fund, lines):
+    """[(part, label)] of the columns to show: always the office's own, the rest only when something is in them."""
+    return [(part, label) for part, label in COLUMNS[fund].items()
+            if part not in _OPTIONAL_COLUMNS or any(line.columns.get(part) for line in lines)]
+
+
+def method_totals(lines):
+    totals = defaultdict(int)
+    for line in lines:
+        totals[line.method] += line.cents
+    return totals
+
+
+def kind_totals(lines):
+    """[(what it is for, receipts, centavos)] of a miscellaneous sheet, in the office's column order."""
+    found = {}
+    for line in lines:
+        count, cents = found.get(line.kind, (0, 0))
+        found[line.kind] = (count + 1, cents + line.cents)
+    return [(label, *found[kind]) for kind, label in ledger.MISC_KINDS.items() if kind in found]
+
+
+def deposit_counts(c, day):
+    """{fund: the pieces counted for its bank deposit} of one day."""
+    return {row['fund']: row for row in c.all(
+        "SELECT d.*, COALESCE(u.display_name, '') AS counted_name FROM deposit_counts d LEFT JOIN users u ON u.id = d.counted_by "
+        'WHERE d.business_date = ?', (day,))}

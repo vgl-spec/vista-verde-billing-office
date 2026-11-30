@@ -58,6 +58,19 @@ def validate_password(password):
     return password
 
 
+# Words everybody tries first at this office.
+_COMMON_WORDS = ('password', 'admin', 'cashier', 'vista', 'verde', 'billing', 'qwerty', '12345', 'abc123', 'letmein', 'welcome')
+_FEW_CHARACTERS = 5
+
+
+def is_easy_to_guess(password, username):
+    """A password somebody could guess: only digits, few different characters, a common word, or the username itself."""
+    lowered = password.lower()
+    name = username.strip().lower()
+    return (password.isdigit() or len(set(lowered)) < _FEW_CHARACTERS or any(word in lowered for word in _COMMON_WORDS)
+            or (len(name) >= 3 and name in lowered))
+
+
 def normalize_username(username):
     cleaned = username.strip().lower()
     if not USERNAME_PATTERN.fullmatch(cleaned):

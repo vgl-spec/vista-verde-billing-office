@@ -1,20 +1,23 @@
 """Receipts: which paper the cashier gave for a payment, and printing it.
 
-The office's papers (decided 2026-11-24):
-  OR  Official Receipt         the pre-printed Water Management "RECEIPT" booklet. Always used for water bills, and
-                               may be chosen for dues and miscellaneous. The system prints ONLY the details onto
-                               the sheet fed into the printer (the office used to type them into a blank Word page).
+The office's papers (decided 2026-11-24, changed at the setup visit of 2026-11-30):
+  OR  Official Receipt         the pre-printed Water Management "RECEIPT" booklet. Always used for water bills. The
+                               system prints ONLY the details onto the sheet fed into the printer, with the office's
+                               own words (the office used to type them into a blank Word page).
+  SI  Service Invoice          the HOA's handwritten booklet, the usual paper for monthly dues and miscellaneous fees:
+                               the cashier types its number, nothing is printed.
   AR  Acknowledgement Receipt  our own layout on plain A4, landscape: the homeowner's copy and the office copy side
-                               by side. The usual paper for monthly dues and miscellaneous fees.
-  SI  Service Invoice          BIR invoice the HOA writes by hand; the cashier no longer records it here. Kept only so
-                               payments recorded with one earlier still display.
+                               by side. Kept for when the booklet runs out.
 
-OR positions are in mm, measured from photos of the booklet. Printers feed paper slightly differently, so the form
-has a calibration (paper size, shift, stretch) an administrator adjusts from a test print (Admin > Receipt printing).
-The on-screen preview draws the form's own lines in gray; they never print except on the test page.
+OR positions are in mm from the top-left of a Letter page, measured from the office's own Word pages (2026-11-30),
+which print right on the office's Epson LX-310: that driver knows only Letter, whatever the size of the sheet fed into
+it. Printers feed paper slightly differently, so the form has a calibration (paper size, shift, stretch) an
+administrator adjusts from a test print (Admin > Receipt printing). The on-screen preview draws the form's own lines in
+gray; they never print except on the test page.
 """
 import hashlib
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
@@ -31,6 +34,11 @@ WATER_OFFICE = 'Water Management'   # the sub-title on the office's water receip
 PURPOSE_WORDS = {'bill': 'water bill', 'dues': 'monthly dues', 'misc': 'miscellaneous fees', '': 'account balance'}
 # The booklet's own words for a charge, short enough for its narrow particulars column.
 SHORT_KIND = {'water': 'Water Bill', 'system_loss': 'Sys Loss', 'penalty': 'Penalty', 'dues': 'Monthly Dues'}
+
+
+_WATER_WORDS = re.compile(r'bill|water', re.I)
+LONG_LINE, LONGEST_LINE = 44, 60   # characters that still fit the receipt's lines at the normal and the smaller size
+MAX_MONTHS_SPELLED = 3         # more months than this do not fit the receipt's line: written as first to last
 
 
 @dataclass(frozen=True)
@@ -57,39 +65,39 @@ class Form:
     label_column: tuple          # (left, width) of the particulars column
     amount_column: tuple         # (left, width) of the amount column
     fields: dict                 # detail key -> Box
+    sheet_height: float          # mm of the page the paper itself covers; below it the page stays blank
     guides: tuple                # gray preview of the form: ('text', x, y, words) | ('line', x, y, w) | ('rect', x, y, w, h)
 
 
-_OR_ROWS = (('connection', 'Connection Fee', 32.6), ('deposit', 'Refundable Deposit', 40.4), ('water', 'Water Bill', 48.0),
-            ('previous', 'Previous Bill', 55.5), ('old', 'Old Accounts', 63.4), ('penalty', 'Penalty', 71.2),
-            ('extra', '', 79.1), ('total', 'TOTAL', 86.9))
+# (key, printed label, top) of the particulars box; `top` is where the row's amount is typed.
+_OR_ROWS = (('connection', 'Connection Fee', 30.5), ('deposit', 'Refundable Deposit', 37.4), ('water', 'Water Bill', 44.2),
+            ('previous', 'Previous Bill', 51.0), ('old', 'Old Accounts', 57.4), ('penalty', 'Penalty', 64.7),
+            ('extra', '', 71.6), ('total', 'TOTAL', 78.4))
+# Which printed row each part of a payment lands on. System loss has no printed row: the office writes it on the blank
+# one, under Penalty, as "LOSSES:".
+_PART_ROWS = {'current': 'water', 'previous': 'previous', 'old': 'old', 'penalty': 'penalty'}
+LOSSES_LABEL = 'LOSSES:'
+ADVANCE_LABEL = 'ADVANCE:'
 
 FORMS = {
-    # Water Management "RECEIPT" booklet (measured from photos of the office's booklet).
     'OR': Form(
-        name='Water Management receipt (OR)', paper=(216, 127), rows=_OR_ROWS, row_height=7.8,
-        label_column=(5.5, 38), amount_column=(45, 22),
+        name='Water Management receipt (OR)', paper=(215.9, 279.4), rows=_OR_ROWS, row_height=6.8, sheet_height=110,
+        label_column=(6.4, 19), amount_column=(19.8, 23),
         fields={
-            'date': Box(176, 54.6, 34), 'name': Box(103, 63.1, 107), 'address': Box(73, 70.9, 137),
-            'words': Box(73, 77.0, 97, indent=34, line=8.4), 'figure': Box(177, 85.4, 23, align='right'),
-            'paid_for': Box(73, 93.3, 137, indent=29, line=7.2),
-            'cash': Box(9.2, 101.0, 5), 'check': Box(9.2, 107.6, 5), 'check_note': Box(28, 107.0, 38),
-            'signature': Box(166, 97.5, 42),
+            'date': Box(145.5, 44.8, 30), 'name': Box(81, 54.2, 110), 'address': Box(81, 60.5, 110),
+            'words': Box(81, 67.6, 112), 'figure': Box(137, 74.4, 25, align='right'), 'paid_for': Box(80.5, 80.9, 115),
+            'signature': Box(146, 90, 42),
         },
-        guides=(('rect', 4.6, 20.0, 64.2, 98.0), ('text', 6, 22.0, 'IN PAYMENT OF:'), ('text', 14, 27.5, 'Particulars'),
-                ('text', 50, 27.5, 'Amount'), ('text', 6, 96.5, 'FORM OF PAYMENT:'), ('rect', 9.2, 101.3, 4.4, 4.4),
-                ('text', 16, 101.5, 'Cash'), ('rect', 9.2, 107.9, 4.4, 4.4), ('text', 16, 108.0, 'Check'),
-                ('text', 128, 38.0, 'RECEIPT   No. (pre-printed)'), ('text', 166, 55.5, 'Date:'), ('line', 176, 59.1, 34),
-                ('text', 73, 64.0, 'Received from'), ('line', 103, 67.6, 107), ('line', 73, 75.4, 137),
-                ('text', 73, 78.0, 'the sum of Pesos'), ('line', 107, 81.5, 103), ('line', 73, 89.9, 97),
-                ('text', 172, 86.4, '(₱'), ('line', 177, 89.9, 23), ('text', 201, 86.4, ') only'),
-                ('text', 73, 94.3, 'as payment for'), ('line', 102, 97.8, 108), ('line', 73, 105.0, 137),
-                ('line', 166, 111.0, 42), ('text', 172, 112.0, 'Authorized Signature')),
+        guides=(('rect', 4.6, 20.0, 40.0, 82.0), ('text', 6, 22.0, 'IN PAYMENT OF:'), ('text', 120, 33.0, 'RECEIPT   No. (pre-printed)'),
+                ('text', 134, 45.4, 'Date:'), ('line', 144, 49.6, 34), ('text', 55, 55.0, 'Received from'), ('line', 79, 59.2, 112),
+                ('line', 55, 65.4, 136), ('text', 55, 68.4, 'the sum of Pesos'), ('line', 79, 72.4, 114), ('text', 133, 75.4, '(₱'),
+                ('text', 164, 75.4, ') only'), ('line', 137, 79.2, 26), ('text', 55, 81.8, 'as payment for'), ('line', 79, 85.8, 114),
+                ('line', 146, 103.0, 42), ('text', 150, 104.0, 'Authorized Signature')),
     ),
 }
 
 CALIBRATION_FIELDS = (  # key, label, low, high
-    ('width', 'Paper width (mm)', 50, 330), ('height', 'Paper height (mm)', 50, 330),
+    ('width', 'Page width (mm)', 50, 330), ('height', 'Page height (mm)', 50, 330),
     ('offset_x', 'Move everything right (mm, negative = left)', -30, 30),
     ('offset_y', 'Move everything down (mm, negative = up)', -30, 30),
     ('scale_x', 'Stretch across (%)', 80, 120), ('scale_y', 'Stretch down (%)', 80, 120),
@@ -105,10 +113,11 @@ def receipt_label(payment):
 
 def load_receipt(c, payment_id):
     """Everything a receipt shows, or None. A reprint matches the first print: only ledger lines up to this payment count."""
-    payment = c.one('SELECT p.*, a.name, a.address, a.account_no, u.display_name AS cashier, '
+    payment = c.one("SELECT p.*, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, a.address, a.account_no, a.is_hidden, "
+                    'ph.code AS phase, u.display_name AS cashier, '
                     '(SELECT COUNT(*) FROM signatures s WHERE s.user_id = p.created_by) AS has_signature '
-                    'FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN users u ON u.id = p.created_by WHERE p.id = ?',
-                    (payment_id,))
+                    'FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id '
+                    'LEFT JOIN users u ON u.id = p.created_by WHERE p.id = ?', (payment_id,))
     if payment is None:
         return None
     entries = c.all(f'SELECT {statements.LEDGER_COLUMNS} FROM ledger_entries WHERE account_id = ? ORDER BY created_at, id',
@@ -119,20 +128,56 @@ def load_receipt(c, payment_id):
     # Charges this payment created itself (dues paid ahead, a miscellaneous fee) are open until its own lines pay them.
     open_charges = ledger.fifo_open_charges(before + [e for e in own if e['kind'] != 'payment']).open_charges
     open_after = ledger.fifo_open_charges(before + own).open_charges
-    allocations, paid_for = [], []
+    charges_by_id = {e['id']: e for e in entries}
+    allocations = []
     for line in lines:
-        purpose = line['applies_to']
-        allocations += spread([ch for ch in open_charges if not purpose or ch.purpose == purpose], -line['amount_cents'])
-        paid_for.append(_paid_for_words(line, allocations))
+        if line['pays_id'] in charges_by_id:
+            charge = charges_by_id[line['pays_id']]
+            allocations.append(Allocation(as_open_charge(charge, -line['amount_cents']), -line['amount_cents'], line['part']))
+        elif line['part'] not in ('', ledger.STATEMENT):  # credit for the next bill, under the box it was typed in
+            allocations.append(Allocation(None, -line['amount_cents'], line['part']))
+        else:  # recorded before 2026-12, without naming its charges
+            mine = [ch for ch in open_charges if _line_may_pay(line, ch)]
+            allocations += allocations_by_month(spread(mine, -line['amount_cents']))
+    paid_for = list(dict.fromkeys(_paid_for_words(line, allocations) for line in lines))
     # The receipt's "Balance" is what is still owed for what this payment was for (water, dues ...), so it agrees
     # with "full / partial payment". Other kinds of charges have their own receipts.
     purposes = {line['applies_to'] for line in lines}
     still_owed = sum(ch.open_cents for ch in open_after if '' in purposes or ch.purpose in purposes)
-    return {'payment': payment, 'allocations': allocations,
-            'particulars': [(_charge_label(charge), cents) for charge, cents in allocations],
+    particulars = defaultdict(int)  # one line per charge, though a balance of several months is paid by several lines
+    for allocation in allocations:
+        particulars[_charge_label(allocation.charge)] += allocation.cents
+    return {'payment': payment, 'allocations': allocations, 'particulars': list(particulars.items()),
             'paid_for': '; '.join(paid_for), 'is_full': still_owed == 0, 'still_owed_cents': still_owed,
             'is_water': purposes == {'bill'},
             'balance_after_cents': sum(e['amount_cents'] for e in before + own)}
+
+
+@dataclass(frozen=True)
+class Allocation:
+    """Money on a receipt: the charge it paid (None = credit for later) and the office's column it belongs to."""
+    charge: object
+    cents: int
+    part: str
+
+
+def as_open_charge(entry, cents):
+    return ledger.OpenCharge(entry['id'], entry['kind'], ledger.charge_period(entry), entry['posted_on'], entry['memo'],
+                             entry['amount_cents'], cents, ledger.charge_purpose(entry))
+
+
+def _line_may_pay(line, charge):
+    if not line['applies_to']:
+        return True
+    return charge.purpose == line['applies_to'] or (line['part'] == ledger.STATEMENT and charge.kind == 'dues')
+
+
+def allocations_by_month(shares):
+    """Give [(open charge or None, centavos)] its columns; the newest water month among them counts as current."""
+    periods = [ch.period for ch, _ in shares if ch and ch.kind in ('water', 'system_loss')]
+    current = max(periods, default=ledger.month_after(max((ch.period for ch, _ in shares if ch), default='0001-01')))
+    return [Allocation(ch, cents, ledger.ADVANCE if ch is None else ledger.water_part(ch, current) if ch.purpose == 'bill' else '')
+            for ch, cents in shares]
 
 
 def spread(open_charges, amount_cents):
@@ -165,7 +210,7 @@ def short_label(charge):
     if charge is None:
         return 'Advance payment'
     if charge.kind in SHORT_KIND and charge.period:
-        return f'{SHORT_KIND[charge.kind]} {statements.short_month(charge.period)}'
+        return f'{SHORT_KIND[charge.kind]} {statements.charge_month(charge)}'
     if charge.kind == 'opening':
         return 'Old Accounts'  # the unpaid balance carried over from the Excel statements
     memo = statements.EXCEL_TRACE.sub('', charge.memo or '').removeprefix('Miscellaneous:').strip()
@@ -177,44 +222,57 @@ def _paid_for_words(line, allocations):
     if purpose in ('dues', 'misc'):
         return line['memo'].split(' · ', 1)[-1]
     if purpose == 'bill':
-        periods = [ch.period for ch, _ in allocations if ch and ch.kind == 'water' and ch.period]
-        return f'Water bill {statements.period_span(max(periods))}' if periods else 'Water bill, old balance'
+        periods = water_months(allocations)
+        return f"Water bill {', '.join(statements.period_span(p) for p in periods)}" if periods else 'Water bill, old balance'
     return PURPOSE_WORDS[purpose].capitalize()
+
+
+def water_months(allocations):
+    """The water months a receipt pays, oldest first (a system loss or an old fee alone names no water month)."""
+    return sorted({a.charge.period for a in allocations if a.charge and a.part in ('current', 'previous', 'old')
+                   and (a.charge.kind == 'water' or (a.charge.kind == 'opening' and _WATER_WORDS.search(a.charge.memo or '')))})
 
 
 # --- what lands in the particulars box ----------------------------------------------------------------------
 
 def particular_rows(allocations):
     """[(row key, label to print or '', cents)] for the Official Receipt's particulars box, plus the total row."""
-    return _water_receipt_rows(allocations) + [('total', '', sum(cents for charge, cents in allocations))]
-
-
-def _water_receipt_rows(allocations):
-    """Fill the Water Management form's printed rows: this month's water on Water Bill, earlier months on Previous
-    Bill, Excel balances on Old Accounts; system loss, dues and fees go on the blank row, as the office does."""
-    water_periods = [ch.period for ch, _ in allocations if ch and ch.kind in ('water', 'system_loss') and ch.period]
-    current = max(water_periods, default='')
     fixed, extras = defaultdict(int), defaultdict(int)
-    for charge, cents in allocations:
-        if charge is None:
-            extras['Advance'] += cents
-        elif charge.kind == 'water':
-            fixed['water' if charge.period == current else 'previous'] += cents
-        elif charge.kind == 'system_loss':
-            if charge.period == current:
-                extras['Sys Loss'] += cents
-            else:
-                fixed['previous'] += cents
-        elif charge.kind == 'opening':
-            fixed['old'] += cents
-        elif charge.kind == 'penalty':
-            fixed['penalty'] += cents
+    for allocation in allocations:
+        charge = allocation.charge
+        is_water = charge is None or (charge.kind != 'dues' and charge.purpose == 'bill')
+        if is_water and allocation.part in _PART_ROWS:
+            fixed[_PART_ROWS[allocation.part]] += allocation.cents
+        elif allocation.part == 'system_loss':
+            extras[LOSSES_LABEL] += allocation.cents
+        elif charge is None:
+            extras[ADVANCE_LABEL] += allocation.cents
         else:
-            extras[short_label(charge)] += cents
+            extras[short_label(charge)] += allocation.cents
     rows = [(key, '', fixed[key]) for key, _, _ in _OR_ROWS if fixed.get(key)]
     if extras:  # one blank row on the form: several extras share it
         rows.append(('extra', ' + '.join(extras), sum(extras.values())))
-    return rows
+    return rows + [('total', '', sum(a.cents for a in allocations))]
+
+
+def office_period_words(allocations):
+    """The months on the receipt's "as payment for" line, as the office types them: 'OCTOBER 12 - NOVEMBER 11, 2026' for
+    one month, 'SEP 12 - OCT 11/ OCT 12 - NOV 11, 2026' for a few, and first to last for many."""
+    months = water_months(allocations)
+    if not months:
+        return ''
+    if len(months) == 1:
+        start, end = statements.period_days(months[0])
+        return f'{start:%B} {start.day} - {end:%B} {end.day}, {end.year}'.upper()
+    days = [statements.period_days(month) for month in months]
+    if len(days) > MAX_MONTHS_SPELLED:
+        return f'{days[0][0]:%b} {days[0][0].day}, {days[0][0].year} - {days[-1][1]:%b} {days[-1][1].day}, {days[-1][1].year}'.upper()
+    spans = [f'{start:%b} {start.day} - {end:%b} {end.day}' for start, end in days]
+    # The year is written once, at the end, unless the months are of different years.
+    years = [end.year for _, end in days]
+    words = [span + (f', {year}' if index == len(spans) - 1 or year != years[index + 1] else '')
+             for index, (span, year) in enumerate(zip(spans, years))]
+    return '/ '.join(words).upper()
 
 
 # --- printing ---------------------------------------------------------------------------------------------
@@ -242,6 +300,8 @@ def layout_css(form_key, values):
     width, height = f"{values['width']:g}", f"{values['height']:g}"
     out = [f'@page {{ size: {width}mm {height}mm; margin: 0; }}',
            f'.rp-page {{ width: {width}mm; height: {height}mm; }}',
+           # On screen only the part the receipt paper covers is drawn; the rest of the printed page is blank.
+           f'@media screen {{ .rp-page {{ height: {min(values["height"], form.sheet_height):g}mm; }} }}',
            f".rp-content {{ transform: translate({values['offset_x']:g}mm, {values['offset_y']:g}mm) "
            f"scale({values['scale_x'] / 100:g}, {values['scale_y'] / 100:g}); }}"]
     for key, box in form.fields.items():
@@ -252,11 +312,10 @@ def layout_css(form_key, values):
     label_left, label_width = form.label_column
     amount_left, amount_width = form.amount_column
     for key, _, top in form.rows:
-        middle = top + form.row_height / 2 - 2.2
         # Labels fill the row's height and wrap to a second, smaller line instead of being cut off.
-        out.append(f'.rp-row-{key} {{ left: {label_left}mm; top: {top + 0.4:.1f}mm; width: {label_width}mm; '
+        out.append(f'.rp-row-{key} {{ left: {label_left}mm; top: {top - 0.8:.1f}mm; width: {label_width}mm; '
                    f'height: {form.row_height - 0.8:.1f}mm; }}')
-        out.append(f'.rp-amt-{key} {{ left: {amount_left}mm; top: {middle:.1f}mm; width: {amount_width}mm; text-align: right; }}')
+        out.append(f'.rp-amt-{key} {{ left: {amount_left}mm; top: {top}mm; width: {amount_width}mm; text-align: right; }}')
     for index, guide in enumerate(form.guides):
         kind, x, y, *rest = guide
         if kind == 'text':
@@ -266,8 +325,8 @@ def layout_css(form_key, values):
         else:
             out.append(f'.rp-g{index} {{ left: {x}mm; top: {y}mm; width: {rest[0]}mm; height: {rest[1]}mm; }}')
     for key, label, top in form.rows:  # the printed row labels and row rules, for the preview
-        out.append(f'.rp-gl-{key} {{ left: {label_left}mm; top: {top + form.row_height / 2 - 2:.1f}mm; }}')
-        out.append(f'.rp-gr-{key} {{ left: {label_left - 0.6}mm; top: {top}mm; width: {amount_left + amount_width - label_left + 1}mm; }}')
+        out.append(f'.rp-gl-{key} {{ left: {label_left - 0.6:.1f}mm; top: {top + 0.6:.1f}mm; }}')
+        out.append(f'.rp-gr-{key} {{ left: {label_left - 1.8:.1f}mm; top: {top - 1.6:.1f}mm; width: {amount_left + amount_width - label_left + 3.6:.1f}mm; }}')
     return '\n'.join(out) + '\n'
 
 
@@ -277,19 +336,16 @@ def render_official(model, *, signature_url=''):
     payment = model['payment']
     form = FORMS['OR']
     amount = payment['amount_cents']
-    method = payment['method']
     details = {
-        'date': date.fromisoformat(payment['paid_on']).strftime('%m-%d-%Y'),  # as typed on the office's receipts
+        # Every detail is worded as the office types it on this receipt: short date, the phase instead of the address.
+        'date': date.fromisoformat(payment['paid_on']).strftime('%m-%d-%y'),
         'name': payment['name'].upper(),
-        'address': payment['address'].upper(),
-        'words': pesos_in_words(amount).upper(),
+        'address': '' if payment['is_hidden'] else f"PHASE {payment['phase']}".upper(),
+        'words': pesos_in_words(amount).upper() + ' ONLY.',
         'figure': _figure(amount),
-        'paid_for': model['paid_for'],
-        'cash': 'X' if method == 'cash' else '',
-        'check': 'X' if method == 'check' else '',
-        'check_note': '' if method in ('cash', 'check') else METHOD_LABELS[method].upper(),
+        'paid_for': office_period_words(model['allocations']) or ('' if model['is_water'] else model['paid_for'].upper()),
     }
-    texts = ''.join(f'<span class="rp-f rp-{key}">{e(value)}</span>' for key, value in details.items() if value)
+    texts = ''.join(f'<span class="rp-f rp-{key}{_squeeze(value)}">{e(value)}</span>' for key, value in details.items() if value)
     if signature_url:
         texts += f'<img class="rp-f rp-signature rp-sign-img" src="{e(signature_url)}" alt="Signature">'
     for key, label, cents in particular_rows(model['allocations']):
@@ -304,6 +360,11 @@ def render_official(model, *, signature_url=''):
                   f'<div class="rp-content">{guides}{texts}</div></div></div>')
 
 
+def _squeeze(text):
+    """Long text prints smaller, so the end of a long amount in words or a list of months is never cut off."""
+    return ' rp-longest' if len(text) > LONGEST_LINE else ' rp-long' if len(text) > LONG_LINE else ''
+
+
 def _guide(index, guide):
     kind = guide[0]
     if kind == 'text':
@@ -314,14 +375,17 @@ def _guide(index, guide):
 def sample_model():
     """Invented details for the calibration test print: long enough to fill every blank."""
     payment = {'receipt_type': 'OR', 'receipt_no': 'TEST', 'name': 'Sample, Juan D.', 'address': 'Lot 1 Block 2 Sample Street',
-               'paid_on': '2026-11-24', 'amount_cents': 123456, 'method': 'cash', 'status': 'posted', 'created_by': None,
-               'has_signature': 0}
-    water = ledger.OpenCharge('w', 'water', '2026-11', '2026-11-22', '', 91072, 91072)
+               'phase': '1D', 'is_hidden': 0, 'paid_on': '2026-11-24', 'amount_cents': 123456, 'method': 'cash', 'status': 'posted',
+               'created_by': None, 'has_signature': 0}
+    water = ledger.OpenCharge('w', 'water', '2026-11', '2026-11-22', '', 81072, 81072)
     loss = ledger.OpenCharge('l', 'system_loss', '2026-11', '2026-11-22', 'System loss', 21232, 21232)
     old = ledger.OpenCharge('o', 'opening', '2026-10', '2026-10-01', 'PREV. BILL', 11152, 11152)
-    return {'payment': payment, 'allocations': [(water, 91072), (loss, 21232), (old, 11152)],
-            'paid_for': f"Water bill {statements.period_span('2026-11')}", 'is_full': True, 'still_owed_cents': 0, 'balance_after_cents': 0,
-            'is_water': True}
+    older = ledger.OpenCharge('r', 'opening', '2026-09', '2026-10-01', 'PREV. BILL', 5000, 5000)
+    late = ledger.OpenCharge('p', 'penalty', '2026-10', '2026-10-28', '', 5000, 5000)
+    allocations = [Allocation(water, 81072, 'current'), Allocation(old, 11152, 'previous'), Allocation(older, 5000, 'old'),
+                   Allocation(late, 5000, 'penalty'), Allocation(loss, 21232, 'system_loss')]
+    return {'payment': payment, 'allocations': allocations, 'paid_for': f"Water bill {statements.period_span('2026-11')}",
+            'is_full': True, 'still_owed_cents': 0, 'balance_after_cents': 0, 'is_water': True}
 
 
 # --- the Acknowledgement Receipt (our own layout, plain paper) -----------------------------------------------
@@ -337,8 +401,8 @@ def _acknowledgement_copy(model, settings, copy_label, signature_url):
     payment = model['payment']
     amount = payment['amount_cents']
     merged = defaultdict(int)  # two lines with the same words (e.g. two old balances) are one line on paper
-    for charge, cents in model['allocations']:
-        merged[short_label(charge)] += cents
+    for allocation in model['allocations']:
+        merged[short_label(allocation.charge)] += allocation.cents
     rows = ''.join(f'<tr><td>{e(label)}</td><td class="num">{_figure(cents)}</td></tr>' for label, cents in merged.items())
     unit = WATER_OFFICE if model['is_water'] else 'Homeowners Association'
     voided = ('<p class="soa-draft">VOIDED. This payment was cancelled; this is not a valid receipt.</p>'

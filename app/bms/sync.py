@@ -54,7 +54,7 @@ REFERENCES = {
     'readings': {'account_id': 'accounts', 'meter_id': 'meters'},
     'bills': {'account_id': 'accounts', 'reading_id': 'readings', 'rate_plan_id': 'rate_plans'},
     'ledger_entries': {'account_id': 'accounts', 'bill_id': 'bills', 'payment_id': 'payments',
-                       'reverses_id': 'ledger_entries'},
+                       'reverses_id': 'ledger_entries', 'pays_id': 'ledger_entries'},
     'payments': {'account_id': 'accounts'},
     'history_notes': {'account_id': 'accounts'},
 }
@@ -419,9 +419,10 @@ def _ledger_twin(c, row_id, v, aliased):
     if v.get('reverses_id'):  # UNIQUE in the schema: an entry is reversed at most once
         return c.one('SELECT * FROM ledger_entries WHERE reverses_id = ? AND id <> ?', (v['reverses_id'], row_id))
     if v.get('kind') == 'payment' and 'payment_id' in aliased:
-        # One payment can have a line per purpose (bill, dues, misc): the twin is the line for the same purpose.
-        return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'payment' AND applies_to = ? AND id <> ?",
-                     (v['payment_id'], v.get('applies_to', ''), row_id))
+        # One payment has a line per charge it pays: the twin is the line for the same purpose, part and charge.
+        return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'payment' AND applies_to = ? AND part = ? "
+                     "AND COALESCE(pays_id, '') = ? AND id <> ?",
+                     (v['payment_id'], v.get('applies_to', ''), v.get('part', ''), v.get('pays_id') or '', row_id))
     if v.get('kind') == 'dues' and v.get('payment_id') and 'payment_id' in aliased:  # dues months charged at the cashier
         return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'dues' AND period = ? AND id <> ?",
                      (v['payment_id'], v.get('period'), row_id))

@@ -945,6 +945,14 @@ def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=N
     return bill
 
 
+def dues_paid_ahead(c, period):
+    """Accounts whose dues of this month the cashier already charged and collected (dues paid ahead): their statement
+    must not charge the same month again."""
+    return {row['account_id'] for row in c.all(
+        "SELECT l.account_id FROM ledger_entries l WHERE l.kind = 'dues' AND l.period = ? AND l.payment_id IS NOT NULL "
+        'AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', (period,))}
+
+
 @route('POST', '/cycle/bills/make', roles=EDIT_ROLES)
 def make_drafts(req, c):
     period = req.period('period')
@@ -979,9 +987,11 @@ def make_drafts(req, c):
     meters = load_reading_context(c, [r['account_id'] for r in readings], period)['meters']
     due_on = statements.day_in(period, settings['due_day']).isoformat()
     now = db.now()
+    paid_ahead = dues_paid_ahead(c, period) if dues_months else set()
     for reading in readings:
         meter = meters.get(reading['account_id'])
-        values = bill_values({'category': reading['category']}, reading, plan, settings, dues_months=dues_months, other_lines=[],
+        values = bill_values({'category': reading['category']}, reading, plan, settings,
+                             dues_months=0 if reading['account_id'] in paid_ahead else dues_months, other_lines=[],
                              prior_cents=balances.get(reading['account_id'], 0), meter_no=meter['meter_no'] if meter else '',
                              bulk=bulk)
         bill_id = db.new_id()
@@ -1116,9 +1126,16 @@ def issue_bills(req, c):
     # The type was changed after the draft was made, so its amounts are at the other rate: work them out again and let
     # somebody look before they are issued.
     stale = [b for b in drafts if b not in unchecked and json.loads(b['detail'])['category'] != types[b['account_id']]['category']]
-    drafts = [b for b in drafts if b not in unchecked and b not in stale]
+    # The month's dues were paid at the cashier after the draft was made (a draft of several months is the office's own
+    # catch-up and is left as it is).
+    paid_ahead = dues_paid_ahead(c, period)
+    dues_paid = [b for b in drafts if b not in unchecked and b not in stale and b['account_id'] in paid_ahead
+                 and json.loads(b['detail'])['dues_months'] == 1]
+    drafts = [b for b in drafts if b not in unchecked and b not in stale and b not in dues_paid]
     for bill in stale:
         refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
+    for bill in dues_paid:
+        refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c), dues_months=0)
     held = []
     if req.user['role'] != 'admin':
         held = [b for b in drafts if json.loads(b['detail']).get('flag') == ADMIN_ONLY_FLAG]
@@ -1138,7 +1155,9 @@ def issue_bills(req, c):
         message += f' {len(unchecked)} not issued: the type of the homeowner is not checked yet.'
     if stale:
         message += f' {len(stale)} not issued: the type was changed, so the amounts were worked out again. Check them, then issue.'
-    if held or unchecked or stale:
+    if dues_paid:
+        message += f' {len(dues_paid)} not issued: the dues were paid at the cashier meanwhile, so they were taken off. Check them, then issue.'
+    if held or unchecked or stale or dues_paid:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))
 

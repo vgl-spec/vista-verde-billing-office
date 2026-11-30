@@ -888,6 +888,12 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 input[type="file"] { padding: 0.55rem 0.75rem; }
 input:disabled, select:disabled, textarea:disabled { opacity: 0.65; }
 
+/* Cashier: the boxes of a water receipt side by side, and their total. */
+.form[data-sum] { max-width: 52rem; }
+.pay-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 1rem; align-items: start; }
+.pay-parts[hidden] { display: none; }
+.pay-total { margin: 0; font-size: 1.15rem; font-weight: 700; }
+
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1rem; margin-top: 0.5rem; }
 
 /* In-page confirmation panel (app.js builds it; there is no window.confirm anywhere). */
@@ -1158,6 +1164,17 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   .rc-signature { margin-top: 14mm; }
 }
 
+/* Daily collection report: one landscape page per fund, the split columns, the cash and the pieces for the bank. */
+.dc-sheet { max-width: 297mm; }
+.dc-head { margin-bottom: 0.75rem; }
+.dc-head h1 { margin: 0.15rem 0; font-size: 1.2rem; }
+.dc-table { font-size: 0.8rem; }
+.dc-total td { font-weight: 700; border-top: 2px solid var(--ink); }
+.dc-foot { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 1.5rem; align-items: start; margin-top: 1rem; }
+.dc-line { margin: 0 0 1rem; padding-top: 1.75rem; border-bottom: 1px solid var(--ink); }
+@media print { .dc-sheet { max-width: none; } .dc-foot { break-inside: avoid; } .dc-table { font-size: 8.5pt; } }
+@media (max-width: 767px) { .dc-foot { grid-template-columns: 1fr; } }
+
 /* Receipt details printed onto the office's pre-printed OR / AR. Positions (mm) and the page size come from the
    generated /receipts/<form>/layout.css; this file only says how a detail looks. On screen the form's own lines
    and labels are drawn in gray (.rp-g) so staff see where each detail lands; they never print, except on the
@@ -1166,9 +1183,13 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rp-page { position: relative; margin: 0 auto; overflow: hidden; background: var(--paper); color: var(--paper-ink);
            box-shadow: var(--pop-shadow); }
 .rp-content { position: absolute; inset: 0; transform-origin: 0 0; }
-.rp-f { position: absolute; overflow: hidden; font-family: "Courier New", Courier, monospace; font-size: 10pt; font-weight: 700;
+/* Type as on the office's own receipt pages: Times New Roman, the name and the total in bold. */
+.rp-f { position: absolute; overflow: hidden; font-family: "Times New Roman", Times, serif; font-size: 11pt;
         line-height: 1.2; white-space: nowrap; color: var(--paper-ink); }
-.rp-label { display: flex; align-items: center; font-size: 8pt; line-height: 1.05; white-space: normal; }
+.rp-name, .rp-figure { font-weight: 700; }
+.rp-long { font-size: 9.5pt; }
+.rp-longest { font-size: 8pt; }
+.rp-label { display: flex; align-items: center; font-size: 9pt; font-weight: 700; line-height: 1.05; white-space: normal; }
 .rp-sign-img { height: 12mm; object-fit: contain; object-position: center bottom; }
 .rp-g { position: absolute; color: var(--paper-guide); font-family: Arial, sans-serif; font-size: 7.5pt; line-height: 1.2; white-space: nowrap; }
 .rp-gline { height: 0; border-bottom: 1px solid var(--paper-rule); }

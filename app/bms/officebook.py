@@ -51,7 +51,7 @@ def _layout_of(phase):
 
 def _homeowners(c, phase, period):
     """Everything the sheets show about each homeowner of the phase, in account order. Seven queries, whatever the size."""
-    in_phase = 'SELECT id FROM accounts WHERE phase_id = ?'
+    in_phase = 'SELECT id FROM accounts WHERE phase_id = ? AND is_hidden = 0'
     of_phase = (phase['id'],)
     readings = {r['account_id']: r for r in c.all(
         f'SELECT * FROM readings r WHERE r.period = ? AND {billing.READ} AND r.account_id IN ({in_phase})', (period, *of_phase))}
@@ -71,7 +71,7 @@ def _homeowners(c, phase, period):
                      (f'{period}-01', f'{statements.add_months(period, 1)}-01', *of_phase)):
         paid[row['account_id']].append(row)
     accounts = c.all('SELECT id, account_no, name, address, category, type_check, status, former_owner, water_source FROM accounts '
-                     'WHERE phase_id = ? ORDER BY account_no', of_phase)
+                     'WHERE phase_id = ? AND is_hidden = 0 ORDER BY account_no', of_phase)
     homeowners = [{
         **account, 'meter_no': meters.get(account['id'], ''), 'reading': readings.get(account['id']),
         'previous_on': (before.get(account['id']) or {'read_on': None})['read_on'], 'model': models.get(account['id']),
@@ -310,7 +310,7 @@ def _payment_sheet(c, phase, period):
             [Cell(words, 'table_head') for words in ('DATE', 'RECEIPT', 'NUMBER', 'ACCOUNT NO', 'NAME', 'AMOUNT', 'PAID BY', 'STATUS')]]
     payments = c.all(
         'SELECT p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.status, a.account_no, a.name FROM payments p '
-        'JOIN accounts a ON a.id = p.account_id WHERE a.phase_id = ? AND p.paid_on >= ? AND p.paid_on < ? ORDER BY p.paid_on, p.receipt_no',
+        'JOIN accounts a ON a.id = p.account_id WHERE a.phase_id = ? AND a.is_hidden = 0 AND p.paid_on >= ? AND p.paid_on < ? ORDER BY p.paid_on, p.receipt_no',
         (phase['id'], f'{period}-01', f'{statements.add_months(period, 1)}-01'))
     rows += [[_day(p['paid_on']), p['receipt_type'], p['receipt_no'], p['account_no'], p['name'], _pesos(p['amount_cents']),
               p['method'].upper(), '' if p['status'] == 'posted' else 'VOIDED'] for p in payments]
