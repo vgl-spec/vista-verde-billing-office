@@ -75,14 +75,16 @@ PENALTY_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-00000000be11')
 
 @route('GET', '/cycle', roles=PRINT_ROLES)
 def cycle_home(req):
+    from . import missing  # it builds on this module
     with db.connect() as c:
         period = billing.current_period(c)
         counts = _cycle_counts(c, period)
+        gaps = missing.count_to_look_at(c) if req.user['role'] in READ_ROLES else 0
     current = home.current_step(counts)
-    missing = counts['accounts'] - counts['readings']
+    to_go = counts['accounts'] - counts['readings']
     items = [
         ('Print reading sheets', f"{counts['accounts']:,} homeowners, one sheet per phase", '/cycle/routes'),
-        ('Enter readings', f"{counts['readings']:,} of {counts['accounts']:,} entered" + (f', {missing:,} to go' if missing > 0 else '')
+        ('Enter readings', f"{counts['readings']:,} of {counts['accounts']:,} entered" + (f', {to_go:,} to go' if to_go > 0 else '')
          + (f", {counts['flagged']:,} to double-check" if counts['flagged'] else ''), '/cycle/readings'),
         ('Make, check and issue bills', f"{counts['bills']:,} made, {counts['drafts']:,} still drafts, {counts['issued']:,} issued", '/cycle/bills'),
         ('Record payments', 'Open the cashier screen', '/payments/cashier'),
@@ -91,6 +93,7 @@ def cycle_home(req):
               'state': 'done' if n < current else 'current' if n == current else 'todo'}
              for n, (t, s, h) in enumerate(items, start=1)]
     others = ui.join([
+        ui.button_link('/cycle/missing-readings', f'Missing readings ({gaps:,})', kind='secondary') if req.user['role'] in READ_ROLES else '',
         ui.button_link('/cycle/bills/print?' + urlencode({'period': period}), 'Print issued statements', kind='secondary'),
         ui.button_link('/cycle/penalties', 'Add late-payment penalties', kind='secondary'),
     ])
@@ -244,6 +247,8 @@ def sync_readings_alert(c, period):
     missing = c.scalar(
         "SELECT COUNT(*) FROM accounts a WHERE a.status = 'active' AND NOT EXISTS "
         f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ})', (period,))
+    if missing and period < billing.current_period(c):
+        return  # an older month (a reading of it was taken back): the Missing readings page lists those
     if missing:
         alerts.raise_alert(c, 'readings_missing', period,
                            f'{missing:,} homeowners still need a meter reading for {statements.month_label(period)}.',
@@ -353,7 +358,7 @@ def readings_grid(req):
             f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ}) GROUP BY a.phase_id', (period,))}
     keep.update(sort.params)
     back = '/cycle/readings?' + urlencode({**keep, 'page': page})
-    rows = [_grid_row(a, ctx, back) for a in accounts]
+    rows = [_grid_row(a, ctx, back, period) for a in accounts]
     # The meter number sits under the account number: one column fewer keeps the grid and its actions on a laptop screen.
     grid = ui.table(['Account / meter', 'Name', 'Previous', 'Present reading', 'Used (m³)', 'Status', 'Actions'], rows,
                     empty='No homeowner matches these filters.' if keep else 'No active homeowners yet.',
@@ -386,7 +391,7 @@ def readings_grid(req):
                     live=('readings', 'bills', 'meters', 'accounts'))
 
 
-def _grid_row(account, ctx, back):
+def _grid_row(account, ctx, back, period):
     account_id = account['id']
     previous = previous_reading(ctx, account_id)
     current = ctx['current'].get(account_id)
@@ -401,6 +406,11 @@ def _grid_row(account, ctx, back):
                                f'aria-label="Previous reading {name_attr}" data-prev-input{lock_attr}>')
     else:
         previous_cell = previous
+        last = ctx['last'].get(account_id)
+        if not current and last and last['period'] < statements.add_months(period, -1):
+            # Its last reading is older than last month: this reading would charge every month since then.
+            previous_cell = ui.raw(f'{e(previous)}<span class="grid-sub">of {e(statements.short_month(last["period"]))}<br>'
+                                   f'<a href="/accounts/{e(account_id)}/readings">Fill in</a></span>')
     # The saved reading's version and value travel with the row: saving over a reading someone else changed
     # meanwhile becomes a choice (save_readings), never a silent overwrite.
     present_cell = ui.raw(

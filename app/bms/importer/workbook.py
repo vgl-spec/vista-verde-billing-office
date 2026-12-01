@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import combinations
 
 from .. import UserError
+from ..money import format_reading, parse_reading
 
 MAX_SHEETS_LISTED = 12  # sheet names shown when a workbook's layout is unknown
 MRPH_MAX_ROW = 2000
@@ -145,31 +146,53 @@ def parse(data, dues_cents):
     """Parse workbook bytes into a list: one Workbook per phase in the file (the 1C file also holds
     Phase 3). `dues_cents` (one month of dues) splits extra dues months into the opening balance.
     Raises UserError with a plain message for anything unreadable."""
+    formulas = _open(data, data_only=False)
+    values = _open(data, data_only=True)
+    try:
+        names = _visible_sheets(formulas)
+        return [_parse_phase(*found, names, formulas, values, dues_cents) for found in _meter_sheets(values, names)]
+    finally:
+        formulas.close()
+        values.close()
+
+
+def parse_readings(data):
+    """Only the meter readings of the workbook: [(phase, period, rows)]. Skips the statements, which take most of the time."""
+    values = _open(data, data_only=True)
+    try:
+        return [(layout.phase, period, rows) for layout, rows, _, period in _meter_sheets(values, _visible_sheets(values))]
+    finally:
+        values.close()
+
+
+def _open(data, *, data_only):
     try:
         import openpyxl
     except ImportError:
         raise UserError('Reading Excel files needs the openpyxl package: pip install -r requirements-lan.txt') from None
     try:
-        formulas = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)
-        values = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        return openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=data_only)
     except Exception:  # noqa: BLE001 - openpyxl raises many types for a bad file; all mean the same to staff
         raise UserError('That file could not be opened as an Excel workbook (.xlsx).') from None
-    try:
-        # A hidden sheet is an old copy (the 1A file hides old 1E sheets, and the reverse): never read it.
-        names = {name.strip().upper(): name for name in formulas.sheetnames if formulas[name].sheet_state == 'visible'}
-        layouts = [layout for layout in LAYOUTS if layout.meter_sheet in names]
-        if not layouts:
-            raise UserError(_unknown_layout(formulas.sheetnames))
-        readings = [found for layout in layouts if (found := _read_meters(layout, values[names[layout.meter_sheet]]))]
-        if not readings:
-            raise UserError('No numbered homeowner rows were found in the meter reading sheet '
-                            + ' or '.join(f'"{layout.meter_sheet}"' for layout in layouts) + '.')
-        # A file made from another phase's file keeps that phase's old sheets (the 1F file holds an old 1C and Phase 3).
-        newest = max(period for _, _, _, period in readings)
-        return [_parse_phase(*found, names, formulas, values, dues_cents) for found in readings if found[3] == newest]
-    finally:
-        formulas.close()
-        values.close()
+
+
+def _visible_sheets(book):
+    """A hidden sheet is an old copy (the 1A file hides old 1E sheets, and the reverse): never read it."""
+    return {name.strip().upper(): name for name in book.sheetnames if book[name].sheet_state == 'visible'}
+
+
+def _meter_sheets(values, names):
+    """(layout, rows, skipped, period) of each phase whose meter reading sheet is of the file's month."""
+    layouts = [layout for layout in LAYOUTS if layout.meter_sheet in names]
+    if not layouts:
+        raise UserError(_unknown_layout(values.sheetnames))
+    readings = [found for layout in layouts if (found := _read_meters(layout, values[names[layout.meter_sheet]]))]
+    if not readings:
+        raise UserError('No numbered homeowner rows were found in the meter reading sheet '
+                        + ' or '.join(f'"{layout.meter_sheet}"' for layout in layouts) + '.')
+    # A file made from another phase's file keeps that phase's old sheets (the 1F file holds an old 1C and Phase 3).
+    newest = max(period for _, _, _, period in readings)
+    return [found for found in readings if found[3] == newest]
 
 
 def _unknown_layout(sheetnames):
@@ -284,6 +307,11 @@ def parse_day(value):
 
 
 def _reading(value):
+    if isinstance(value, str):  # Excel can hold a number as text: one such cell had cost a homeowner two months
+        try:
+            return format_reading(parse_reading(value.strip().replace(',', '')))
+        except UserError:
+            return ''
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         return ''
     return f'{Decimal(str(value)).normalize():f}'

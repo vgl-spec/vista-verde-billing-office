@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
 
 READ_ROLES = ('admin', 'staff', 'cashier')
@@ -297,6 +297,7 @@ def account_detail(req):
         readings = c.all(
             'SELECT period, previous, present, flag FROM readings WHERE account_id = ? ORDER BY period DESC LIMIT ?',
             (account_id, READING_ROWS_SHOWN))
+        newest_month = statements.add_months(billing.current_period(c), -1)
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
@@ -325,9 +326,9 @@ def account_detail(req):
             [[ui.copyable(m['meter_no']), statements.long_date(m['installed_on']) or '—', statements.long_date(m['removed_on']) or '—', m['start_reading'] or '—'] for m in meters],
             empty='No meter on file.')),
         ui.section('Meter readings', ui.table(
-            ['Month', 'Previous', 'Present', 'Used (m³)', 'Flag'],
-            [[_month_label(r['period']), r['previous'], r['present'], _used(r['previous'], r['present']), r['flag'] or '—'] for r in readings],
-            empty='No readings entered yet.', numeric_cols=(1, 2, 3))),
+            ['Month', 'Previous', 'Present', 'Used (m³)', 'Flag'], _reading_rows(readings, newest_month),
+            empty='No readings entered yet.', numeric_cols=(1, 2, 3))
+            + (ui.button_link(f'/accounts/{account_id}/readings', 'Fill in or correct months', kind='secondary') if can_edit else '')),
         ui.section('Notes from the old records', ui.table(
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
@@ -335,6 +336,18 @@ def account_detail(req):
         _archive_section(req, account, balance) if can_edit else '',
     ])
     return req.page(account['name'], body, active='accounts')
+
+
+def _reading_rows(readings, newest_month):
+    """The homeowner's months newest first, with a line for every month in between or after that has no reading."""
+    by_month = {r['period']: r for r in readings}
+    rows, month = [], max([newest_month, *by_month])
+    while by_month and month >= min(by_month) and len(rows) < READING_ROWS_SHOWN:
+        r = by_month.get(month)
+        rows.append([_month_label(month), r['previous'], r['present'], _used(r['previous'], r['present']), r['flag'] or '—'] if r
+                    else [_month_label(month), '', '', '', ui.pill('No reading', 'warn')])
+        month = statements.add_months(month, -1)
+    return rows
 
 
 def office_notes(account):

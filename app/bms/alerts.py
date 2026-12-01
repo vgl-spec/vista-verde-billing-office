@@ -9,11 +9,19 @@ KINDS = frozenset({
 SEVERITIES = ('info', 'warn', 'urgent')
 
 
+# Raised again by just opening a report: marked as done, they stay done until the numbers in them change.
+STAYS_DONE = ('overdue', 'disconnect_candidate')
+STATES = {'all': '', 'open': ' WHERE a.resolved_at IS NULL', 'done': ' WHERE a.resolved_at IS NOT NULL'}
+
+
 def raise_alert(c, kind, key, title, link, severity='warn'):
     if kind not in KINDS:
         raise ValueError(f'Unknown alert kind: {kind!r}')
     if severity not in SEVERITIES:
         raise ValueError(f'Unknown alert severity: {severity!r}')
+    if kind in STAYS_DONE and c.scalar('SELECT 1 FROM alerts WHERE kind = ? AND key = ? AND title = ? AND resolved_by IS NOT NULL',
+                                       (kind, str(key), title)):
+        return
     c.execute(
         'INSERT INTO alerts (id, kind, key, title, link, severity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) '
         'ON CONFLICT (kind, key) DO UPDATE SET title = excluded.title, link = excluded.link, '
@@ -56,12 +64,22 @@ def resolve_alert(c, kind, key, user):
     return affected == 1
 
 
-def open_alerts(c, limit=200):
+def reopen(c, alert_id):
+    """Put an alert marked as done back among the open ones. Returns True if it was done."""
+    return c.execute('UPDATE alerts SET resolved_at = NULL, resolved_by = NULL WHERE id = ? AND resolved_at IS NOT NULL',
+                     (alert_id,)).rowcount == 1
+
+
+def listed(c, state, limit, offset=0):
+    """Open alerts first (most severe first), then the done ones, newest first. Nothing leaves the list."""
     return c.all(
-        "SELECT * FROM alerts WHERE resolved_at IS NULL "
-        "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, created_at DESC LIMIT ?",
-        (limit,),
-    )
+        'SELECT a.*, u.display_name AS resolved_by_name FROM alerts a LEFT JOIN users u ON u.id = a.resolved_by' + STATES[state] +
+        " ORDER BY CASE WHEN a.resolved_at IS NOT NULL THEN 3 WHEN a.severity = 'urgent' THEN 0 WHEN a.severity = 'warn' THEN 1 ELSE 2 END, "
+        'COALESCE(a.resolved_at, a.created_at) DESC, a.id LIMIT ? OFFSET ?', (limit, offset))
+
+
+def count_all(c):
+    return c.scalar('SELECT COUNT(*) FROM alerts')
 
 
 def count_open(c):

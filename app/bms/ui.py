@@ -125,7 +125,8 @@ _NAV = (
         ("/accounts", "All homeowners", EVERYONE), ("/accounts/new", "Add a homeowner", OFFICE))),
     ("cycle", "/cycle", "Reading & SOA", EVERYONE, True, (
         ("/cycle", "Monthly steps", EVERYONE), ("/cycle/routes", "Reading sheets", OFFICE),
-        ("/cycle/readings", "Enter readings", OFFICE), ("/cycle/bills", "Bills and statements", OFFICE),
+        ("/cycle/readings", "Enter readings", OFFICE),
+        ("/cycle/missing-readings", "Missing readings", OFFICE), ("/cycle/bills", "Bills and statements", OFFICE),
         ("/cycle/penalties", "Penalties", OFFICE))),
     ("payments", "/payments/cashier", "Cashier", EVERYONE, True, (
         ("/payments/cashier", "Take a payment", EVERYONE), ("/payments", "Payments", EVERYONE),
@@ -714,6 +715,7 @@ def form(
     *,
     secondary: str = "",
     danger: bool = False,
+    quiet: bool = False,
     confirm: str = "",
     multipart: bool = False,
     attrs: str = "",
@@ -721,11 +723,12 @@ def form(
     """POST form with a CSRF token and a fresh idempotency `key` (one per render, so retries replay).
 
     `confirm` asks in-page before submitting (the submit button label becomes the confirm label).
+    `quiet` draws the submit button plainly, for an action nobody has to take.
     `secondary` is trusted markup shown beside the submit button, e.g. a Cancel link.
     `attrs` is trusted markup added to the <form> tag, e.g. a data- hook for app.js.
     """
     enctype = ' enctype="multipart/form-data"' if multipart else ""
-    kind = "danger" if danger else "primary"
+    kind = "danger" if danger else "secondary" if quiet else "primary"
     confirm_attr = f' data-confirm="{_text(confirm)}"' if confirm else ""
     return Safe(
         f'<form class="form" method="post" action="{_href(action)}"{enctype}{" " + attrs if attrs else ""}>'

@@ -27,6 +27,7 @@ USAGE_FLAGS = {'all': 'Everyone', 'flagged': 'Flagged this month', 'zero use': '
 # Aging filter: how overdue the oldest unpaid charge is -> first bucket index that must be owing.
 AGING_AGES = {'all': ('Any age', 0), '30': ('Over 30 days', 1), '60': ('Over 60 days', 2), '90': ('Over 90 days', 3)}
 MAX_LETTERS = 300
+ALERTS_PAGE_SIZE = 100
 REPORTS_CRUMB = ('Reports', '/reports')
 ALERT_GROUPS = {
     'readings_missing': 'Readings still needed', 'reading_flag': 'Readings to double-check', 'bills_draft': 'Bills waiting',
@@ -464,26 +465,54 @@ def usage_report(req):
 
 @route('GET', '/alerts', roles=ALL_ROLES)
 def alerts_page(req):
+    state = req.list_filter('show', tuple(alerts.STATES))
     with db.connect() as c:
-        rows = alerts.open_alerts(c)
+        waiting, every = alerts.count_open(c), alerts.count_all(c)
+        counts = {'all': every, 'open': waiting, 'done': every - waiting}
+        pages = max(1, math.ceil(counts[state] / ALERTS_PAGE_SIZE))
+        page_text = req.query.get('page', '')
+        page = min(max(int(page_text) if page_text.isascii() and page_text.isdigit() else 1, 1), pages)
+        rows = alerts.listed(c, state, ALERTS_PAGE_SIZE, (page - 1) * ALERTS_PAGE_SIZE)
     can_resolve = req.user['role'] in RESOLVE_ROLES
     grouped = defaultdict(list)
     for row in rows:
         grouped[row['kind']].append(row)
-    sections = []
-    for kind, label in ALERT_GROUPS.items():
-        if kind not in grouped:
-            continue
-        table_rows = []
-        for alert in grouped[kind]:
-            link = ui.button_link(alert['link'], 'Open', kind='secondary') if alert['link'] else ''
-            resolve = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done') if can_resolve else ''
-            severity = {'urgent': ui.pill('Urgent', 'danger'), 'warn': ui.pill('Check', 'warn'), 'info': ui.pill('Note', 'info')}[alert['severity']]
-            table_rows.append([severity, alert['title'], db.office_day(alert['created_at']), link, resolve])
-        sections.append(ui.section(label, ui.table(['', 'What', 'Since', '', ''], table_rows)))
-    body = ui.join([ui.heading('Alerts', f'{len(rows)} open. Each one links to the page where it can be fixed.', crumbs=[('Home', '/'), 'Alerts'])]
-                   + (sections or [ui.empty('Nothing needs attention right now.')]))
+    sections = [ui.section(label, ui.table(['', 'What', 'Since', '', ''], [_alert_row(req, alert, can_resolve) for alert in grouped[kind]]))
+                for kind, label in ALERT_GROUPS.items() if kind in grouped]
+    tabs = ui.tabs([{'label': f'{label} ({counts[key]:,})', 'href': '/alerts' if key == 'all' else f'/alerts?show={key}', 'current': key == state}
+                    for key, label in (('all', 'All'), ('open', 'Open'), ('done', 'Done'))])
+    nothing = ui.empty('No alert was marked as done yet.' if state == 'done' else 'Nothing needs attention right now.')
+    body = ui.join([
+        ui.heading('Alerts', f'{waiting:,} open. Each one links to the page where it can be fixed. Done alerts stay in the list.',
+                   crumbs=[('Home', '/'), 'Alerts']),
+        tabs, *(sections or [nothing]),
+        ui.pagination(page, pages, '/alerts' + ('' if state == 'all' else f'?show={state}'), total=counts[state], noun='alert'),
+    ])
     return req.page('Alerts', body)
+
+
+def _alert_row(req, alert, can_resolve):
+    link = ui.button_link(alert['link'], 'Open', kind='secondary') if alert['link'] else ''
+    since = db.office_day(alert['created_at'])
+    if alert['resolved_at']:
+        # What ended by itself (all readings entered, for example) is done without a name.
+        who = f"by {alert['resolved_by_name']}, " if alert['resolved_by_name'] else ''
+        what = ui.raw(f'{ui.esc(alert["title"])}<span class="grid-sub">Done {ui.esc(who)}{ui.esc(db.office_day(alert["resolved_at"]))}</span>')
+        action = ui.form(f"/alerts/{alert['id']}/reopen", req.user['csrf'], '', 'Not done yet', quiet=True) if can_resolve else ''
+        return [ui.pill('Done', 'neutral'), what, since, link, action]
+    severity = {'urgent': ui.pill('Urgent', 'danger'), 'warn': ui.pill('Check', 'warn'), 'info': ui.pill('Note', 'info')}[alert['severity']]
+    action = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done') if can_resolve else ''
+    return [severity, alert['title'], since, link, action]
+
+
+@route('POST', '/alerts/{id}/reopen', roles=RESOLVE_ROLES)
+def reopen_alert(req, c):
+    if c.scalar('SELECT 1 FROM alerts WHERE id = ?', (req.params['id'],)) is None:
+        raise NotFound('That alert was not found.')
+    if not alerts.reopen(c, req.params['id']):
+        return Redirect('/alerts', ('info', 'That alert is already open.'))
+    audit.log(c, req.user, 'alert.reopen', 'alert', req.params['id'], {'alert_state': 'done'}, {'alert_state': 'open'})
+    return Redirect('/alerts', ('success', 'The alert is open again.'))
 
 
 @route('POST', '/alerts/{id}/resolve', roles=RESOLVE_ROLES)
@@ -494,7 +523,7 @@ def resolve_alert(req, c):
     if not alerts.resolve_alert(c, alert['kind'], alert['key'], req.user):
         return Redirect('/alerts', ('info', 'That alert was already marked as done.'))
     audit.log(c, req.user, 'alert.resolve', 'alert', req.params['id'], {'alert_state': 'open'}, {'alert_state': 'done'})
-    return Redirect('/alerts', ('success', 'Alert marked as done.'))
+    return Redirect('/alerts', ('success', 'Alert marked as done. It stays in the list.'))
 
 
 # --- exports -------------------------------------------------------------------------------------------------
