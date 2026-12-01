@@ -2,4 +2,6 @@
    dialog from the document's own @page rule; a rule attached to a named page (page: soa-sheet) laid the
    sheet out landscape but left the dialog on the printer's default paper (Legal on the office Epson).
    Route sheets and letters do not load this file, so they stay A4 portrait. */
-@page { size: A4 landscape; margin: 7mm; }
+/* Sides of 16 mm: many printers (Windows' own Epson driver among them) cannot print the last 14 mm of a sheet, and in
+   landscape that strip is the left edge of the page, where it cut off the first letters of every line. */
+@page { size: A4 landscape; margin: 7mm 16mm; }

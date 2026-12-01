@@ -291,7 +291,15 @@ def calibration(c, form_key):
     stored = c.scalar('SELECT value FROM settings WHERE key = ?', (f'receipt_form_{form_key}',))
     values = {'width': form.paper[0], 'height': form.paper[1], 'offset_x': 0, 'offset_y': 0, 'scale_x': 100, 'scale_y': 100}
     values.update(json.loads(stored) if stored else {})
+    if lies_on_its_side(values):  # saved by an older version, or typed the wrong way round
+        values['width'], values['height'] = form.paper
     return values
+
+
+def lies_on_its_side(values):
+    """A page wider than it is tall: the browser prints it as landscape, and a printer that knows only upright paper (the
+    office's LX-310) then types everything sideways across the receipt. That happened at the visit of 2026-11-30."""
+    return values['width'] > values['height']
 
 
 def layout_version(values):
@@ -306,9 +314,11 @@ def layout_css(form_key, values):
     """
     form = FORMS[form_key]
     width, height = f"{values['width']:g}", f"{values['height']:g}"
+    # Only the part the receipt paper covers is drawn (where the calibration moved it, when printing). Drawn as tall as
+    # the page, anything a browser adds below it, an extension's for one, was printed on a second, empty sheet.
+    covered = form.sheet_height * values['scale_y'] / 100 + max(values['offset_y'], 0)
     out = [f'@page {{ size: {width}mm {height}mm; margin: 0; }}',
-           f'.rp-page {{ width: {width}mm; height: {height}mm; }}',
-           # On screen only the part the receipt paper covers is drawn; the rest of the printed page is blank.
+           f'.rp-page {{ width: {width}mm; height: {min(values["height"], covered):g}mm; }}',
            f'@media screen {{ .rp-page {{ height: {min(values["height"], form.sheet_height):g}mm; }} }}',
            f".rp-content {{ transform: translate({values['offset_x']:g}mm, {values['offset_y']:g}mm) "
            f"scale({values['scale_x'] / 100:g}, {values['scale_y'] / 100:g}); }}"]

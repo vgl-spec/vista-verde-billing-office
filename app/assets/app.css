@@ -976,7 +976,8 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .doc th.num, .doc td.num { text-align: right; }
 .doc-page + .doc-page { margin-top: 2rem; }
 
-@page { margin: 12mm; }
+/* The bottom is deeper: many printers cannot print the last 14 mm of a sheet. */
+@page { margin: 12mm 12mm 16mm; }
 
 @media print {
   /* Triple :root outranks the dark-theme token blocks, so a dark-mode screen still prints black on white. */
@@ -1006,6 +1007,10 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   /* A break after the last sheet makes Chrome's print dialog count one extra, empty sheet. */
   .doc-page:last-of-type { break-after: auto; }
   .doc-page + .doc-page { margin-top: 0; }
+  /* The page margin is already the space at the outer edges of the two copies. */
+  .soa-copy:first-child, .rc-copy:first-child { padding-left: 0; }
+  .soa-copy:last-child, .rc-copy:last-child { padding-right: 0; }
+  .soa-copy:last-child .soa-copy-label { right: 0; }
 }
 
 /* ======================================================================================
@@ -1160,8 +1165,8 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 }
 @media screen and (max-width: 520px) { .rc-grid { grid-template-columns: 1fr; } }
 @media print {
-  /* A4 landscape minus the 7 mm page margins (print-landscape.css): each copy is exactly half the sheet wide. */
-  .rc-sheet { width: 283mm; max-width: none; padding: 0; break-inside: avoid; }
+  /* A4 landscape minus the 16 mm side margins (print-landscape.css): each copy is exactly half the sheet wide. */
+  .rc-sheet { width: 265mm; max-width: none; padding: 0; break-inside: avoid; }
   .rc-copy { gap: 5mm; font-size: 11pt; }
   .rc-signature { margin-top: 14mm; }
 }
@@ -1203,7 +1208,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 @media print {
   .rp-body { margin: 0; background: var(--paper); }
   .rp-sheet { padding: 0; overflow: visible; }
-  .rp-page { margin: 0; box-shadow: none; break-after: page; }
+  .rp-page { margin: 0; box-shadow: none; }
   .rp-g { display: none; }
   .rp-test .rp-g { display: block; }
 }

@@ -236,7 +236,8 @@ def receipt_printing_page(req):
             form.name, ui.form(f'/admin/receipts/{key}', req.user['csrf'], fields, 'Save', secondary=test),
             lead='1. Print a test page on plain paper. 2. Hold it over a real receipt against the light. '
                  '3. If the details sit too far left, put a positive number in "Move everything right"; too high, a positive '
-                 'number in "Move everything down". Save and test again.') + ui.raw('</section>'))
+                 'number in "Move everything down". Save and test again. Leave the page at 215.9 × 279.4 (Letter), also for the '
+                 'small receipt paper: that is how the printer sees it.') + ui.raw('</section>'))
     lead = 'Only the details are printed onto the pre-printed Official Receipt. Adjust here once per printer.'
     return _page(req, 'Receipt printing', ui.join(sections), 'receipts', lead)
 
@@ -253,6 +254,9 @@ def save_receipt_printing(req, c):
         if not NUMBER_PATTERN.fullmatch(text) or not low <= float(text) <= high:
             raise UserError(f'{label} must be a number from {low} to {high}.')
         new[name] = float(text)
+    if receipts.lies_on_its_side(new):
+        raise UserError('The page must be taller than it is wide, or the printer types sideways across the receipt. '
+                        'Leave it at 215.9 wide and 279.4 tall (Letter), also for the small receipt paper.')
     if new == before:   # a repeat press stores nothing new
         return Redirect(f'/admin/receipts#{form_key}', ('info', 'Nothing was changed.'))
     billing.set_setting(c, f'receipt_form_{form_key}', new, req.user)

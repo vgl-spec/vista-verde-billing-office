@@ -603,7 +603,8 @@ def receipt_document(req, title, crumbs, model, values, image, *, test=False):
     toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}'
                      '<button class="btn btn-primary" type="button" data-print>Print</button>'
                      f'<p class="muted">{ui.esc(what)} In the print window choose paper size Letter '
-                     f'({values["width"]:g} × {values["height"]:g} mm), Portrait, Margins: None, Scale: 100%. {adjust}</p></div>')
+                     f'({values["width"]:g} × {values["height"]:g} mm), Margins: None, Scale: Actual size (Default when there is no such choice). '
+                     f'The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
     sheet = receipts.render_official(model, signature_url=image)
     href = f'/receipts/OR/layout.css?v={receipts.layout_version(values)}'
     return ui.document(title, toolbar + sheet, body_class='doc-body rp-body' + (' rp-test' if test else ''), layout_href=href)
