@@ -589,17 +589,42 @@
     });
   }
 
-  /* "Tick all on this page" above a list of tick boxes (issuing bills). Boxes this person may not tick stay as they are. */
-  function setupTickAll() {
+  /* Issuing bills: "Select all" takes every draft of the list, on all its pages (the server finds them by the hidden
+     scope), not only the rows on screen. Ticking one box by hand goes back to just the ticked ones. */
+  function setupSelectAll() {
+    const boxesOf = (form) => [...form.querySelectorAll('input.tick[type="checkbox"]:not(:disabled)')];
+    const show = (form, scope, count) => {
+      const several = scope !== 'ticked';
+      form.elements.namedItem('scope').value = scope;
+      form.elements.namedItem('scope_count').value = several ? String(count) : '';
+      const selected = several ? count : boxesOf(form).filter((box) => box.checked).length;
+      const number = selected.toLocaleString('en-US');
+      const words = `${number} draft bill${selected === 1 ? '' : 's'}`;
+      form.querySelector('[data-select-status]').textContent = several
+        ? `${words} selected, on all pages${scope === 'not_flagged' ? ' (not flagged)' : ''}.`
+        : `${words} selected on this page.`;
+      const issue = form.querySelector('button[type="submit"]');
+      issue.textContent = `Issue ${words}`;
+      issue.dataset.confirm = `Issue ${words}${several ? ', on all pages' : ''}? Their charges go onto each homeowner\u2019s account.`;
+    };
+    const refresh = () => document.querySelectorAll('[data-select-status]').forEach((line) => show(line.closest('form'), 'ticked'));
     document.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-tick]');
+      const button = event.target.closest('[data-select]');
       const form = button && button.closest('form');
       if (!form) return;
-      form.querySelectorAll('input.tick[type="checkbox"]:not(:disabled)').forEach((box) => {
-        box.checked = button.dataset.tick === 'all';
-        box.dispatchEvent(new Event('change', { bubbles: true }));
+      const choice = button.dataset.select;
+      boxesOf(form).forEach((box) => {
+        box.checked = choice === 'all' || choice === 'page' || (choice === 'not_flagged' && !box.hasAttribute('data-flagged'));
       });
+      const several = choice === 'all' || choice === 'not_flagged';
+      show(form, several ? choice : 'ticked', Number(button.dataset.count));
     });
+    document.addEventListener('change', (event) => {
+      const form = event.target.closest('form');
+      if (event.target.matches('input.tick[name="bill[]"]') && form && form.querySelector('[data-select-status]')) show(form, 'ticked');
+    });
+    window.addEventListener('pageshow', refresh); // a browser that keeps the form across Back must not keep "all pages"
+    refresh();
   }
 
   // A filter drop-down applies as soon as a choice is made; dates and the search box wait for the button,
@@ -1030,7 +1055,7 @@
     setupFilterAutoApply();
     setupDialogs();
     setupUnsavedGuard();
-    setupTickAll();
+    setupSelectAll();
     document.querySelectorAll('[data-print]').forEach((button) => {
       button.addEventListener('click', () => window.print());
     });

@@ -46,6 +46,8 @@ BILL_DEFAULT_ORDER = ("CASE b.status WHEN 'draft' THEN 0 ELSE 1 END, CASE WHEN C
                       'a.account_no, b.id')
 MAX_ROWS_PER_SAVE = 100
 MAX_BILLS_PER_ISSUE = 200
+# What the Issue button issues: the bills ticked on this page, or every draft of the list on all its pages.
+ISSUE_SCOPES = {'ticked': '', 'all': '', 'not_flagged': " AND COALESCE(r.flag, '') = ''"}
 MAX_PRINT_IDS = 500
 MAX_DUES_MONTHS = 12
 MAX_NOTE_LENGTH = 300
@@ -1048,6 +1050,8 @@ def bills_page(req):
             'FROM bills b JOIN accounts a ON a.id = b.account_id LEFT JOIN readings r ON r.id = b.reading_id '
             f"WHERE b.period = ? AND b.status <> 'cancelled'{only}{search_sql} "
             f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + search_params + order_params + (BILL_PAGE_SIZE, (page - 1) * BILL_PAGE_SIZE))
+        scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
+                                  params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
@@ -1069,7 +1073,7 @@ def bills_page(req):
                                 _status_select('Status', 'status', BILL_STATUS, status)])
         parts.append(_filter_form('/cycle/bills', phases, phase=phase_id, search=search, hidden=sort.params,
                                   extra=bill_filters, filtered=status != 'all'))
-    parts.append(ui.section('Step 2 · Check and issue', _issue_form(req, bills, period, sort) if bills else ui.empty(
+    parts.append(ui.section('Step 2 · Check and issue', _issue_form(req, bills, period, sort, scopes, query) if bills else ui.empty(
         'No bill matches these filters.' if search or len(query) > 1 else 'No bills yet for this month. Enter readings, then make draft bills.'),
         lead='Flagged readings are listed first and are not ticked: open them before issuing. '
              'Zero-use bills are issued by an administrator.'))
@@ -1078,7 +1082,7 @@ def bills_page(req):
                     live=('bills', 'readings', 'ledger_entries', 'accounts'))
 
 
-def _issue_form(req, bills, period, sort):
+def _issue_form(req, bills, period, sort, scopes, query):
     e = ui.esc
     rows, has_draft = [], False
     for b in bills:
@@ -1087,7 +1091,7 @@ def _issue_form(req, bills, period, sort):
             checked = '' if b['flag'] else ' checked'
             needs_admin = b['flag'] == ADMIN_ONLY_FLAG and req.user['role'] != 'admin'
             tick = ui.raw(f'<input class="tick" type="checkbox" name="bill[]" value="{e(b["id"])}"{checked}'
-                          f'{" disabled" if needs_admin else ""} aria-label="Issue the bill for {e(b["name"])}">')
+                          f'{" disabled" if needs_admin else ""}{" data-flagged" if b["flag"] else ""} aria-label="Issue the bill for {e(b["name"])}">')
             state = ui.join([ui.pill('Draft', 'info'), ui.pill('Administrator issues', 'neutral') if needs_admin else '',
                              ui.dot('Check this bill') if b['flag'] else ''])
         else:
@@ -1101,22 +1105,60 @@ def _issue_form(req, bills, period, sort):
                      rows, numeric_cols=(4, 5, 6, 7), sort=sort, keys=[b['id'] for b in bills])
     if not has_draft:
         return table
-    tick_all = ui.raw('<div class="form-actions js-only"><button class="btn btn-secondary" type="button" data-tick="all">Tick all on this page</button>'
-                      '<button class="btn btn-secondary" type="button" data-tick="none">Untick all</button></div>')
-    body = ui.join([ui.raw(f'<input type="hidden" name="period" value="{e(period)}">'), ui.remarks(), tick_all,
+    # Every page of the list is selected, not only the rows on screen; the count goes back with the form, so nothing is
+    # issued that was not in the number the person agreed to.
+    select_all = ui.raw(
+        '<div class="form-actions js-only">'
+        f'<button class="btn btn-secondary" type="button" data-select="all" data-count="{scopes["all"]}">Select all ({scopes["all"]:,})</button>'
+        f'<button class="btn btn-secondary" type="button" data-select="not_flagged" data-count="{scopes["not_flagged"]}">'
+        f'Select all not flagged ({scopes["not_flagged"]:,})</button>'
+        '<button class="btn btn-secondary" type="button" data-select="page">Select this page only</button>'
+        '<button class="btn btn-secondary" type="button" data-select="none">Unselect all</button></div>'
+        '<p class="lead js-only" data-select-status role="status"></p>')
+    hidden = {'period': period, 'scope': 'ticked', 'scope_count': '', 'account': query.get('account', ''), 'q': query.get('q', ''),
+              'phase': query.get('phase', 'all'), 'status': query.get('status', 'all')}
+    body = ui.join([ui.raw(''.join(f'<input type="hidden" name="{name}" value="{e(value)}">' for name, value in hidden.items())),
+                    ui.remarks(), select_all,
                     ui.raw(f'<div class="grid-wrap">{table}</div>')])
-    return ui.raw('<div class="wide">') + ui.form('/cycle/bills/issue', req.user['csrf'], body, 'Issue all ticked drafts',
-                                                  confirm='Issue the ticked bills? Their charges go onto each homeowner’s account.') + ui.raw('</div>')
+    return ui.raw('<div class="wide">') + ui.form('/cycle/bills/issue', req.user['csrf'], body, 'Issue the selected drafts',
+                                                  confirm='Issue the selected bills? Their charges go onto each homeowner’s account.') + ui.raw('</div>')
+
+
+_DRAFTS_FROM = ("FROM bills b JOIN accounts a ON a.id = b.account_id LEFT JOIN readings r ON r.id = b.reading_id WHERE b.status = 'draft'")
+
+
+def _issuable(user):
+    """Zero-use bills are issued by an administrator, so they are never part of anyone else's "all"."""
+    return '' if user['role'] == 'admin' else f" AND COALESCE(r.flag, '') <> '{ADMIN_ONLY_FLAG}'"
+
+
+def _drafts_of_scope(req, c, period, scope):
+    """The ids of every draft of the list the form was drawn for (its filters, all pages). Refused when the list is no
+    longer the size the person saw."""
+    status = req.choice('status', BILL_STATUS, 'status')
+    phase_sql, phase_params = _phase_clause(req.form.get('phase', 'all'), load_phases(c))
+    search_sql, search_params = _search_and(req.form.get('q', '').strip()[:80])
+    account_id = req.form.get('account', '').strip()
+    only, only_params = (' AND b.account_id = ?', (account_id,)) if account_id else ('', ())
+    ids = [row['id'] for row in c.all(
+        f'SELECT b.id {_DRAFTS_FROM} AND b.period = ?{only}{phase_sql}{search_sql}{BILL_STATUS[status][1]}{ISSUE_SCOPES[scope]}'
+        f'{_issuable(req.user)} ORDER BY a.account_no, b.id', (period,) + only_params + phase_params + search_params)]
+    if str(len(ids)) != req.form.get('scope_count', ''):
+        raise UserError(f'The list changed meanwhile: {len(ids):,} drafts would be issued now. Open Bills again, look at the list, then issue.')
+    return ids
 
 
 @route('POST', '/cycle/bills/issue', roles=EDIT_ROLES)
 def issue_bills(req, c):
     period = req.period('period')
-    ids = req.form_lists.get('bill[]', [])
+    scope = req.form.get('scope', 'ticked')
+    if scope not in ISSUE_SCOPES:
+        raise UserError('Choose which bills to issue again.')
+    ids = req.form_lists.get('bill[]', []) if scope == 'ticked' else _drafts_of_scope(req, c, period, scope)
     back = '/cycle/bills?' + urlencode({'period': period})
     if not ids:
-        return Redirect(back, ('info', 'No bills were ticked, so nothing was issued.'))
-    if len(ids) > MAX_BILLS_PER_ISSUE or len(set(ids)) != len(ids):
+        return Redirect(back, ('info', 'No bills were selected, so nothing was issued.'))
+    if scope == 'ticked' and len(ids) > MAX_BILLS_PER_ISSUE or len(set(ids)) != len(ids):
         raise UserError(f'Issue at most {MAX_BILLS_PER_ISSUE} bills at a time.')
     marks = ', '.join('?' for _ in ids)
     drafts = c.all(f"SELECT * FROM bills WHERE id IN ({marks}) AND period = ? AND status = 'draft'", tuple(ids) + (period,))
@@ -1126,13 +1168,16 @@ def issue_bills(req, c):
     unchecked = [b for b in drafts if types[b['account_id']]['type_check']]
     # The type was changed after the draft was made, so its amounts are at the other rate: work them out again and let
     # somebody look before they are issued.
-    stale = [b for b in drafts if b not in unchecked and json.loads(b['detail'])['category'] != types[b['account_id']]['category']]
+    stale = [b for b in drafts if not types[b['account_id']]['type_check']
+             and json.loads(b['detail'])['category'] != types[b['account_id']]['category']]
     # The month's dues were paid at the cashier after the draft was made (a draft of several months is the office's own
     # catch-up and is left as it is).
     paid_ahead = dues_paid_ahead(c, period)
-    dues_paid = [b for b in drafts if b not in unchecked and b not in stale and b['account_id'] in paid_ahead
+    looked_at = {b['id'] for b in unchecked + stale}
+    dues_paid = [b for b in drafts if b['id'] not in looked_at and b['account_id'] in paid_ahead
                  and json.loads(b['detail'])['dues_months'] == 1]
-    drafts = [b for b in drafts if b not in unchecked and b not in stale and b not in dues_paid]
+    waiting = {b['id'] for b in unchecked + stale + dues_paid}
+    drafts = [b for b in drafts if b['id'] not in waiting]
     for bill in stale:
         refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
     for bill in dues_paid:
@@ -1140,7 +1185,8 @@ def issue_bills(req, c):
     held = []
     if req.user['role'] != 'admin':
         held = [b for b in drafts if json.loads(b['detail']).get('flag') == ADMIN_ONLY_FLAG]
-        drafts = [b for b in drafts if b not in held]
+        held_ids = {b['id'] for b in held}
+        drafts = [b for b in drafts if b['id'] not in held_ids]
     today = db.today()
     settings = statements.office_settings(c)
     for bill in drafts:
