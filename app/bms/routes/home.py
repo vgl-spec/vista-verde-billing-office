@@ -5,6 +5,11 @@ from .. import alerts, billing, db, ui
 from ..http import route
 
 STEP_PRINT, STEP_READINGS, STEP_BILLS, STEP_PAYMENTS = 1, 2, 3, 4
+# Read, but not billed: the type is not certain, so making bills is not what is left to do for them. Takes the month twice.
+HELD_COUNT = (
+    "(SELECT COUNT(*) FROM accounts a WHERE a.type_check <> '' "
+    "AND EXISTS (SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND r.flag <> 'taken back') "
+    "AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = a.id AND b.period = ? AND b.status <> 'cancelled'))")
 
 
 @route('GET', '/')
@@ -64,10 +69,7 @@ def _load_counts(c, period):
         "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
         "(SELECT COUNT(*) FROM readings WHERE period = ? AND flag <> 'taken back') AS readings, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
-        # Read, but not billed: the type is not certain, so making bills is not what is left to do for them.
-        "(SELECT COUNT(*) FROM accounts a WHERE a.type_check <> '' "
-        "AND EXISTS (SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND r.flag <> 'taken back') "
-        "AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = a.id AND b.period = ? AND b.status <> 'cancelled')) AS held, "
+        f'{HELD_COUNT} AS held, '
         "(SELECT COUNT(*) FROM bills WHERE status = 'draft') AS drafts",
         (period, period, period, period))
 

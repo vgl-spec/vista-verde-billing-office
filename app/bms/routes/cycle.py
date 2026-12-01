@@ -108,8 +108,9 @@ def _cycle_counts(c, period):
         f"(SELECT COUNT(*) FROM readings r WHERE r.period = ? AND r.flag <> '' AND {READ}) AS flagged, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status = 'draft') AS drafts, "
-        "(SELECT COUNT(*) FROM bills WHERE period = ? AND status = 'issued') AS issued",
-        (period,) * 5)
+        "(SELECT COUNT(*) FROM bills WHERE period = ? AND status = 'issued') AS issued, "
+        f'{home.HELD_COUNT} AS held',
+        (period,) * 7)
 
 
 def _period_form(req, period):
