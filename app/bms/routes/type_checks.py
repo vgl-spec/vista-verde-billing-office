@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from .. import UserError, alerts, audit, billing, db, ui
 from ..http import Redirect, route
-from .accounts import CATEGORY_OPTIONS, EDIT_ROLES, STATUS_OPTIONS, load_phases, phase_field, search_clause
+from .accounts import CATEGORY_OPTIONS, EDIT_ROLES, LISTED, STATUS_OPTIONS, load_phases, phase_field, search_clause
 
 PAGE_SIZE = 40
 CHOICES = (('', 'Not checked yet'),) + CATEGORY_OPTIONS
@@ -18,12 +18,12 @@ LIST_QUERY = re.compile(r'[A-Za-z0-9=&_.+%-]{0,400}')
 def type_checks_page(req):
     search = req.query.get('q', '').strip()[:80]
     where, params = search_clause(search)
-    where = (where + ' AND' if where else ' WHERE') + " a.type_check <> ''"
+    where = (where + ' AND' if where else ' WHERE') + f" a.type_check <> '' AND {LISTED}"
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
         waiting = {row['phase_id']: row['n'] for row in c.all(
-            "SELECT phase_id, COUNT(*) AS n FROM accounts WHERE type_check <> '' GROUP BY phase_id")}
+            "SELECT phase_id, COUNT(*) AS n FROM accounts WHERE type_check <> '' AND archived_status = '' GROUP BY phase_id")}
         active = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> '' AND status = 'active'")
         if phase_id != 'all':
             where, params = where + ' AND a.phase_id = ?', params + (phase_id,)

@@ -44,6 +44,9 @@ ACTIONS = {
     'account.create': ('Homeowner added', 'homeowners'),
     'account.update': ('Homeowner details changed', 'homeowners'),
     'account.type_check': ('Homeowner type checked', 'homeowners'),
+    'account.archive': ('Homeowner archived', 'homeowners'),
+    'account.unarchive': ('Homeowner brought back from the archive', 'homeowners'),
+    'account.delete': ('Homeowner deleted from the archive', 'homeowners'),
     'account.adjust': ('Balance corrected', 'homeowners'),
     'account.adjust_undo': ('Balance correction taken back', 'homeowners'),
     'account.import_create': ('Homeowner added from Excel', 'import'),
@@ -130,7 +133,7 @@ LABELS = {
     'penalty_day': 'First day of penalty', 'show_penalty_note': 'Print the penalty note',
     'show_disconnection_note': 'Print the disconnection notice', 'dues_on_water_bill': 'Monthly dues on the water bill',
     'maynilad_rate_per_m3': 'Maynilad rate per m³', 'disconnect_after_months': 'Months unpaid before disconnection',
-    'created': 'Homeowners added', 'updated': 'Homeowners updated', 'homeowners': 'Homeowners', 'statements': 'Statements',
+    'balance_cents': 'Balance taken out', 'readings': 'Readings taken out', 'created': 'Homeowners added', 'updated': 'Homeowners updated', 'homeowners': 'Homeowners', 'statements': 'Statements',
 }
 _LABEL_ORDER = {key: index for index, key in enumerate(LABELS)}
 # Keys that only undo needs (record ids and moments): never shown as a change. `reason` has its own line.

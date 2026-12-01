@@ -1406,7 +1406,9 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None):
     if reading is None:
         raise UserError('The reading of this bill was taken back. Enter the reading again, then make the draft bill.')
     detail, settings = json.loads(old['detail']), statements.office_settings(c)
-    account = c.one('SELECT id, category, type_check FROM accounts WHERE id = ?', (old['account_id'],))
+    account = c.one('SELECT id, category, type_check, archived_status FROM accounts WHERE id = ?', (old['account_id'],))
+    if account['archived_status']:
+        raise UserError(f"{old['name']} is in the archive. Bring the homeowner back first.")
     if account['type_check']:
         raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
     values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
@@ -1599,6 +1601,8 @@ def _load_account(c, account_id):
     account = c.one('SELECT * FROM accounts WHERE id = ?', (account_id,)) if account_id else None
     if account is None:
         raise NotFound('That homeowner was not found.')
+    if account['archived_status']:
+        raise UserError('This homeowner is in the archive. Press “Bring back” on its page first.')
     return account
 
 

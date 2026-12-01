@@ -12,7 +12,7 @@ import json
 
 from . import UserError, alerts, audit, billing, db, ledger, statements
 from .activity import load_snapshot
-from .routes import admin, cycle, drawer, payments
+from .routes import accounts, admin, archive, cycle, drawer, payments
 
 MOVED_ON = 'This record was changed again after that entry. Undo the newer entry first, or correct the record itself.'
 
@@ -32,6 +32,8 @@ def undo(c, user, entry, reason):
         raise UserError(NOT_UNDOABLE.get(entry['action'], 'This kind of entry cannot be undone.'))
     if undone_by(c, entry['id']):
         raise UserError('This entry was already undone.')
+    if entry['account_id'] and c.scalar("SELECT 1 FROM accounts WHERE id = ? AND is_hidden = 1 AND archived_status <> ''", (entry['account_id'],)):
+        raise UserError('This homeowner was deleted, so this entry cannot be undone.')
     UNDO[entry['action']](c, user, entry, load_snapshot(entry['before']), load_snapshot(entry['after']), reason)
     if not undone_by(c, entry['id']):  # every handler must write the entry that points back; without it nothing is saved
         raise RuntimeError(f"undo of {entry['action']} wrote no entry")
@@ -216,7 +218,9 @@ ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'wa
 def _restore_account(c, user, entry, before, after, reason):
     account = c.one('SELECT * FROM accounts WHERE id = ?', (entry['entity_id'],))
     values = {k: before[k] for k in ACCOUNT_FIELDS if k in before and k in after}
-    _require(account is not None and values and all(account[k] == after[k] for k in values))
+    _require(account is not None)
+    accounts.refuse_archived(account)
+    _require(values and all(account[k] == after[k] for k in values))
     if values.get('type_check') and c.scalar("SELECT 1 FROM bills WHERE account_id = ? AND status <> 'cancelled' AND created_at >= ?",
                                              (account['id'], entry['at'])):
         raise UserError('A bill was already made with this type. Cancel or discard that bill first.')
@@ -239,6 +243,10 @@ def _close_account(c, user, entry, before, after, reason):
                       expected_version=account['version']))
     audit.log(c, user, 'account.update', 'account', account['id'], {'status': account['status']}, {'status': 'closed'}, reason=reason,
               reverts_id=entry['id'])
+
+
+def _bring_back(c, user, entry, before, after, reason):
+    archive.bring_back(c, user, entry['entity_id'], reason, reverts_id=entry['id'])
 
 
 def _reverse_adjustment(c, user, entry, before, after, reason):
@@ -344,7 +352,7 @@ UNDO = {
     'period.change': _restore_period,
     'reading.save': _clear_reading, 'reading.edit': _restore_reading, 'reading.clear': _put_reading_back, 'meter.replace': _restore_meter,
     'account.create': _close_account, 'account.import_create': _close_account, 'account.update': _restore_account,
-    'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment,
+    'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment, 'account.archive': _bring_back,
     'cash_drawer.close': _void_closing, 'cash_drawer.correct_opening': _restore_opening,
     'settings.update': _restore_settings, 'settings.receipt_form': _restore_receipt_form, 'maynilad.save': _restore_maynilad,
     'rate_plan.create': _restore_rates, 'user.role': _restore_role, 'user.create': _set_active(False),
@@ -361,6 +369,8 @@ NOT_UNDOABLE = {
     'bill.remove_charge': 'This entry is from before charges could be undone. Add the charge to the draft bill again.',
     'penalty.undo': 'Press “Add penalties” on the Penalties page to add them again.',
     'meter.restore': 'Use “Meter replaced” on the readings page to record the new meter again.',
+    'account.unarchive': 'Open the homeowner and archive it again.',
+    'account.delete': 'A deleted homeowner cannot come back. Add the homeowner again.',
     'account.adjust_undo': 'Correct the balance again on the homeowner’s page.',
     'cash_drawer.open': 'A day stays open once opened. If the count was wrong, use “Correct the opening” on that day’s page.',
     'cash_drawer.void_closing': 'Count the drawer and close the day again. The voided closing stays in the day’s history.',

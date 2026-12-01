@@ -8,7 +8,7 @@ from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cas
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, parse_pesos
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
-from .accounts import load_phases, office_notes, phase_field, search_clause
+from .accounts import LISTED, load_phases, office_notes, phase_field, search_clause
 from . import cycle, drawer
 from .signatures import signature_url
 
@@ -82,7 +82,7 @@ def cashier_page(req):
             where, params = search_clause(search)
             results = c.all(
                 'SELECT a.id, a.account_no, a.name, a.address, a.status, COALESCE(SUM(l.amount_cents), 0) AS balance_cents '
-                f'FROM accounts a LEFT JOIN ledger_entries l ON l.account_id = a.id{where} AND a.is_hidden = 0 '
+                f'FROM accounts a LEFT JOIN ledger_entries l ON l.account_id = a.id{where} AND {LISTED} '
                 'GROUP BY a.id, a.account_no, a.name, a.address, a.status ORDER BY a.name LIMIT ?', params + (SEARCH_RESULTS,))
     search_form = ui.join([
         ui.raw('<form class="form cashier-search" method="get" action="/payments/cashier">'),
@@ -893,13 +893,13 @@ _BALANCE_SQL = ('SELECT a.id, a.account_no, a.name, a.address, COALESCE((SELECT 
 
 def find_homeowners(c, search):
     where, params = search_clause(search)
-    return c.all(f'{_BALANCE_SQL}{where} AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?', params + (SEARCH_RESULTS,))
+    return c.all(f'{_BALANCE_SQL}{where} AND {LISTED} ORDER BY a.name, a.account_no LIMIT ?', params + (SEARCH_RESULTS,))
 
 
 def owing_exactly(c, cents):
     """Homeowners whose newest statement (without its dues) is exactly this amount: for a water receipt without a name."""
     return c.all(f"{_BALANCE_SQL} JOIN bills b ON b.account_id = a.id WHERE b.period = ? AND b.status = 'issued' "
-                 'AND b.total_cents - b.dues_cents = ? AND a.is_hidden = 0 ORDER BY a.name, a.account_no LIMIT ?',
+                 f'AND b.total_cents - b.dues_cents = ? AND {LISTED} ORDER BY a.name, a.account_no LIMIT ?',
                  (cashier.statement_period(c), cents, SEARCH_RESULTS)) if cents else []
 
 

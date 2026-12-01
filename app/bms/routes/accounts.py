@@ -33,6 +33,8 @@ LIST_ORDER = {
     'balance': '(SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l WHERE l.account_id = a.id)',
 }
 LIKE_ESCAPE = '!'
+# Homeowners people find and choose: not the system's own accounts, not archived, not deleted.
+LISTED = "a.is_hidden = 0 AND a.archived_status = ''"
 
 
 # --- list ------------------------------------------------------------------------------------------------------
@@ -43,7 +45,7 @@ def account_list(req):
     status = req.list_filter('status', ('all',) + tuple(value for value, _ in STATUS_OPTIONS))
     category = req.list_filter('type', ('all', TYPE_TO_CHECK) + tuple(value for value, _ in CATEGORY_OPTIONS))
     where, params = search_clause(search)
-    where += (' AND' if where else ' WHERE') + ' a.is_hidden = 0'
+    where += (' AND' if where else ' WHERE') + f' {LISTED}'
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
@@ -54,7 +56,7 @@ def account_list(req):
                 where, params = where + f' AND {column} = ?', params + (value,)
         query = {k: v for k, v in (('q', search), ('phase', phase_id), ('status', status), ('type', category)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/accounts' + ('?' + urlencode(query) if query else ''), LIST_SORT_COLUMNS)
-        types_to_check = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> ''")
+        types_to_check = c.scalar(f"SELECT COUNT(*) FROM accounts a WHERE a.type_check <> '' AND {LISTED}")
         total = c.scalar(f'SELECT COUNT(*) FROM accounts a{where}', params)
         pages = max(1, math.ceil(total / PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
@@ -72,7 +74,8 @@ def account_list(req):
         empty=('No homeowners match that search.' if query == {'q': search} else 'No homeowners match these filters.')
         if query else 'No homeowners have been added yet.',
         numeric_cols=(6,), sort=sort, keys=[r['id'] for r in rows])
-    actions = ui.button_link('/accounts/new', 'Add homeowner') if req.user['role'] in EDIT_ROLES else ''
+    actions = ui.join([ui.button_link('/accounts/new', 'Add homeowner'),
+                       ui.button_link('/accounts/archive', 'Archive', kind='secondary')]) if req.user['role'] in EDIT_ROLES else ''
     filters = ui.join([
         phase_field(phases, phase_id),
         ui.select('Status', 'status', [('all', 'Any status')] + list(STATUS_OPTIONS), value=status),
@@ -175,6 +178,7 @@ def create_account(req, c):
 def edit_account_page(req):
     with db.connect() as c:
         account = _load_account(c, req.params['id'])
+    refuse_archived(account)
     holder = editing.acquire('accounts', account['id'], req.user)
     fields = ui.join([ui.facts([('Phase', account['phase_name'])]), ui.field('Account number', 'account_no', value=account['account_no']),
                       _shared_fields(account), ui.select('Status', 'status', STATUS_OPTIONS, value=account['status'])])
@@ -201,6 +205,7 @@ def _edit_text(account):
 @route('POST', '/accounts/{id}/edit', roles=EDIT_ROLES, reason=True)
 def update_account(req, c):
     account = _load_account(c, req.params['id'])
+    refuse_archived(account)
     other = editing.holder_other_than(c, 'accounts', account['id'], req.user)
     if other:
         raise UserError(f"{other['user_name']} is editing this homeowner now, so your changes were not saved. "
@@ -294,16 +299,18 @@ def account_detail(req):
             (account_id, READING_ROWS_SHOWN))
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
-    can_edit = req.user['role'] in EDIT_ROLES
+    is_archived = bool(account['archived_status'])
+    can_edit = req.user['role'] in EDIT_ROLES and not is_archived
     actions = ui.join([
-        ui.button_link(f'/payments/cashier?account={account_id}', 'Record payment'),
-        ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
+        '' if is_archived else ui.button_link(f'/payments/cashier?account={account_id}', 'Record payment'),
+        '' if is_archived else ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/edit', 'Edit details', kind='secondary') if can_edit else '',
         ui.button_link(f'/activity?record=account:{account_id}', 'History', kind='secondary') if req.user['role'] == 'admin' else '',
     ])
     body = ui.join([
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}", actions=actions,
                    crumbs=[('Homeowners', '/accounts'), account['name']]),
+        _archived_section(req, account) if is_archived else '',
         office_notes(account),
         _type_warning(account, can_edit),
         ui.facts([
@@ -325,6 +332,7 @@ def account_detail(req):
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
         _adjust_section(req, account) if req.user['role'] == 'admin' else '',
+        _archive_section(req, account, balance) if can_edit else '',
     ])
     return req.page(account['name'], body, active='accounts')
 
@@ -356,6 +364,35 @@ def _adjust_section(req, account):
                    confirm='Change this homeowner’s balance? It is recorded with your name and the reason.')
     return ui.section('Correct the balance (administrator)', form,
                       lead='For agreed corrections only. Nothing is erased: the correction is a new line in the ledger.')
+
+
+def refuse_archived(account):
+    if account['archived_status']:
+        raise UserError('This homeowner is in the archive. Press “Bring back” on its page first.')
+
+
+def _archive_section(req, account, balance):
+    owed = f' The balance of {ui.money(balance)} stays in the reports.' if balance else ''
+    form = ui.form(f"/accounts/{account['id']}/archive", req.user['csrf'],
+                   ui.reason(hint='Required. For example: entered twice; sold and no longer billed.'), 'Archive homeowner',
+                   confirm='Archive this homeowner? It leaves the lists, the readings and the bills. You can bring it back.' + owed)
+    return ui.section('Archive this homeowner', form, lead='For a homeowner entered by mistake or no longer needed. Nothing is erased. '
+                      'An administrator can delete it from the archive.')
+
+
+def _archived_section(req, account):
+    note = ui.notice('This homeowner is in the archive: not listed, not read and not billed.', 'warn')
+    if req.user['role'] not in EDIT_ROLES:
+        return note
+    back = ui.section('Bring back', ui.form(f"/accounts/{account['id']}/unarchive", req.user['csrf'], ui.reason(), 'Bring back'))
+    if req.user['role'] != 'admin':
+        return ui.join([note, back, ui.notice('Only an administrator can delete a homeowner from the archive.')])
+    fields = ui.join([ui.field(f"Type the account number {account['account_no']}", 'account_no', attrs='autocomplete="off"'), ui.reason()])
+    delete = ui.form(f"/accounts/{account['id']}/delete", req.user['csrf'], fields, 'Delete homeowner', danger=True,
+                     confirm='Delete this homeowner? This cannot be undone.')
+    return ui.join([note, back, ui.section('Delete from the archive (administrator)', delete, lead=(
+        'Its balance and readings are taken out and its account number is free again. Only a homeowner with no receipt and no issued '
+        'bill can be deleted. The activity log keeps who deleted it and why.'))])
 
 
 @route('POST', '/accounts/{id}/adjust', roles=('admin',), reason=True)
@@ -425,9 +462,10 @@ def _month_label(period):
 
 def _load_account(c, account_id):
     account = c.one(
-        'SELECT a.*, p.name AS phase_name FROM accounts a JOIN phases p ON p.id = a.phase_id WHERE a.id = ?', (account_id,))
+        'SELECT a.*, p.name AS phase_name FROM accounts a JOIN phases p ON p.id = a.phase_id '
+        "WHERE a.id = ? AND NOT (a.is_hidden = 1 AND a.archived_status <> '')", (account_id,))
     if account is None:
-        raise NotFound('That homeowner was not found.')
+        raise NotFound('That homeowner was not found, or was deleted.')
     return account
 
 

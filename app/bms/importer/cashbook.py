@@ -207,7 +207,8 @@ def phase_code(text):
 class Matcher:
     def __init__(self, c):
         self.by_name = {}
-        for account in c.all('SELECT a.id, a.name, ph.code FROM accounts a JOIN phases ph ON ph.id = a.phase_id WHERE a.is_hidden = 0'):
+        for account in c.all('SELECT a.id, a.name, ph.code FROM accounts a JOIN phases ph ON ph.id = a.phase_id '
+                             "WHERE a.is_hidden = 0 AND a.archived_status = ''"):
             self.by_name.setdefault(name_key(account['name']), []).append(account)
 
     def account_id(self, row):

@@ -73,7 +73,8 @@ def stage(c, parsed, *, sha256, filename, user):
     batch_id = db.new_id()
     c.execute('INSERT INTO import_batches (id, sha256, filename, period, phase, uploaded_by, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
               (batch_id, sha256, filename[:200], parsed.period, parsed.phase, user['id'], db.now()))
-    saved = c.all('SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE a.phase_id = ?', (phase_id_of(c, parsed.phase),))
+    saved = c.all('SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE a.phase_id = ? AND a.is_hidden = 0',
+                  (phase_id_of(c, parsed.phase),))
     existing = {row['account_no']: row for row in saved}
     match_homeowners(c, parsed.rows, saved, parsed.phase)
     evidence = type_evidence(c, parsed)
@@ -663,6 +664,8 @@ def _upsert_account(c, row, block, existing, phase_id, user, period):
         return account_id, True
     if row['keep_name']:
         values.pop('name')
+    if existing['archived_status']:  # a workbook never takes a homeowner out of the archive
+        values.pop('status')
     changes = {key: value for key, value in values.items() if existing[key] != value}
     if changes:
         c.update('accounts', existing['id'], {**changes, 'updated_at': now, 'updated_by': user['id']})

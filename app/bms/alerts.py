@@ -27,7 +27,7 @@ def raise_alert(c, kind, key, title, link, severity='warn'):
 
 def sync_type_checks(c):
     """One alert while any homeowner's type still has to be confirmed (no water bill is made for them until then)."""
-    waiting = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> ''")
+    waiting = c.scalar("SELECT COUNT(*) FROM accounts WHERE type_check <> '' AND archived_status = ''")
     if waiting:
         raise_alert(c, 'type_check', 'all', f'{waiting:,} homeowner{"" if waiting == 1 else "s"} get no water bill until the type '
                     '(residential or commercial) is checked.', '/type-checks', 'warn')
