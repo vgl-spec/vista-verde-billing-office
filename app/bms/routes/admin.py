@@ -434,43 +434,102 @@ def rates_page(req):
     return _page(req, 'Water rates', body, 'rates')
 
 
+RATE_START_HINT = (f'A month\'s bills use the rates in force on the {cycle.RATE_DAY}th of that month. To change December\'s bills, '
+                   f'start on December 1 to {cycle.RATE_DAY}; a later day changes January\'s. To fix a typo, save the version '
+                   'again with the same start date: the newest one counts, and draft bills follow it.')
+# A rate this many times higher or lower than the one it replaces is asked about before saving (a slip of the finger).
+RATE_JUMP = 2
+
+
 @route('GET', '/admin/rates/new', roles=ADMIN)
 def new_rates_page(req):
     with db.connect() as c:
         config = billing.plan_config(billing.current_plan(c) or billing.get_plan(c, '6f1d0000-0000-4000-8000-0000000000a1'))
+    typed = {name: _peso_text(config[category][kind][index]) for name, category, kind, index, _ in RATE_PLAN_FIELDS}
+    return _page(req, 'New water rates', _rates_form(req, typed), 'rates', parent=('Water rates', '/admin/rates'))
+
+
+def _rates_form(req, typed, problem=''):
     groups = []
     for category in billing.CATEGORIES:
-        group = [ui.field(label, name, value=_peso_text(config[category][kind][index]), attrs='inputmode="decimal"')
+        group = [ui.field(label, name, value=typed.get(name, ''), attrs='inputmode="decimal"')
                  for name, cat, kind, index, label in RATE_PLAN_FIELDS if cat == category]
         groups.append(ui.section(category.title(), ui.join(group)))
     fields = ui.join([
-        ui.field('Name of this version', 'label', hint='For example: November 2026 brackets'),
-        ui.field('Starts on', 'effective_from', type='date', hint='Bills for months from this date use the new rates.'),
-        ui.field('Why are the rates changing?', 'note', type='textarea', attrs='maxlength="300"',
+        problem,
+        ui.field('Name of this version', 'label', value=typed.get('label', ''), hint='For example: November 2026 brackets'),
+        ui.field('Starts on', 'effective_from', type='date', value=typed.get('effective_from', ''), hint=RATE_START_HINT),
+        ui.field('Why are the rates changing?', 'note', type='textarea', value=typed.get('note', ''), attrs='maxlength="300"',
                  hint='For example: board resolution of Nov 2026; temporary until March. Shown in the rates history.'),
         *groups,
     ])
-    body = ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'))
-    return _page(req, 'New water rates', body, 'rates', parent=('Water rates', '/admin/rates'))
+    return ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'))
 
 
 @route('POST', '/admin/rates/new', roles=ADMIN)
 def create_rates(req, c):
+    # Any refusal shows the form again with everything typed: sixteen amounts are too many to type twice.
+    try:
+        return _save_rates(req, c)
+    except UserError as error:
+        problem = ui.notice(str(error), 'danger')
+    except _BigChange as change:
+        problem = ui.join([ui.notice(str(change), 'warn'),
+                           ui.checkbox('Yes, these amounts are right', 'confirm_jump', hint='Tick this, then press Save new rates again.')])
+    typed = {key: req.form.get(key, '') for key in ('label', 'effective_from', 'note', *(field[0] for field in RATE_PLAN_FIELDS))}
+    body = ui.join([ui.heading('New water rates', crumbs=[('Admin', '/admin'), ('Water rates', '/admin/rates'), 'New water rates']),
+                    _tabs('rates'), _rates_form(req, typed, problem)])
+    raise ShowPage('New water rates', body, active='admin', status=400)
+
+
+class _BigChange(Exception):
+    """Amounts far from the version they replace: saved only once the person ticks that they are right."""
+
+
+def _save_rates(req, c):
     label = req.text('label', 'Name of this version', limit=120)
     effective_from = req.date('effective_from', 'Start date')
     note = req.text('note', 'Why the rates are changing', limit=300, multiline=True)
     if c.scalar('SELECT 1 FROM rate_plans WHERE label = ? AND effective_from = ?', (label, effective_from)):
-        raise UserError('A rate version with this name and start date already exists.')
+        raise UserError('A rate version with this name and start date already exists. To fix a typo, give it another name, '
+                        'for example "' + label + ' (fixed)".')
     config = {category: {'minimums': [None, None], 'steps': [None] * len(billing.STEP_LABELS)} for category in billing.CATEGORIES}
+    cents = {}
     for name, category, kind, index, field_label in RATE_PLAN_FIELDS:
-        cents = req.pesos(name, f'{category.title()} {field_label}')
-        config[category][kind][index] = _cents_text(cents)
+        cents[name] = req.pesos(name, f'{category.title()} {field_label}')
+        if cents[name] <= 0:
+            raise UserError(f'{category.title()} {field_label} must be more than ₱0.')
+        config[category][kind][index] = _cents_text(cents[name])
     billing.validate_plan_config(config)
+    for category in billing.CATEGORIES:
+        minimums = [cents[f'{category}_min_{i}'] for i in range(len(billing.MINIMUM_LABELS))]
+        steps = [cents[f'{category}_step_{i}'] for i in range(len(billing.STEP_LABELS))]
+        if minimums != sorted(minimums) or steps != sorted(steps):
+            raise UserError(f'The {category} amounts go down somewhere: each bracket must cost the same or more than the one before it.')
+    replaced = billing.current_plan(c, effective_from)
+    if replaced and req.form.get('confirm_jump') != 'yes':
+        jumps = _rate_jumps(billing.plan_config(replaced), cents)
+        if jumps:
+            raise _BigChange(f'These amounts are more than {RATE_JUMP} times higher or lower than in "{replaced["label"]}": '
+                             + '; '.join(jumps) + '. Check them for a typo.')
     plan_id = c.insert('rate_plans', {'label': label, 'config': json.dumps(config, sort_keys=True), 'effective_from': effective_from,
                                       'note': note, 'created_at': db.now(), 'created_by': req.user['id']})
     audit.log(c, req.user, 'rate_plan.create', 'rate_plan', plan_id, None,
               {'label': label, 'effective_from': effective_from, 'config': config}, reason=note)
-    return Redirect('/admin/rates', ('success', f'New rates saved. They apply from {statements.long_date(effective_from)}.'))
+    drafts = cycle.refresh_drafts_to_rates(c)
+    first = effective_from[:7] if int(effective_from[8:]) <= cycle.RATE_DAY else statements.add_months(effective_from[:7], 1)
+    worked = f' {drafts} draft bill{"s" if drafts != 1 else ""} worked out again.' if drafts else ''
+    return Redirect('/admin/rates', ('success', f'New rates saved. They apply from {statements.long_date(effective_from)}: '
+                                                f'bills of {statements.month_label(first)} onward.{worked}'))
+
+
+def _rate_jumps(old_config, cents):
+    jumps = []
+    for name, category, kind, index, field_label in RATE_PLAN_FIELDS:
+        old = parse_pesos(old_config[category][kind][index])
+        if old > 0 and not old / RATE_JUMP <= cents[name] <= old * RATE_JUMP:
+            jumps.append(f'{category} {field_label} {format_pesos(old)} to {format_pesos(cents[name])}')
+    return jumps
 
 
 def _cents_text(cents):

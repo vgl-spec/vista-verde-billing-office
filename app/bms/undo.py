@@ -314,6 +314,7 @@ def _restore_rates(c, user, entry, before, after, reason):
                                      'created_at': now, 'created_by': user['id']})
     audit.log(c, user, 'rate_plan.create', 'rate_plan', new_id, {'config': json.loads(plan['config'])},
               {'label': label, 'effective_from': plan['effective_from'], 'config': config}, reason=reason, reverts_id=entry['id'])
+    cycle.refresh_drafts_to_rates(c)
 
 
 def _restore_role(c, user, entry, before, after, reason):

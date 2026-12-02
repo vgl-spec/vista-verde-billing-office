@@ -896,11 +896,33 @@ def replace_meter(req, c):
 
 # --- bills: building -------------------------------------------------------------------------------------
 
+# A month's bills use the rate version in force on this day of the month (Admin > New water rates says so).
+RATE_DAY = 11
+
+
 def plan_for(c, period):
-    plan = billing.current_plan(c, statements.day_in(period, 11).isoformat())
+    plan = billing.current_plan(c, statements.day_in(period, RATE_DAY).isoformat())
     if plan is None:
         raise UserError('No water rate is in effect for this billing month. Ask the administrator to add one.')
     return plan
+
+
+def refresh_drafts_to_rates(c):
+    """Work every draft out again whose month now falls under another rate version; how many changed.
+
+    A draft keeps the amounts it was made with and issuing posts them as they are, so a new (or corrected, or undone)
+    rate version must reach the drafts at once."""
+    drafts = c.all("SELECT id, period, rate_plan_id FROM bills WHERE status = 'draft' ORDER BY period")
+    plans, settings, changed = {}, None, 0
+    for bill in drafts:
+        if bill['period'] not in plans:
+            plans[bill['period']] = plan_for(c, bill['period'])
+        plan = plans[bill['period']]
+        if bill['rate_plan_id'] != plan['id']:
+            settings = settings or statements.office_settings(c)
+            refresh_draft(c, bill['id'], plan, settings)
+            changed += 1
+    return changed
 
 
 def system_loss_line(usage, bulk):
@@ -1186,9 +1208,13 @@ def issue_bills(req, c):
     looked_at = {b['id'] for b in unchecked + stale}
     dues_paid = [b for b in drafts if b['id'] not in looked_at and b['account_id'] in paid_ahead
                  and json.loads(b['detail'])['dues_months'] == 1]
-    waiting = {b['id'] for b in unchecked + stale + dues_paid}
+    looked_at |= {b['id'] for b in dues_paid}
+    # Made under another rate version (one saved or undone since, or brought in by sync): never issue old prices.
+    month_plan = plan_for(c, period) if drafts else None
+    old_rates = [b for b in drafts if b['id'] not in looked_at and b['rate_plan_id'] != month_plan['id']]
+    waiting = {b['id'] for b in unchecked + stale + dues_paid + old_rates}
     drafts = [b for b in drafts if b['id'] not in waiting]
-    for bill in stale:
+    for bill in stale + old_rates:
         refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
     for bill in dues_paid:
         refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c), dues_months=0)
@@ -1214,7 +1240,9 @@ def issue_bills(req, c):
         message += f' {len(stale)} not issued: the type was changed, so the amounts were worked out again. Check them, then issue.'
     if dues_paid:
         message += f' {len(dues_paid)} not issued: the dues were paid at the cashier meanwhile, so they were taken off. Check them, then issue.'
-    if held or unchecked or stale or dues_paid:
+    if old_rates:
+        message += f' {len(old_rates)} not issued: the water rates changed, so the amounts were worked out again. Check them, then issue.'
+    if held or unchecked or stale or dues_paid or old_rates:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))
 
