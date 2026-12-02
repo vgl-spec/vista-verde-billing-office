@@ -52,7 +52,8 @@ def type_checks_page(req):
             keys=[r['id'] for r in rows])
         back = ui.esc(urlencode({**query, 'page': page}))
         parts.append(ui.join([ui.raw('<div class="wide">'), ui.form('/type-checks', req.user['csrf'], ui.join([
-            table, ui.raw(f'<input type="hidden" name="back" value="{back}">'), ui.remarks()]), 'Save the chosen types'), ui.raw('</div>')]))
+            table, ui.raw(f'<input type="hidden" name="back" value="{back}">'), ui.remarks()]), 'Save the chosen types',
+            confirm='Save the chosen types? Their water bills use the rates of these types.'), ui.raw('</div>')]))
         parts.append(ui.pagination(page, pages, '/type-checks?' + urlencode(query), total=total, noun='homeowner'))
     else:
         parts.append(ui.empty('No homeowner matches these filters.' if query else 'Every homeowner has a confirmed type.'))

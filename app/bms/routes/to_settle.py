@@ -85,7 +85,8 @@ def _notes_table(req, c, limit):
                  'ORDER BY n.created_at, n.id LIMIT ? OFFSET ?', limit)
     return ui.table(['Left', 'By', 'About', 'Note', ''],
                     [[db.office_minute(r['created_at']), r['by_name'], _about(r), r['words'],
-                      ui.form(f"{HOME}/notes/{r['id']}/done", req.user['csrf'], ui.remarks(), 'Mark as done')] for r in rows],
+                      ui.form(f"{HOME}/notes/{r['id']}/done", req.user['csrf'], ui.remarks(), 'Mark as done',
+                              confirm='Mark this note as done? It leaves the list for everyone.')] for r in rows],
                     empty='No notes are waiting.', fixed_order=True, keys=[r['id'] for r in rows])
 
 

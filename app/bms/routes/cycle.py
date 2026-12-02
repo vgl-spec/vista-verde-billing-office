@@ -1088,7 +1088,9 @@ def bills_page(req):
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
         ui.join(['Make draft bill for this homeowner' if account else 'Make draft bills for everyone with a reading',
-                 ui.dot('Do this next')]))
+                 ui.dot('Do this next')]),
+        confirm='' if account else f'Make the draft bills of {statements.month_label(period)} for everyone with a reading? '
+                                   'Nothing is charged until they are issued.')
     query.update(sort.params)
     print_link = ui.button_link('/cycle/bills/print?' + urlencode({'period': period}), 'Print issued statements', kind='secondary')
     lead = f"{statements.month_label(period)}" + (f" · {account['name']} ({account['account_no']})" if account else '')
@@ -1340,7 +1342,8 @@ def _draft_tools(req, bill, detail, settings):
     remove_rows = [[statements.other_line_label(line), ui.money(line['amount_cents']), ui.form(
         f'/cycle/bills/{bill_id}/charges/remove', req.user['csrf'],
         ui.join([ui.raw(f'<input type="hidden" name="index" value="{index}">'), editing.version_fields(version, {}),
-                 ui.reason('Why remove it?')]), 'Remove', danger=True)]
+                 ui.reason('Why remove it?')]), 'Remove', danger=True,
+        confirm=f'Remove “{statements.other_line_label(line)}” from this draft bill?')]
         for index, line in enumerate(detail['other_lines'])]
     dues_form = ui.form(f'/cycle/bills/{bill_id}/dues', req.user['csrf'], ui.join([ui.field(
         'Months of dues on this bill', 'months', type='number', value=detail['dues_months'],

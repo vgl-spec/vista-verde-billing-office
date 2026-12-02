@@ -48,6 +48,8 @@ def reports_home(req):
         ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier.'),
         ('/reports/aging', 'Unpaid balances', 'Who owes, and for how long: 0–30, 31–60, 61–90 and over 90 days.'),
         ('/reports/disconnections', 'Disconnection list', 'Homeowners past the allowed delay, with printable notice letters.'),
+        ('/reports/phase-totals', 'Totals per phase', 'Each month’s water use and amount to collect per phase, like the office’s '
+                                                      'yearly sheets, with every homeowner behind each total.'),
         ('/reports/consumption', 'Water use and system loss', 'Water used per phase compared with the Maynilad bulk rate.'),
         ('/reports/usage', '3-month comparison', 'Each homeowner’s last three months of water use, odd ones flagged.'),
         ('/alerts', 'Alerts', 'Everything that needs someone’s attention.'),
@@ -501,7 +503,9 @@ def _alert_row(req, alert, can_resolve):
         action = ui.form(f"/alerts/{alert['id']}/reopen", req.user['csrf'], '', 'Not done yet', quiet=True) if can_resolve else ''
         return [ui.pill('Done', 'neutral'), what, since, link, action]
     severity = {'urgent': ui.pill('Urgent', 'danger'), 'warn': ui.pill('Check', 'warn'), 'info': ui.pill('Note', 'info')}[alert['severity']]
-    action = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done') if can_resolve else ''
+    action = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done',
+                     confirm=f'Mark “{alert["title"]}” as done for everyone? It leaves the bell on every computer. '
+                             'You can open it again from Alerts, Done.') if can_resolve else ''
     return [severity, alert['title'], since, link, action]
 
 

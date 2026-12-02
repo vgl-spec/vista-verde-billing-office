@@ -175,7 +175,8 @@ def _excel_section(req):
     form = ui.form(f'{PAGE}/excel', req.user['csrf'],
                    ui.field('Excel workbook (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
                             hint='The monthly SOA workbook of any phase, of this month or an older one. Up to 25 MB.'),
-                   'Add the missing readings', multipart=True)
+                   'Add the missing readings', multipart=True,
+                   confirm='Add the missing readings from this workbook? Only empty months are filled in; readings already saved are kept.')
     return ui.section('Take them from a workbook', form, lead=(
         'Adds only the readings that are missing. Nothing already in the system changes: no reading, name, type or balance. '
         'A file already imported can be used. Each added reading is in the activity log and can be taken back there.'))

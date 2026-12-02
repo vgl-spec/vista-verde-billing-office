@@ -656,6 +656,12 @@ html.sheet-open { overflow: hidden; }
 .ledger td .hint { display: block; }
 .ledger tr[hidden] { display: none !important; }
 .ledger tfoot td { border-top: 2px solid var(--line-strong); border-bottom: 0; font-weight: 700; }
+/* Totals per phase: the office's thirteen-column yearly sheet and its homeowner lists must fit a laptop screen. */
+.dense-table .ledger { font-size: 0.875rem; }
+.dense-table .ledger th, .dense-table .ledger td { padding-inline: 0.4rem; }
+.dense-table .grid-sub { font-size: 0.8rem; }
+/* One bracket per line, never broken inside: "11–20 m³: 10 × ₱70.00 = ₱700.00". */
+.bill-step { display: block; white-space: nowrap; font-size: 0.875rem; }
 .table-empty { color: var(--muted); text-align: center; }
 
 /* Sortable headers: server links on paged tables, buttons added by app.js on the rest. Same look. */

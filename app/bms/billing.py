@@ -54,7 +54,7 @@ def calculate(previous, present, plan, category):
     usage = parse_reading(present) - parse_reading(previous)
     if usage < 0:
         raise UserError('Present reading cannot be lower than the previous reading. Check for a meter replacement or a typing mistake.')
-    minimums, steps = _plan_rates(plan, category)
+    minimums, steps = plan_rates(plan, category)
     tier = 0 if usage <= MINIMUM_CEILINGS[0] else 1
     lines = [BillLine(f'{MINIMUM_LABELS[tier]} (minimum)', None, None, minimums[tier])]
     for index, rate_cents in enumerate(steps):
@@ -76,10 +76,11 @@ def validate_plan_config(config):
     if not isinstance(config, dict) or set(config) != set(CATEGORIES):
         raise UserError('A rate plan needs both residential and commercial rates.')
     for category in CATEGORIES:
-        _plan_rates(config, category)
+        plan_rates(config, category)
 
 
-def _plan_rates(plan, category):
+def plan_rates(plan, category):
+    """(minimums, steps) of one type in centavos; UserError when the plan is incomplete."""
     try:
         entry = plan[category]
         minimums = [parse_pesos(value) for value in entry['minimums']]

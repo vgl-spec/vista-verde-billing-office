@@ -152,7 +152,8 @@ def settings_page(req):
         return _page(req, 'Settings', body, 'settings', 'Office details and billing rules.')
     fields = ui.join([fields, editing.version_fields(version, _settings_text(values)), editing.lock_marker(*SETTINGS_LOCK),
                       ui.reason('Why are the settings being changed?')])
-    body = status + ui.form('/admin/settings', req.user['csrf'], fields, 'Save settings')
+    body = status + ui.form('/admin/settings', req.user['csrf'], fields, 'Save settings',
+                            confirm='Save these settings? Every homeowner’s next bills use them.')
     return _page(req, 'Settings', body, 'settings', 'Office details and billing rules.')
 
 
@@ -318,10 +319,12 @@ def user_page(req):
         ui.facts([('Username', user['username']), ('Name', user['display_name']), ('Role', dict(ROLE_OPTIONS)[user['role']]),
                   ('Status', 'Active' if user['active'] else 'Turned off')]),
         ui.section('Change role', ui.form(f'{base}/role', req.user['csrf'], ui.join([
-            ui.select('Role', 'role', ROLE_OPTIONS, value=user['role']), ui.reason('Why is the role being changed?')]), 'Save role')),
+            ui.select('Role', 'role', ROLE_OPTIONS, value=user['role']), ui.reason('Why is the role being changed?')]), 'Save role',
+            confirm='Change this person’s role? It changes what they can see and do.')),
         ui.section('Reset password', ui.form(f'{base}/reset', req.user['csrf'], ui.join([ui.field(
             'New temporary password', 'password', type='password', hint=f'At least {auth.PASSWORD_MIN_LENGTH} characters. They must change it at their next sign in.',
-            attrs='autocomplete="new-password"'), ui.reason('Why is it being reset?')]), 'Reset password')),
+            attrs='autocomplete="new-password"'), ui.reason('Why is it being reset?')]), 'Reset password',
+            confirm='Reset this person’s password? Their old password stops working.')),
         ui.section(toggle_label, ui.form(f'{base}/active', req.user['csrf'], ui.reason(), toggle_label, danger=bool(user['active']),
                                         confirm='Yes, turn it off' if user['active'] else '')),
     ])
@@ -463,7 +466,8 @@ def _rates_form(req, typed, problem=''):
                  hint='For example: board resolution of Nov 2026; temporary until March. Shown in the rates history.'),
         *groups,
     ])
-    return ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'))
+    return ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'),
+                   confirm='Save these water rates? Every bill from their start month on uses them, and draft bills are worked out again.')
 
 
 @route('POST', '/admin/rates/new', roles=ADMIN)
@@ -584,7 +588,8 @@ def maynilad_page(req):
         ui.notice('From the Maynilad bill each month. The system works out the rate per m³ the way the office does: '
                   'total bill ÷ cubic metres, and system loss amount ÷ its cubic metres.'),
         pick, result,
-        ui.section(f'Figures for {month}', ui.form('/admin/maynilad', req.user['csrf'], fields, 'Save and update draft bills'),
+        ui.section(f'Figures for {month}', ui.form('/admin/maynilad', req.user['csrf'], fields, 'Save and update draft bills',
+                                                           confirm='Save the Maynilad bill? The system loss of every draft bill of this month is worked out again.'),
                    lead="Saving also recalculates this month's draft bills. Issued bills never change."),
         ui.section('Saved months', ui.table(['Billing month', 'Maynilad rate', 'System loss', 'Subsidy', 'Charged per m³'], history,
                                             empty='Nothing saved yet.', numeric_cols=(1, 2, 3, 4))),
