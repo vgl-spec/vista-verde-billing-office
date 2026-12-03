@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from .. import UserError, billing, db, ui
 from ..http import MAX_BODY_UPLOAD, NotFound, Redirect, Response, route
-from ..importer import batches, workbook
+from ..importer import batches, members, workbook
 
 ADMIN = ('admin',)
 PAGE_SIZE = 20
@@ -33,6 +33,8 @@ FIX_LABELS = {
     'total_mismatch': 'Save this old balance', 'name_changed': 'Use the new name',
 }
 IMPORT_CRUMB = ('Import Excel', '/import')
+MEMBERS_PAGE = '/import/members'
+MEMBERS_PHASE = '2A'  # the one phase that pays monthly dues only (migration 0615)
 
 
 # --- upload --------------------------------------------------------------------------------------------
@@ -56,9 +58,48 @@ def _upload_page(req, problem='', status=200):
         ui.heading('Import Excel', 'Bring homeowners, readings and old balances in from the SOA workbook.'),
         ui.notice('Nothing changes until you press Apply on the next screen. The file itself is not kept.'),
         form,
+        _members_section(req),
         ui.section('Earlier imports', ui.table(['File', 'Phase', 'Billing month', 'Uploaded', 'Status'], rows, empty='No imports yet.')),
     ])
     return req.page('Import Excel', body, active='import', status=status)
+
+
+def _members_section(req):
+    form = ui.form(MEMBERS_PAGE, req.user['csrf'],
+                   ui.field('Member list (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
+                            hint=f'The list of members with a "PH {MEMBERS_PHASE}" sheet: number, Name, Address. Up to 25 MB.'),
+                   f'Add the Phase {MEMBERS_PHASE} homeowners', multipart=True,
+                   confirm=f'Add the homeowners on the PH {MEMBERS_PHASE} sheet of this list to Phase {MEMBERS_PHASE}? '
+                           'Homeowners already in the system are left as they are.')
+    return ui.section(f'Phase {MEMBERS_PHASE}: monthly dues only', form, lead=(
+        f'Phase {MEMBERS_PHASE} pays the association monthly dues only, so it has no SOA workbook. Its homeowners come from '
+        f'the member list: each gets the account number {MEMBERS_PHASE}-0001, {MEMBERS_PHASE}-0002 ... from the list\'s number. '
+        'Uploading the list again adds only the new names. They pay on the Cashier\'s Monthly dues tab.'))
+
+
+@route('POST', MEMBERS_PAGE, roles=ADMIN, raw=True, max_body=MAX_BODY_UPLOAD)
+def upload_members(req):
+    """Raw: reading the file takes seconds and must not hold the write lock. Sent twice, the second finds every member
+    already there and adds nothing; two at once, the UNIQUE (phase, account number) lets one of them add them."""
+    upload_file = req.files.get('workbook')
+    if upload_file is None or not upload_file.data:
+        return _upload_page(req, 'Choose the member list file first.', 400)
+    problem = workbook_problem(upload_file)
+    if problem:
+        return _upload_page(req, problem, 400)
+    try:
+        found = members.read_members(upload_file.data, MEMBERS_PHASE)
+        with db.transaction() as c:
+            added = members.add_members(c, req.user, MEMBERS_PHASE, found)
+    except UserError as error:
+        return _upload_page(req, f'{_short_name(upload_file.filename)}: {error}', 400)
+    except db.IntegrityError:  # the same list from two computers at once: the other one added them
+        return Response.redirect('/accounts', ('info', f'Another computer is adding the Phase {MEMBERS_PHASE} homeowners. '
+                                                       'Reload the list to see them.'))
+    already = len(found) - added
+    words = (f'{added} Phase {MEMBERS_PHASE} homeowners added' if added else f'No new Phase {MEMBERS_PHASE} homeowners')
+    return Response.redirect('/accounts', ('success' if added else 'info',
+                                           f'{words}; {already} were already in the system. The list has {len(found)} members.'))
 
 
 @route('POST', '/import', roles=ADMIN, raw=True, max_body=MAX_BODY_UPLOAD)
