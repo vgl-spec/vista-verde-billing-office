@@ -32,7 +32,7 @@ TEXT_SETTINGS = (
     ('payment_instructions', 'How to pay (printed on statements)', 400, True),
 )
 RATE_PLAN_FIELDS = tuple(
-    [(f'{category}_min_{index}', category, 'minimums', index, f'{label} (flat amount)')
+    [(f'{category}_min_{index}', category, 'minimums', index, f'{label} (whole bill)')
      for category in billing.CATEGORIES for index, label in enumerate(billing.MINIMUM_LABELS)]
     + [(f'{category}_step_{index}', category, 'steps', index, f'{label} (per m³)')
        for category in billing.CATEGORIES for index, label in enumerate(billing.STEP_LABELS)])
@@ -440,6 +440,7 @@ def rates_page(req):
 RATE_START_HINT = (f'A month\'s bills use the rates in force on the {cycle.RATE_DAY}th of that month. To change December\'s bills, '
                    f'start on December 1 to {cycle.RATE_DAY}; a later day changes January\'s. To fix a typo, save the version '
                    'again with the same start date: the newest one counts, and draft bills follow it.')
+MINIMUM_HINT = 'The whole bill for 6 to 10 m³, for example 600. It is not added to the 0–5 amount.'
 # A rate this many times higher or lower than the one it replaces is asked about before saving (a slip of the finger).
 RATE_JUMP = 2
 
@@ -455,7 +456,8 @@ def new_rates_page(req):
 def _rates_form(req, typed, problem=''):
     groups = []
     for category in billing.CATEGORIES:
-        group = [ui.field(label, name, value=typed.get(name, ''), attrs='inputmode="decimal"')
+        group = [ui.field(label, name, value=typed.get(name, ''), attrs='inputmode="decimal"',
+                          hint=MINIMUM_HINT if kind == 'minimums' and index == 1 else '')
                  for name, cat, kind, index, label in RATE_PLAN_FIELDS if cat == category]
         groups.append(ui.section(category.title(), ui.join(group)))
     fields = ui.join([
@@ -508,6 +510,10 @@ def _save_rates(req, c):
     for category in billing.CATEGORIES:
         minimums = [cents[f'{category}_min_{i}'] for i in range(len(billing.MINIMUM_LABELS))]
         steps = [cents[f'{category}_step_{i}'] for i in range(len(billing.STEP_LABELS))]
+        if minimums[1] <= minimums[0]:
+            # Office, 2026-12-03: "6-10 is another 300" was typed as 300, which would have billed 8 m³ at the 0-5 price.
+            raise UserError(f'{category.title()} 6–10 m³ is the whole bill for 6 to 10 m³ (for example ₱600 residential, ₱800 commercial), '
+                            'so it must be more than the 0–5 m³ amount. It is not added to the 0–5 amount.')
         if minimums != sorted(minimums) or steps != sorted(steps):
             raise UserError(f'The {category} amounts go down somewhere: each bracket must cost the same or more than the one before it.')
     replaced = billing.current_plan(c, effective_from)
