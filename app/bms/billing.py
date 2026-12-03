@@ -6,6 +6,7 @@ rates later never rewrites an existing bill.
 """
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -23,6 +24,7 @@ STEP_LABELS = ('11–20 m³', '21–30 m³', '31–40 m³', '41–50 m³', '51�
 TAKEN_BACK = 'taken back'
 READ = f"r.flag <> '{TAKEN_BACK}'"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
+SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of corrected 6–10 m³ copies
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,45 @@ def current_plan(c, on=None):
 
 def plan_config(plan_row):
     return json.loads(plan_row['config'])
+
+
+def cents_text(cents):
+    """Centavos as a rate plan stores them: '300', or '72.50' when there are centavos."""
+    return str(cents // 100) if cents % 100 == 0 else f'{Decimal(cents) / 100:.2f}'
+
+
+def correct_six_to_ten_typed_as_extra(c):
+    """Add a corrected copy of every rate version whose 6–10 m³ amount equals its 0–5 m³ amount; return how many.
+
+    The 6–10 m³ amount is the whole bill for 6 to 10 m³, but the office says "6-10 is another 300" (0-10 is ₱600
+    residential, ₱800 commercial, Gemma 2026-12-03) and saved 300 and 400, which bills 8 m³ at the 0-5 price. The copy
+    has the same start and is newer, so it is the version that counts; the typed version stays in the history. Only an
+    amount equal to 0–5 is read as "another"; any other low amount is left for a person. The copy's id comes from the
+    typed version's id, so running this again (every start) or on a second computer never adds a second copy.
+    """
+    corrected = 0
+    for plan in c.all('SELECT id, label, config, effective_from, note FROM rate_plans ORDER BY created_at'):
+        config = plan_config(plan)
+        try:
+            validate_plan_config(config)
+        except UserError:
+            continue  # an incomplete version bills nobody (calculate refuses it); nothing to correct
+        changed = False
+        for category in CATEGORIES:
+            minimums, _ = plan_rates(config, category)
+            if minimums[1] == minimums[0]:
+                config[category]['minimums'][1] = cents_text(minimums[0] * 2)
+                changed = True
+        copy_id = str(uuid.uuid5(SIX_TO_TEN_NAMESPACE, plan['id']))
+        if not changed or get_plan(c, copy_id):
+            continue
+        c.insert('rate_plans', {
+            'id': copy_id, 'label': f'{plan["label"]} (6–10 m³ as the whole bill)'[:120],
+            'config': json.dumps(config, sort_keys=True), 'effective_from': plan['effective_from'], 'created_at': db.now(),
+            'note': 'Corrected by an update: 6–10 m³ was saved as the amount added to 0–5 m³; '
+                    'it is saved here as the whole bill for 6 to 10 m³ (0–5 amount twice).'})
+        corrected += 1
+    return corrected
 
 
 # --- settings -----------------------------------------------------------------------------------

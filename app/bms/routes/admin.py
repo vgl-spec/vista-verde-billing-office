@@ -505,7 +505,7 @@ def _save_rates(req, c):
         cents[name] = req.pesos(name, f'{category.title()} {field_label}')
         if cents[name] <= 0:
             raise UserError(f'{category.title()} {field_label} must be more than ₱0.')
-        config[category][kind][index] = _cents_text(cents[name])
+        config[category][kind][index] = billing.cents_text(cents[name])
     billing.validate_plan_config(config)
     for category in billing.CATEGORIES:
         minimums = [cents[f'{category}_min_{i}'] for i in range(len(billing.MINIMUM_LABELS))]
@@ -542,12 +542,8 @@ def _rate_jumps(old_config, cents):
     return jumps
 
 
-def _cents_text(cents):
-    return str(cents // 100) if cents % 100 == 0 else f'{Decimal(cents) / 100:.2f}'
-
-
 def _peso_text(value):
-    return _cents_text(parse_pesos(value))
+    return billing.cents_text(parse_pesos(value))
 
 
 # --- Maynilad bill and system loss ------------------------------------------------------------------------------
