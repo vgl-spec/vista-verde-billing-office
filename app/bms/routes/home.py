@@ -66,7 +66,7 @@ def current_step(counts):
 
 def _load_counts(c, period):
     return c.one(
-        "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
+        f'SELECT (SELECT COUNT(*) FROM accounts a WHERE {billing.ON_WATER}) AS accounts, '
         "(SELECT COUNT(*) FROM readings WHERE period = ? AND flag <> 'taken back') AS readings, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
         f'{HELD_COUNT} AS held, '

@@ -95,7 +95,7 @@ def phase_totals(req):
         rows = c.all(_ROWS_SQL.format(extra='') + 'AND r.period >= ? AND r.period <= ?', (periods[0], periods[-1]))
         plans = {period: _plan(c, period) for period in {row['period'] for row in rows}}
         maynilad = _maynilad_figures(c, periods)
-        phases = load_phases(c)
+        phases = load_phases(c, water=True)
     cells = defaultdict(lambda: {'m3': Decimal(0), 'cents': 0, 'readings': 0, 'without': 0})
     for row in rows:
         cell = cells[(row['period'], row['phase_id'])]

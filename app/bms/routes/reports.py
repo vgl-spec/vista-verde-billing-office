@@ -339,7 +339,7 @@ def consumption_report(req):
             'SELECT a.phase_id, r.previous, r.present FROM readings r JOIN accounts a ON a.id = r.account_id '
             f'WHERE r.period = ? AND {billing.READ}',
             (period,))
-        phases = load_phases(c)
+        phases = load_phases(c, water=True)
         month_rates = billing.period_bulk_rates(c, period)
         loss_billed = c.scalar("SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l JOIN bills b ON b.id = l.bill_id "
                                "WHERE b.period = ? AND b.status = 'issued' AND l.kind = 'system_loss'", (period,))
@@ -415,13 +415,13 @@ def usage_report(req):
     with db.connect() as c:
         period = billing.current_period(c)
         months = [statements.add_months(period, -2), statements.add_months(period, -1), period]
-        phases = load_phases(c)
+        phases = load_phases(c, water=True)
         phase_id, search = _list_filters(req, phases)
         flag = req.list_filter('flag', USAGE_FLAGS)
         query = _filter_query(phase_id, search, flag=flag)
         sort = ui.Sort.from_query(req.query, '/reports/usage' + ('?' + urlencode(query) if query else ''), USAGE_SORT_COLUMNS)
         where, params = search_clause(search)
-        where = where.replace(' WHERE ', " WHERE a.status = 'active' AND ", 1) if where else " WHERE a.status = 'active'"
+        where = where.replace(' WHERE ', f' WHERE {billing.ON_WATER} AND ', 1) if where else f' WHERE {billing.ON_WATER}'
         if phase_id != 'all':
             where, params = where + ' AND a.phase_id = ?', params + (phase_id,)
         if flag != 'all':

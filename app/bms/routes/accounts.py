@@ -124,9 +124,11 @@ def search_clause(search):
     return clause, (pattern, pattern, pattern)
 
 
-def load_phases(c):
-    """Every phase of the village, in the office's order (1A, 1B ... 2, 3)."""
-    return c.all('SELECT id, code, name FROM phases ORDER BY code')
+def load_phases(c, *, water=False):
+    """Every phase of the village, in the office's order (1A, 1B ... 2, 3); with `water`, only the phases whose water
+    comes from the HOA (not Phase 2A, which pays monthly dues only), for the reading and water pages."""
+    only = ' WHERE dues_only = 0' if water else ''
+    return c.all(f'SELECT id, code, name, dues_only FROM phases{only} ORDER BY code')
 
 
 # --- add ---------------------------------------------------------------------------------------------------------

@@ -35,7 +35,7 @@ OTHER_COMPUTER = 'These readings were saved on another computer while you typed.
 def last_month_to_check(c):
     """The billing month once most of it is read; until then everybody would be listed, so the month before."""
     period = billing.current_period(c)
-    active = c.scalar("SELECT COUNT(*) FROM accounts WHERE status = 'active'")
+    active = c.scalar(f'SELECT COUNT(*) FROM accounts a WHERE {billing.ON_WATER}')
     read = c.scalar(f'SELECT COUNT(*) FROM readings r WHERE r.period = ? AND {billing.READ}', (period,))
     return period if read * 2 >= active else statements.add_months(period, -1)
 
@@ -86,7 +86,7 @@ def check_all(c, months, where='', params=()):
     if not months:
         return []
     marks = ', '.join('?' for _ in months)
-    active = f"a.status = 'active' AND {LISTED}"
+    active = f'{billing.ON_WATER} AND {LISTED}'
     accounts = c.all(f'SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE {active}{where} ORDER BY a.account_no, a.id', params)
     readings = defaultdict(dict)
     for row in c.all('SELECT r.account_id, r.period, r.previous, r.present, r.flag FROM readings r JOIN accounts a ON a.id = r.account_id '
@@ -118,7 +118,7 @@ def _missing_page(req, problem='', status=200):
     search = req.query.get('q', '').strip()[:80]
     kind = req.list_filter('kind', ('all', *KINDS))
     with db.connect() as c:
-        phases = load_phases(c)
+        phases = load_phases(c, water=True)
         phase_id = req.list_filter('phase', ('all', *(p['id'] for p in phases)))
         usual = last_month_to_check(c)
         known = sorted({usual, *(row['period'] for row in c.all('SELECT DISTINCT period FROM readings'))}, reverse=True)

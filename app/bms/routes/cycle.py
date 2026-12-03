@@ -108,7 +108,7 @@ def cycle_home(req):
 
 def _cycle_counts(c, period):
     return c.one(
-        "SELECT (SELECT COUNT(*) FROM accounts WHERE status = 'active') AS accounts, "
+        f'SELECT (SELECT COUNT(*) FROM accounts a WHERE {billing.ON_WATER}) AS accounts, '
         f'(SELECT COUNT(*) FROM readings r WHERE r.period = ? AND {READ}) AS readings, '
         f"(SELECT COUNT(*) FROM readings r WHERE r.period = ? AND r.flag <> '' AND {READ}) AS flagged, "
         "(SELECT COUNT(*) FROM bills WHERE period = ? AND status <> 'cancelled') AS bills, "
@@ -145,7 +145,8 @@ def move_period(c, user, current, target, *, reason='', reverts_id=None):
 
 # --- shared reading context ---------------------------------------------------------------------
 
-load_phases = account_routes.load_phases
+def load_phases(c):
+    return account_routes.load_phases(c, water=True)  # every page here is water work
 
 
 def _phase_clause(phase_id, phases):
@@ -245,7 +246,7 @@ def reading_flag(usage, history):
 
 def sync_readings_alert(c, period):
     missing = c.scalar(
-        "SELECT COUNT(*) FROM accounts a WHERE a.status = 'active' AND NOT EXISTS "
+        f'SELECT COUNT(*) FROM accounts a WHERE {billing.ON_WATER} AND NOT EXISTS '
         f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ})', (period,))
     if missing and period < billing.current_period(c):
         return  # an older month (a reading of it was taken back): the Missing readings page lists those
@@ -275,7 +276,7 @@ def route_sheets(req):
         period = billing.current_period(c)
         phases = load_phases(c)
         counts = {row['phase_id']: row['n'] for row in c.all(
-            "SELECT phase_id, COUNT(*) AS n FROM accounts WHERE status = 'active' GROUP BY phase_id")}
+            f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} GROUP BY a.phase_id')}
     # One sheet per phase (Phase 1D first), so each reader's pile stays within one phase.
     rows = [[phase['name'], f"{counts[phase['id']]:,}", ui.button_link(
         '/cycle/routes/print?' + urlencode({'phase': phase['id']}), 'Open printable sheet', kind='secondary')]
@@ -297,7 +298,7 @@ def route_sheet_print(req):
         phases = load_phases(c)
         phase_id = req.query.get('phase', 'all')
         phase_sql, phase_params = _phase_clause(phase_id, phases)
-        homeowners = c.all(f"SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE a.status = 'active'{phase_sql} "
+        homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE {billing.ON_WATER}{phase_sql} '
                            'ORDER BY a.account_no', phase_params)
         ctx = load_reading_context(c, [a['id'] for a in homeowners], period)
     phase_name = next((p['name'] for p in phases if p['id'] == phase_id), 'All phases')
@@ -344,7 +345,7 @@ def readings_grid(req):
         # Carried by the sort links, the pager and the save redirect.
         keep = {k: v for k, v in (('phase', phase_id), ('status', status), ('q', search)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/cycle/readings' + ('?' + urlencode(keep) if keep else ''), GRID_SORT_COLUMNS)
-        from_sql = f"FROM accounts a LEFT JOIN readings r ON r.account_id = a.id AND r.period = ? AND {READ} WHERE a.status = 'active'"
+        from_sql = f"FROM accounts a LEFT JOIN readings r ON r.account_id = a.id AND r.period = ? AND {READ} WHERE {billing.ON_WATER}"
         total = c.scalar(f'SELECT COUNT(*) {from_sql}{clause}', (period,) + params)
         pages = max(1, math.ceil(total / GRID_PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
@@ -354,7 +355,7 @@ def readings_grid(req):
         ctx = load_reading_context(c, [a['id'] for a in accounts], period)
         review = _review_panel(c, period, phase_sql + search_sql, phase_params + search_params)
         missing = {row['phase_id']: row['n'] for row in c.all(
-            "SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE a.status = 'active' AND NOT EXISTS "
+            f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} AND NOT EXISTS '
             f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ}) GROUP BY a.phase_id', (period,))}
     keep.update(sort.params)
     back = '/cycle/readings?' + urlencode({**keep, 'page': page})
@@ -462,7 +463,7 @@ def _review_panel(c, period, clause, params):
         "u.display_name AS entered_by, b.id AS bill_id, b.status AS bill_status "
         'FROM readings r JOIN accounts a ON a.id = r.account_id LEFT JOIN users u ON u.id = r.entered_by '
         "LEFT JOIN bills b ON b.account_id = a.id AND b.period = r.period AND b.status <> 'cancelled' "
-        f"WHERE r.period = ? AND a.status = 'active' AND {READ}{clause} ORDER BY a.account_no, a.id LIMIT ?",
+        f"WHERE r.period = ? AND {billing.ON_WATER} AND {READ}{clause} ORDER BY a.account_no, a.id LIMIT ?",
         (period,) + params + (MAX_REVIEW_ROWS + 1,))
     cut = len(rows) > MAX_REVIEW_ROWS
     rows = rows[:MAX_REVIEW_ROWS]
@@ -515,7 +516,7 @@ def save_readings(req, c):
     if not typed:
         return Redirect(back, ('info', 'No readings were typed, so nothing was saved.'))
     marks = ', '.join('?' for _ in typed)
-    accounts = c.all(f"SELECT id, account_no, name FROM accounts WHERE status = 'active' AND id IN ({marks}) ORDER BY account_no",
+    accounts = c.all(f'SELECT a.id, a.account_no, a.name FROM accounts a WHERE {billing.ON_WATER} AND a.id IN ({marks}) ORDER BY a.account_no',
                      tuple(typed))
     if len(accounts) != len(typed):
         raise UserError('Some rows belong to homeowners that are no longer active. Reload the page and try again.')

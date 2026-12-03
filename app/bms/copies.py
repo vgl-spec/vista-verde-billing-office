@@ -114,7 +114,7 @@ def save_excel(data_folder: Path):
         with db.connect() as c:
             period = billing.current_period(c)
             books = [(officebook.file_name(phase['code'], period), officebook.build(c, phase, period))
-                     for phase in c.all('SELECT id, code, name FROM phases ORDER BY code')]
+                     for phase in c.all('SELECT id, code, name FROM phases WHERE dues_only = 0 ORDER BY code')]  # 2A: no water workbook
         saved, blocked = [], []
         for folder in filter(None, (data_folder, second_folder(data_folder))):
             month = folder / EXCEL / f'{period} {statements.month_label(period).split()[0]}'
