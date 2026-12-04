@@ -354,6 +354,54 @@
     document.querySelectorAll('form[data-sum]').forEach(refresh);
   }
 
+  // Cashier, monthly dues: how many months From and To make and what they cost, and the receipt number box of each later
+  // year (one receipt per year), filled with the next number until the cashier types one. A guide only: the server works
+  // out the months, the amount and the receipts again on save.
+  function setupDuesRange() {
+    const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const nextNumber = (text, step) => {
+      const match = /^(.*?)(\d+)$/.exec(text.trim());
+      return match ? match[1] + String(Number(match[2]) + step).padStart(match[2].length, '0') : '';
+    };
+    const refresh = (block) => {
+      const form = block.closest('form');
+      const from = form.querySelector('select[name="dues_from"]');
+      const to = form.querySelector('select[name="dues_to"]');
+      const costs = JSON.parse(block.dataset.duesCosts);
+      const years = JSON.parse(block.dataset.duesYears);
+      const periods = Array.from(from.options, (option) => option.value);
+      const chosen = periods.slice(periods.indexOf(from.value), periods.indexOf(to.value) + 1);
+      const needed = [...new Set(chosen.map((period) => years[period]))];
+      const first = form.querySelector('input[name="receipt_no"]');
+      form.querySelectorAll('[data-dues-year]').forEach((box) => {
+        const step = needed.indexOf(box.dataset.duesYear);
+        box.hidden = step < 1;
+        box.querySelectorAll('input').forEach((input) => {
+          input.disabled = box.hidden;
+          if (!box.hidden && input.dataset.typed !== 'yes' && first) input.value = nextNumber(first.value, step);
+        });
+      });
+      const output = block.querySelector('[data-dues-summary]');
+      if (!chosen.length) output.textContent = 'The month in To is before the month in From';
+      else if (chosen.some((period) => costs[period] === null)) output.textContent = 'A month here is already paid or is on a water statement';
+      else {
+        const total = chosen.reduce((sum, period) => sum + costs[period], 0);
+        output.textContent = `${chosen.length} month${chosen.length === 1 ? '' : 's'}, ${peso(total)}`
+          + (needed.length > 1 ? `, on ${needed.length} receipts (one for each year)` : '');
+      }
+    };
+    const onChange = (event) => {
+      if (!(event.target instanceof Element)) return;
+      if (event.target.matches('input[data-dues-number]')) event.target.dataset.typed = 'yes';
+      const form = event.target.closest('form');
+      const block = form && form.querySelector('[data-dues-range]');
+      if (block && !event.target.matches('input[data-dues-number]')) refresh(block);
+    };
+    document.addEventListener('input', onChange);
+    document.addEventListener('change', onChange);
+    document.querySelectorAll('[data-dues-range]').forEach(refresh);
+  }
+
   // Ticking clock showing the SERVER's time in Manila (UTC+8, no daylight saving), never the laptop's: the server
   // stamps every payment, so its clock is the one staff must check. The laptop only measures time passing since load.
   function setupLiveClock() {
@@ -1062,6 +1110,7 @@
     setupLiveConsumption();
     setupCashCount();
     setupPaySum();
+    setupDuesRange();
     setupLiveClock();
     document.querySelectorAll('[data-theme-toggle]').forEach((button) => {
       button.addEventListener('click', toggleTheme);

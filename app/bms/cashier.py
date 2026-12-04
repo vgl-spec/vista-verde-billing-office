@@ -215,7 +215,8 @@ def dues_amount(covered, new_periods, rate):
 
 def record_dues(c, user, account, months, receipt, *, first_period=None, imported_from=''):
     """Save one monthly dues payment; returns its id. Months not charged yet are charged by the same receipt, from
-    `first_period` (a billing month from `dues_first_periods`) when the receipt names the months, else from the billing month."""
+    `first_period` (a billing month from `dues_periods_offered`, sent by a cashier page of before From/To), else from the
+    billing month."""
     rate = dues_rate(c)
     entries = account_entries(c, account['id'])
     most = unpaid_dues_months(ledger.fifo_open_charges(entries), rate) + MAX_DUES_AHEAD
@@ -235,18 +236,109 @@ def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=
     return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
 
 
-def dues_first_periods(c):
-    """The billing months a dues receipt may start from when it names its months (Jorell, 2026-12-04: a receipt of
-    November 14 paid January to December 2026, and the system put it on October 2026 to September 2027). Two years back
-    covers a homeowner who never paid in the system (Phase 2A); a year ahead matches MAX_DUES_AHEAD."""
+def dues_periods_offered(c):
+    """The billing months a dues receipt may name (Jorell, 2026-12-04: a receipt of November 14 paid January to December
+    2026, and the system put it on October 2026 to September 2027). Two years back covers a homeowner who never paid in
+    the system (Phase 2A); a year ahead matches MAX_DUES_AHEAD."""
     current = billing.current_period(c)
     return [statements.add_months(current, offset) for offset in range(-DUES_MONTHS_BACK, MAX_DUES_AHEAD + 1)]
+
+
+def dues_range(c, first, last):
+    """The billing months from `first` to `last`, both counted: "from October to November" is two months."""
+    offered = dues_periods_offered(c)
+    if first not in offered or last not in offered:
+        raise UserError('Choose the months of dues from the lists.')  # fail closed: a typed or stale month is refused
+    if last < first:
+        raise UserError('The month in "To" is before the month in "From". Choose the months again.')
+    return offered[offered.index(first):offered.index(last) + 1]
+
+
+def dues_years(periods):
+    """[(year, [billing months])]: the months split by the year of their dues month, oldest first. Each year gets a receipt
+    of its own (Jorell, 2026-12-04: paying a year ahead in October is one receipt for October to December and one for
+    January on)."""
+    groups = {}
+    for period in periods:
+        groups.setdefault(statements.dues_month(period)[:4], []).append(period)
+    return list(groups.items())
+
+
+def default_dues_range(entries, start):
+    """(From, To) the cashier sees first: From is the oldest month without dues paid (Jorell, 2026-12-04), To the billing
+    month `start`, or From when that is later (dues paid ahead)."""
+    aging = ledger.fifo_open_charges(entries)
+    unpaid = sorted(ch.period for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
+    charged = charged_dues_periods(entries)
+    if unpaid:
+        first = unpaid[0]
+    elif charged:
+        first = statements.add_months(max(charged), 1)
+    else:
+        first = start
+    return first, max([first, start] + unpaid)
+
+
+def dues_month_costs(entries, periods, rate):
+    """{billing month: centavos that month's dues cost on this receipt, or None when the month cannot be paid here}."""
+    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries)
+    return {period: _dues_month_cost(open_by_period, charged, period, rate) for period in periods}
+
+
+def plan_dues_months(entries, periods, rate):
+    """What paying the dues months `periods` covers: ([(open dues charge, centavos)], [months to charge]). Pure.
+
+    Each month is one month of dues: what is unpaid of its charge, or a new charge when the month has none. A month
+    already paid, or charged on a water statement, is refused, so a receipt never pays a month twice."""
+    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries)
+    covered, new_periods = [], []
+    for period in periods:
+        month = statements.month_label(statements.dues_month(period))
+        if _dues_month_cost(open_by_period, charged, period, rate) is None:
+            raise UserError(f'The dues of {month} are already paid, or they are on a water statement (pay those on the Water Bills '
+                            'tab). Choose the months again.')
+        if period not in charged:
+            new_periods.append(period)
+            continue
+        remaining = rate
+        for charge in open_by_period[period]:
+            share = min(remaining, charge.open_cents)
+            covered.append((charge, share))
+            remaining -= share
+            if remaining == 0:
+                break
+    return covered, new_periods
+
+
+def record_dues_months(c, user, account, periods, receipt, *, imported_from=''):
+    """Save one dues receipt that names its months (`periods`, billing months from `dues_range`); returns its id."""
+    rate = dues_rate(c)
+    covered, new_periods = plan_dues_months(account_entries(c, account['id']), periods, rate)
+    return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
+
+
+def _dues_open_by_period(entries):
+    """{billing month: [unpaid monthly dues charges of that month]}. Dues brought from Excel as one balance have no
+    month of their own; they are paid with an amount."""
+    open_by_period = {}
+    for charge in ledger.fifo_open_charges(entries).open_charges:
+        if charge.purpose == 'dues' and charge.kind == 'dues' and charge.period:
+            open_by_period.setdefault(charge.period, []).append(charge)
+    return open_by_period
+
+
+def _dues_month_cost(open_by_period, charged, period, rate):
+    if period not in charged:
+        return rate
+    if period in open_by_period:
+        return min(rate, sum(charge.open_cents for charge in open_by_period[period]))
+    return None
 
 
 def _first_period(c, account, first_period):
     if not first_period:
         return dues_start(c, account['id'])
-    if first_period not in dues_first_periods(c):
+    if first_period not in dues_periods_offered(c):
         raise UserError('Choose the first month of dues from the list.')  # fail closed: a typed or stale month is refused
     return first_period
 

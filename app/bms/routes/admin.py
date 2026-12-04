@@ -239,7 +239,8 @@ def receipt_printing_page(req):
                  '3. If the details sit too far left, put a positive number in "Move everything right"; too high, a positive '
                  'number in "Move everything down". Save and test again. Leave the page at 215.9 × 279.4 (Letter), also for the '
                  'small receipt paper: that is how the printer sees it.') + ui.raw('</section>'))
-    lead = 'Only the details are printed onto the pre-printed Official Receipt. Adjust here once per printer.'
+    lead = ('Only the details are printed onto the pre-printed receipts. Each kind of receipt has its own adjustment, '
+            'set once per printer: the Acknowledgement Receipt starts from the Official Receipt\'s.')
     return _page(req, 'Receipt printing', ui.join(sections), 'receipts', lead)
 
 
@@ -273,7 +274,7 @@ def receipt_test_page(req):
     with db.connect() as c:
         values = receipts.calibration(c, form_key)
     crumbs = [('Admin', '/admin'), ('Receipt printing', '/admin/receipts'), 'Test page']
-    page = receipt_document(req, 'Receipt test page', crumbs, receipts.sample_model(), values, '', test=True)
+    page = receipt_document(req, 'Receipt test page', crumbs, receipts.sample_model(), values, '', form_key=form_key, test=True)
     return Response(200, page.encode('utf-8'))
 
 

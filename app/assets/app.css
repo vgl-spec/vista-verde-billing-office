@@ -1014,8 +1014,8 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   .doc-page:last-of-type { break-after: auto; }
   .doc-page + .doc-page { margin-top: 0; }
   /* The page margin is already the space at the outer edges of the two copies. */
-  .soa-copy:first-child, .rc-copy:first-child { padding-left: 0; }
-  .soa-copy:last-child, .rc-copy:last-child { padding-right: 0; }
+  .soa-copy:first-child { padding-left: 0; }
+  .soa-copy:last-child { padding-right: 0; }
   .soa-copy:last-child .soa-copy-label { right: 0; }
 }
 
@@ -1120,63 +1120,6 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rs-line { min-width: 12rem; border-bottom: 1px solid var(--ink); }
 .rs-foot { margin-top: 0.6rem; color: var(--muted); font-size: 0.85rem; }
 .ack { margin-top: 1rem; border: 1px solid var(--line); }
-/* Acknowledgement Receipt: our own layout, after the office's "RECEIPT" booklet (particulars box on the left,
-   "received from ... the sum of Pesos ..." on the right). One A4 landscape sheet = homeowner's copy | office copy,
-   cut down the middle. Sizes are in mm/pt so the screen preview and the paper match. */
-.rc-sheet { display: grid; grid-template-columns: 1fr 1fr; max-width: 297mm; margin: 0 auto; padding: 8mm 0; }
-/* Arial, not the app font: the app font draws zeros with a slash, which looked like a misprint on receipts. */
-.rc-copy { display: flex; flex-direction: column; gap: 4mm; min-width: 0; padding: 0 8mm; font-family: Arial, "Helvetica Neue", sans-serif;
-           font-size: 10pt; line-height: 1.3; }
-.rc-copy + .rc-copy { border-left: 1px dashed var(--ink); }
-.rc-copy-label { font-size: 8pt; font-weight: 700; letter-spacing: 0.08em; text-align: right; text-transform: uppercase; }
-.rc-org { display: flex; align-items: center; justify-content: center; gap: 3mm; text-align: center; }
-.rc-logo { width: 16mm; height: auto; }
-.rc-org-name { font-size: 10.5pt; font-weight: 700; line-height: 1.2; text-transform: uppercase; }
-.rc-org-unit { font-size: 13pt; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
-.rc-org-line { color: var(--muted); font-size: 8.5pt; }
-.rc-title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 1mm 4mm; padding: 1.5mm 0;
-            border-block: 2px solid var(--ink); font-size: 11pt; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
-.rc-no { white-space: nowrap; }
-.rc-no strong { font-size: 14pt; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
-.rc-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5mm; align-items: start; }
-.rc-box { padding: 2mm 2.5mm; border: 1px solid var(--ink); }
-.rc-box-title { margin: 1mm 0; font-size: 8.5pt; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
-.rc-lines { width: 100%; border-collapse: collapse; }
-.rc-lines th, .rc-lines td { padding: 1mm 0.5mm; border-bottom: 1px solid var(--line-strong); text-align: left; vertical-align: top; overflow-wrap: break-word; }
-.rc-lines th { font-size: 8.5pt; }
-.rc-lines .num { width: 1%; padding-left: 2mm; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.rc-lines tfoot th, .rc-lines tfoot td { border-top: 1px solid var(--ink); border-bottom: 0; font-weight: 700; }
-.rc-checks { display: grid; gap: 1mm; margin: 0; padding: 0; list-style: none; }
-.rc-checks li { display: flex; align-items: center; gap: 2mm; }
-.rc-tick { display: inline-grid; place-items: center; flex: none; width: 3.5mm; height: 3.5mm; border: 1px solid var(--ink); }
-/* Drawn, not a ✓ character: the office fonts have no check mark glyph. */
-.rc-tick.is-on::after { content: ""; width: 1mm; height: 2mm; margin-top: -0.4mm; border: solid var(--ink); border-width: 0 2px 2px 0;
-                        transform: rotate(45deg); }
-.rc-balance { display: flex; justify-content: space-between; gap: 2mm; margin-top: 2mm; padding-top: 1.5mm;
-              border-top: 1px solid var(--ink); font-weight: 700; }
-.rc-fill { display: grid; gap: 3mm; margin: 0; }
-.rc-fill > div { display: grid; gap: 0.5mm; }
-.rc-fill dt { color: var(--muted); font-size: 8.5pt; }
-.rc-fill dd { margin: 0; padding-bottom: 0.8mm; border-bottom: 1px solid var(--ink); font-weight: 700; overflow-wrap: anywhere; }
-.rc-sub { display: block; font-weight: 400; }
-.rc-figure { white-space: nowrap; }
-.rc-signature { display: grid; justify-items: center; width: min(100%, 60mm); margin: 10mm 0 0 auto; }
-.rc-sign-img { height: 12mm; max-width: 100%; object-fit: contain; }
-.rc-sign { display: grid; justify-items: center; width: 100%; padding-top: 1mm; border-top: 1px solid var(--ink); font-size: 8.5pt; }
-.rc-sign-name { font-size: 9.5pt; font-weight: 700; }
-@media screen and (max-width: 899.98px) {
-  .rc-sheet { grid-template-columns: 1fr; padding: 1rem 16px; }
-  .rc-copy { padding: 0; }
-  .rc-copy + .rc-copy { margin-top: 6mm; padding-top: 4mm; border-top: 1px dashed var(--ink); border-left: 0; }
-}
-@media screen and (max-width: 520px) { .rc-grid { grid-template-columns: 1fr; } }
-@media print {
-  /* A4 landscape minus the 16 mm side margins (print-landscape.css): each copy is exactly half the sheet wide. */
-  .rc-sheet { width: 265mm; max-width: none; padding: 0; break-inside: avoid; }
-  .rc-copy { gap: 5mm; font-size: 11pt; }
-  .rc-signature { margin-top: 14mm; }
-}
-
 /* Daily collection report: one landscape page per fund, the split columns, the cash and the pieces for the bank. */
 .dc-sheet { max-width: 297mm; }
 .dc-head { margin-bottom: 0.75rem; }

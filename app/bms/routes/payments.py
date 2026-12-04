@@ -1,4 +1,5 @@
 """Cashier, payment list, voids (and bringing a voided payment back) and bill cancellation."""
+import dataclasses
 import json
 import math
 from datetime import date
@@ -25,13 +26,10 @@ PAYMENTS_CRUMB = ('Payments', '/payments')
 # The cashier's three tabs (office request 2026-11-24): water bills, monthly dues and miscellaneous are separate
 # transactions, each with its own receipt. Keys are ledger purposes: the money pays only that kind of charge.
 PAY_PURPOSES = {'bill': 'Water Bills', 'dues': 'Monthly Dues', 'misc': 'Miscellaneous'}
-# The papers each tab may give, the usual one first: water bills always get the pre-printed Water Management Official
-# Receipt; dues and fees get the handwritten Service Invoice (setup visit, 2026-11-30), an AR or an OR if it runs out.
-# The papers offered on each tab, the first one chosen. Jorell, 2026-12-04: no more Acknowledgement Receipts; dues and
-# fees are printed on the association's pre-printed receipt, which takes the water receipt's layout ("OR").
-TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('OR', 'SI'), 'misc': ('OR', 'SI')}
-# Also accepted when sent: a cashier page opened before that update still offers the AR, a known paper that prints.
-STILL_ACCEPTED = {'dues': ('AR',), 'misc': ('AR',)}
+# The papers offered on each tab, the first one chosen. Water bills always get the pre-printed Water Management Official
+# Receipt. Dues and fees (Jorell, 2026-12-04): the OR, the Acknowledgement Receipt or the handwritten Service Invoice; the
+# AR is no longer our A4 page but printed with the water receipt's layout, like the OR.
+TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('OR', 'AR', 'SI'), 'misc': ('OR', 'AR', 'SI')}
 HANDWRITTEN = 'SI'
 # What a person can confirm at the window (NeedsConfirm.code) -> the note the office finds on To settle, '' when the
 # payment needs nothing more done.
@@ -44,6 +42,7 @@ CONFIRMABLE = {
     'unopened': 'Saved before the drawer of the day was opened. Its cash must not be in the opening count.',
 }
 DUPLICATE_MARKS = ('-B', '-C', '-D', '-E', '-F', '-G', '-H')
+MAX_TOGETHER = 4   # receipts saved by one press: at most one dues receipt for each year the months can reach
 MAX_CARRIED_FIELDS = 40
 PURPOSE_SHORT = {'bill': 'Water bill', 'dues': 'Dues', 'misc': 'Misc', '': 'Balance'}
 # Sortable columns of the paged lists: column index -> public key, and key -> SQL (whitelists).
@@ -133,11 +132,13 @@ def _account_card(req, c, account, tab):
                      'current': key == tab, 'dot': owed[key] > 0} for key, label in PAY_PURPOSES.items()])
     fields = [ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'
                      f'<input type="hidden" name="purpose" value="{ui.esc(tab)}">')]
-    dues = _dues_select(entries, aging, rate, cashier.dues_start(c, account['id']), paid_through)
+    start = cashier.dues_start(c, account['id'])
     if tab == 'bill':
+        dues = _dues_select(entries, aging, rate, start, paid_through)
         fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
     elif tab == 'dues':
-        fields += [dues, _dues_first_field(c), _dues_amount_field(), _receipt_fields(c, tab)]
+        fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through), _dues_amount_field(),
+                   _receipt_fields(c, tab, years=sorted({statements.dues_month(p)[:4] for p in cashier.dues_periods_offered(c)}))]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
@@ -218,19 +219,33 @@ def _dues_with_water(c, dues_select, owed_dues):
         ui.raw('</div>')])
 
 
-def _dues_first_field(c):
-    """The month the receipt starts paying, when it names its months ("JAN 2026 - DEC 2026 MD"). Months are dues months,
-    as the office names them (the statement of November collects October's dues)."""
-    options = [('', 'The next unpaid month (usual)')] + [
-        (period, statements.month_label(statements.dues_month(period))) for period in cashier.dues_first_periods(c)]
-    return ui.select('First month paid', 'dues_from', options, value='', required=False,
-                     hint='Only when the receipt names its months, for example January to December 2026. Unpaid months are '
-                          'still paid first; months already paid are skipped.')
+def _dues_range_fields(c, entries, aging, rate, start, paid_through):
+    """From and To: the months the dues receipt names, both counted (Jorell, 2026-12-04). Months are dues months, as the
+    office names them (the statement of November collects October's dues). The summary and the receipt box of each later
+    year follow the choice in the browser; the server works the months and the amount out again on save."""
+    offered = cashier.dues_periods_offered(c)
+    first, last = (min(max(period, offered[0]), offered[-1]) for period in cashier.default_dues_range(entries, start))
+    options = [(period, statements.month_label(statements.dues_month(period))) for period in offered]
+    costs = cashier.dues_month_costs(entries, offered, rate) if rate > 0 else dict.fromkeys(offered)
+    years = {period: statements.dues_month(period)[:4] for period in offered}
+    with_months = sum(ch.open_cents for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
+    without_months = cashier.dues_owed(aging) - with_months
+    hint = (f"{format_pesos(rate)} a month · "
+            + (f"paid through {statements.month_label(statements.dues_month(paid_through))}" if paid_through else 'none paid yet')
+            + '. From starts at the oldest month not paid. A payment that reaches the next year is saved as one receipt per year.')
+    if without_months > 0:
+        hint += (f' {format_pesos(without_months)} of dues brought from the Excel statements has no months: pay it with '
+                 '"Or another dues amount".')
+    return ui.join([
+        ui.raw(f"<div class=\"pay-parts\" data-dues-range data-dues-costs='{json.dumps(costs)}' data-dues-years='{json.dumps(years)}'>"),
+        ui.select('From', 'dues_from', options, value=first),
+        ui.select('To', 'dues_to', options, value=last, hint=hint),
+        ui.raw('<p class="pay-total">Months paid: <output data-dues-summary>—</output></p></div>')])
 
 
 def _dues_amount_field():
     return ui.field('Or another dues amount', 'dues_amount', required=False, attrs='inputmode="decimal" autocomplete="off" data-sum-dues',
-                    hint='Only when it is not whole months: part of a month, or the amount on the receipt.')
+                    hint='Only when it is not whole months: part of a month, or the amount on the receipt. It starts at the month in From.')
 
 
 def _total_line():
@@ -247,18 +262,24 @@ def _last_used(c, receipt_type, purpose):
     return f'Last one recorded: {last}.' if last else ''
 
 
-def _receipt_fields(c, tab):
-    """Water bills always use the pre-printed Official Receipt; dues and fees the association's pre-printed receipt, or a
-    handwritten Service Invoice."""
+def _receipt_fields(c, tab, *, years=()):
+    """Water bills always use the pre-printed Official Receipt; dues and fees a pre-printed receipt (OR or AR, both printed
+    with the water receipt's layout) or a handwritten Service Invoice. `years`: the dues tab's box for the receipt of each
+    later year, shown in the browser only when the months chosen reach that year."""
     allowed = TAB_RECEIPTS[tab]
     number_attrs = f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'
     last = _last_used(c, allowed[0], tab)
     if len(allowed) == 1:
         return ui.field(f'{receipts.RECEIPT_TYPES[allowed[0]]} number', 'receipt_no', attrs=number_attrs,
                         hint=f'The number printed on the Water Management receipt. {last}'.strip())
-    words = {'SI': 'Service Invoice (SI), handwritten', 'OR': 'Receipt (OR), printed on the pre-printed receipt'}
+    words = {'OR': 'Official Receipt (OR), printed on the pre-printed receipt',
+             'AR': 'Acknowledgement Receipt (AR), printed on the pre-printed receipt', 'SI': 'Service Invoice (SI), handwritten'}
+    later = [ui.raw(f'<div data-dues-year="{ui.esc(year)}">') + ui.field(
+        f'Receipt number for the {year} dues', f'receipt_no_{year}', required=False, attrs=number_attrs + ' data-dues-number',
+        hint=f'Each year of dues has its own receipt. Needed only when the months reach {year}.') + ui.raw('</div>') for year in years]
+    first_hint = 'The number on the receipt you give' + (', for the first year of the months' if years else '') + f'. {last}'
     return ui.join([ui.select('Receipt given', 'receipt_type', [(key, words[key]) for key in allowed], value=allowed[0]),
-                    ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give. {last}'.strip(), attrs=number_attrs)])
+                    ui.field('Receipt number', 'receipt_no', hint=first_hint.strip(), attrs=number_attrs), *later])
 
 
 def _dues_select(entries, aging, rate, period, paid_through):
@@ -365,8 +386,7 @@ def _record_payment(req, c):
         purpose = req.choice('purpose', PAY_PURPOSES, 'payment type')
         allowed = TAB_RECEIPTS[purpose]
         # A one-paper tab sends no choice; any other paper (e.g. an AR for water) is refused.
-        receipt_type = allowed[0] if len(allowed) == 1 and 'receipt_type' not in req.form else req.choice(
-            'receipt_type', allowed + STILL_ACCEPTED.get(purpose, ()), 'receipt')
+        receipt_type = allowed[0] if len(allowed) == 1 and 'receipt_type' not in req.form else req.choice('receipt_type', allowed, 'receipt')
     elif 'pay_form' not in req.form:
         # A cashier page opened before the update had one amount box and an "OR number": it paid water bills with an OR.
         purpose, receipt_type = 'bill', 'OR'
@@ -406,12 +426,13 @@ def _record_payment(req, c):
         _check_twin(c, HANDWRITTEN, dues_receipt_no, 'dues_twin', confirmed)
 
     receipt = cashier.Receipt(receipt_type, number, paid_on, method, payer_name, bool(confirmed & {'late', 'unopened'}))
+    later_years = []   # the dues receipts of the later years, when the months chosen reach the next year
     if who == 'later':
         payment_id = _record_name_later(req, c, purpose, receipt)
     elif purpose == 'bill':
         payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt, allow_over='over' in confirmed)
     elif purpose == 'dues':
-        payment_id = _record_dues(req, c, account, receipt, confirmed)
+        payment_id, *later_years = _record_dues_tab(req, c, account, receipt, confirmed)
     else:
         kind, details = _typed_misc(req)
         payment_id = cashier.record_misc(c, req.user, account, kind, details, req.pesos('misc_amount', 'Amount paid'), receipt)
@@ -422,6 +443,12 @@ def _record_payment(req, c):
                         ('success', f'{receipt_type} {number}, {ui.money(saved)}, saved. Choose its homeowner later on Cashier > To settle.'))
     target = f'/payments/{payment_id}/done'
     message = f"Payment of {ui.money(saved)} saved for {payer_name or account['name']}."
+    if later_years:
+        marks = ', '.join('?' for _ in later_years)
+        saved += c.scalar(f'SELECT SUM(amount_cents) FROM payments WHERE id IN ({marks})', later_years)
+        target += '?' + urlencode({'with': ','.join(later_years)})
+        message = (f"Monthly dues of {ui.money(saved)} saved for {account['name']} on {len(later_years) + 1} receipts, "
+                   'one for each year. Print or write each one.')
     if with_dues:
         dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled), confirmed)
         _leave_notes(req, c, dues_id, confirmed & {'dues_twin', 'dues_number'})
@@ -477,6 +504,29 @@ def _typed_misc(req):
     # A page opened before the update had no list of kinds: what was typed is then the whole description.
     kind = req.choice('misc_kind', ledger.MISC_KINDS, 'kind of miscellaneous payment') if 'misc_kind' in req.form else 'others'
     return kind, req.text('misc_details', 'What the miscellaneous payment is for', limit=cashier.MAX_MISC_DETAILS, required=kind == 'others')
+
+
+def _record_dues_tab(req, c, account, receipt, confirmed):
+    """[payment id, ...]: the dues tab's From and To, one receipt per year of the months (Jorell, 2026-12-04). An amount
+    typed instead, or a page of before From/To (a number of months), is one receipt as before."""
+    if 'dues_to' not in req.form or req.form.get('dues_amount', '').strip():
+        return [_record_dues(req, c, account, receipt, confirmed)]
+    periods = cashier.dues_range(c, req.form.get('dues_from', '').strip(), req.form.get('dues_to', '').strip())
+    ids, numbers = [], {receipt.number, req.form.get('receipt_no', '').strip()}
+    for index, (year, months) in enumerate(cashier.dues_years(periods)):
+        this = receipt if index == 0 else _later_year_receipt(req, c, receipt, year, numbers, confirmed)
+        numbers.add(this.number)
+        ids.append(cashier.record_dues_months(c, req.user, account, months, this))
+    return ids
+
+
+def _later_year_receipt(req, c, receipt, year, numbers, confirmed):
+    """The receipt of one later year of dues: its own number, checked like the first one."""
+    typed = req.text(f'receipt_no_{year}', f'Receipt number for the {year} dues', limit=MAX_RECEIPT_LENGTH)
+    if typed in numbers:
+        raise UserError(f'The {year} dues need a receipt of their own: type a number different from the other receipt.')
+    _check_twin(c, receipt.type, typed, 'twin', confirmed)
+    return dataclasses.replace(receipt, number=_number_to_use(c, receipt.type, typed, 'number', confirmed))
 
 
 def _record_dues(req, c, account, receipt, confirmed):
@@ -537,27 +587,21 @@ def payment_done(req):
         model = receipts.load_receipt(c, req.params['id'])
         if model is None:
             raise NotFound('That payment was not found.')
-        dues = receipts.load_receipt(c, req.query['with']) if req.query.get('with') else None
+        # The other receipts saved with it: the handwritten dues receipt of a water payment, or the dues of later years.
+        others = [receipts.load_receipt(c, other_id) for other_id in req.query.get('with', '').split(',')[:MAX_TOGETHER] if other_id]
     payment = model['payment']
-    if dues and dues['payment']['account_id'] != payment['account_id']:
+    if any(other is None or other['payment']['account_id'] != payment['account_id'] for other in others):
         raise NotFound('That payment was not found.')
-    receipt_type = payment['receipt_type']
-    printable = receipt_type in receipts.PRINTABLE_TYPES
     actions = [ui.button_link('/payments/cashier', 'Next payer')]
-    if printable:
-        label = 'Print on the receipt' if receipt_type == 'OR' else 'Print acknowledgement receipt'
-        actions.insert(0, ui.button_link(f"/payments/{payment['id']}/receipt", label))
+    for saved in [model, *others]:
+        if saved['payment']['receipt_type'] in receipts.PRINTABLE_TYPES:
+            words = 'Print on the receipt' + (f" {receipts.receipt_label(saved['payment'])}" if others else '')
+            actions.insert(len(actions) - 1, ui.button_link(f"/payments/{saved['payment']['id']}/receipt", words))
     if not payment['is_hidden']:
         actions.append(ui.button_link(f"/payments/cashier?account={payment['account_id']}", 'Another payment for this homeowner',
                                       kind='secondary'))
-    if receipt_type == 'OR':
-        guide = ui.notice(f"Put Official Receipt no. {payment['receipt_no']} in the printer, then press "
-                          '“Print on the receipt”. Only the details print, into the blanks of the receipt.', 'info')
-    elif printable:
-        guide = ui.notice('Print the Acknowledgement Receipt on plain A4 paper: the homeowner’s copy and the office copy '
-                          'come out side by side. Cut down the middle.', 'info')
-    else:
-        guide = _write_by_hand(model)
+    receipt_type = payment['receipt_type']
+    guide = ui.join([_print_or_write(saved) for saved in [model, *others]])
     facts = [('Received from', payment['name'] if payment['is_hidden'] else f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[receipt_type]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])), ('Paid by', METHODS[payment['method']]),
@@ -566,7 +610,6 @@ def payment_done(req):
     body = ui.join([
         ui.heading('Payment saved', actions=ui.join(actions), crumbs=[CASHIER_CRUMB, 'Payment saved']),
         guide,
-        _write_by_hand(dues) if dues else '',
         ui.facts(facts),
         ui.section('How this payment was applied', ui.table(['Paid towards', 'Amount'],
                                                             [[label, ui.money(cents)] for label, cents in model['particulars']],
@@ -575,44 +618,39 @@ def payment_done(req):
     return req.page('Payment saved', body, active='payments')
 
 
-def _write_by_hand(model):
+def _print_or_write(model):
     payment = model['payment']
-    return ui.notice(f"Write {receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']} by hand: "
-                     f"{format_pesos(payment['amount_cents'])} from {payment['name']}, {model['paid_for']}.", 'info')
+    paper = f"{receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']}"
+    if payment['receipt_type'] in receipts.PRINTABLE_TYPES:
+        return ui.notice(f'Put {paper} in the printer, then press “Print on the receipt”. Only the details print, into the '
+                         f"blanks of the receipt: {format_pesos(payment['amount_cents'])}, {model['paid_for']}.", 'info')
+    return ui.notice(f"Write {paper} by hand: {format_pesos(payment['amount_cents'])} from {payment['name']}, {model['paid_for']}.", 'info')
 
 
 @route('GET', '/payments/{id}/receipt', roles=CASHIER_ROLES)
 def print_receipt(req):
-    """An Official Receipt: only the details, placed for the pre-printed sheet fed into the printer.
-    An Acknowledgement Receipt: our own layout on plain A4 landscape, homeowner's copy and office copy."""
+    """An Official or Acknowledgement Receipt: only the details, placed for the pre-printed sheet fed into the printer,
+    each paper with its own printing adjustment."""
     with db.connect() as c:
         model = receipts.load_receipt(c, req.params['id'])
         if model is None or model['payment']['receipt_type'] not in receipts.PRINTABLE_TYPES:
             raise NotFound('Only Official and Acknowledgement Receipts are printed. A Service Invoice is written by hand.')
-        values = receipts.calibration(c, 'OR')
-        settings = statements.office_settings(c)
+        form_key = model['payment']['receipt_type']
+        values = receipts.calibration(c, form_key)
         image = signature_url(c, model['payment']['created_by'])
     payment = model['payment']
     label = receipts.receipt_label(payment)
     crumbs = [CASHIER_CRUMB, PAYMENTS_CRUMB, (label, f"/payments/{payment['id']}"), 'Print']
-    if payment['receipt_type'] == 'OR':
-        return Response(200, receipt_document(req, f'Receipt {label}', crumbs, model, values, image).encode('utf-8'))
-    toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}'
-                     '<button class="btn btn-primary" type="button" data-print>Print</button>'
-                     '<p class="muted">Plain A4 paper, landscape: the homeowner’s copy and the office copy side by side. '
-                     'Cut down the middle.</p></div>')
-    page = ui.document(f'Receipt {label}', toolbar + receipts.render_acknowledgement(model, settings, signature_url=image),
-                       stylesheet='print-landscape.css')
-    return Response(200, page.encode('utf-8'))
+    return Response(200, receipt_document(req, f'Receipt {label}', crumbs, model, values, image, form_key=form_key).encode('utf-8'))
 
 
-def receipt_document(req, title, crumbs, model, values, image, *, test=False):
-    """The Official Receipt page: instructions on screen, then the details on a page the size of the form."""
+def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR', test=False):
+    """A pre-printed receipt's page: instructions on screen, then the details on a page the size of the form."""
     if test:
         what = ('Test page: the gray guides print too. Print it on plain paper and hold it over a real receipt against '
                 'the light to see how far off the details are.')
     else:
-        what = (f"Put Official Receipt no. {model['payment']['receipt_no']} in the printer. "
+        what = (f"Put {receipts.RECEIPT_TYPES[form_key]} no. {model['payment']['receipt_no']} in the printer. "
                 'Only the black details print; the gray form below is a guide on screen.')
     adjust = ('<a href="/admin/receipts">Adjust where it prints</a>' if req.user['role'] == 'admin'
               else 'If the details land off the lines, ask the administrator to adjust the receipt printing.')
@@ -621,8 +659,8 @@ def receipt_document(req, title, crumbs, model, values, image, *, test=False):
                      f'<p class="muted">{ui.esc(what)} In the print window choose paper size Letter '
                      f'({values["width"]:g} × {values["height"]:g} mm), Margins: None, Scale: Actual size (Default when there is no such choice). '
                      f'The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
-    sheet = receipts.render_official(model, signature_url=image)
-    href = f'/receipts/OR/layout.css?v={receipts.layout_version(values)}'
+    sheet = receipts.render_official(model, form_key=form_key, signature_url=image)
+    href = f'/receipts/{form_key}/layout.css?v={receipts.layout_version(values)}'
     return ui.document(title, toolbar + sheet, body_class='doc-body rp-body' + (' rp-test' if test else ''), layout_href=href)
 
 

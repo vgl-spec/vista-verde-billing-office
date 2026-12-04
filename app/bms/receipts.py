@@ -4,17 +4,19 @@ The office's papers (decided 2026-11-24, changed at the setup visit of 2026-11-3
   OR  Official Receipt         the pre-printed Water Management "RECEIPT" booklet. Always used for water bills. The
                                system prints ONLY the details onto the sheet fed into the printer, with the office's
                                own words (the office used to type them into a blank Word page).
-  SI  Service Invoice          the HOA's handwritten booklet, the usual paper for monthly dues and miscellaneous fees:
-                               the cashier types its number, nothing is printed.
-  AR  Acknowledgement Receipt  our own layout on plain A4, landscape: the homeowner's copy and the office copy side
-                               by side. Kept for when the booklet runs out.
+  SI  Service Invoice          the HOA's handwritten booklet for monthly dues and miscellaneous fees: the cashier types
+                               its number, nothing is printed.
+  AR  Acknowledgement Receipt  for dues and fees, printed like the OR: only the details, with the water receipt's
+                               layout (Jorell, 2026-12-04; it was our own A4 page until then). Its own number series and
+                               its own printing adjustment, since its pad sits a little differently in the printer.
 
 OR positions are in mm from the top-left of a Letter page, measured from the office's own Word pages (2026-11-30),
 which print right on the office's Epson LX-310: that driver knows only Letter, whatever the size of the sheet fed into
-it. Printers feed paper slightly differently, so the form has a calibration (paper size, shift, stretch) an
+it. Printers feed paper slightly differently, so each form has a calibration (paper size, shift, stretch) an
 administrator adjusts from a test print (Admin > Receipt printing). The on-screen preview draws the form's own lines in
 gray; they never print except on the test page.
 """
+import dataclasses
 import hashlib
 import json
 import re
@@ -28,8 +30,6 @@ from .money import pesos_in_words
 METHOD_LABELS = {'cash': 'Cash', 'check': 'Check', 'gcash': 'GCash', 'bank': 'Bank transfer', 'other': 'Other'}
 RECEIPT_TYPES = {'OR': 'Official Receipt', 'AR': 'Acknowledgement Receipt', 'SI': 'Service Invoice'}
 PRINTABLE_TYPES = ('OR', 'AR')
-COPY_LABELS = ("Homeowner's copy", 'Office copy')
-WATER_OFFICE = 'Water Management'   # the sub-title on the office's water receipt and statement
 # What a payment line paid for, in the words printed on the receipt.
 PURPOSE_WORDS = {'bill': 'water bill', 'dues': 'monthly dues', 'misc': 'miscellaneous fees', '': 'account balance'}
 # The booklet's own words for a charge, short enough for its narrow particulars column.
@@ -95,6 +95,7 @@ FORMS = {
                 ('line', 146, 103.0, 42), ('text', 150, 104.0, 'Authorized Signature')),
     ),
 }
+FORMS['AR'] = dataclasses.replace(FORMS['OR'], name='Acknowledgement Receipt (AR), dues and fees')
 
 CALIBRATION_FIELDS = (  # key, label, low, high
     ('width', 'Page width (mm)', 50, 330), ('height', 'Page height (mm)', 50, 330),
@@ -246,6 +247,7 @@ def water_months(allocations):
 def particular_rows(allocations):
     """[(row key, label to print or '', cents)] for the Official Receipt's particulars box, plus the total row."""
     fixed, extras = defaultdict(int), defaultdict(int)
+    dues_months = {a.charge.period for a in allocations if a.charge is not None and a.charge.kind == 'dues'}
     for allocation in allocations:
         charge = allocation.charge
         is_water = charge is None or (charge.kind != 'dues' and charge.purpose == 'bill')
@@ -255,6 +257,9 @@ def particular_rows(allocations):
             extras[LOSSES_LABEL] += allocation.cents
         elif charge is None:
             extras[ADVANCE_LABEL] += allocation.cents
+        elif charge.kind == 'dues' and len(dues_months) > 1:
+            # A year of dues does not fit the one blank row month by month; the months are on the "as payment for" line.
+            extras[SHORT_KIND['dues']] += allocation.cents
         else:
             extras[short_label(charge)] += allocation.cents
     rows = [(key, '', fixed[key]) for key, _, _ in _OR_ROWS if fixed.get(key)]
@@ -286,9 +291,12 @@ def office_period_words(allocations):
 # --- printing ---------------------------------------------------------------------------------------------
 
 def calibration(c, form_key):
-    """The form's calibration: stored values over the measured defaults."""
+    """The form's calibration: stored values over the measured defaults. Until the AR has its own, it prints where the
+    office set the OR, which already fits the office's printer."""
     form = FORMS[form_key]
     stored = c.scalar('SELECT value FROM settings WHERE key = ?', (f'receipt_form_{form_key}',))
+    if stored is None and form_key != 'OR':
+        stored = c.scalar("SELECT value FROM settings WHERE key = 'receipt_form_OR'")
     values = {'width': form.paper[0], 'height': form.paper[1], 'offset_x': 0, 'offset_y': 0, 'scale_x': 100, 'scale_y': 100}
     values.update(json.loads(stored) if stored else {})
     if lies_on_its_side(values):  # saved by an older version, or typed the wrong way round
@@ -348,11 +356,11 @@ def layout_css(form_key, values):
     return '\n'.join(out) + '\n'
 
 
-def render_official(model, *, signature_url=''):
-    """The details of one payment placed for the pre-printed Official Receipt. Gray guides are for the screen only."""
+def render_official(model, *, form_key='OR', signature_url=''):
+    """The details of one payment placed for a pre-printed receipt (OR or AR). Gray guides are for the screen only."""
     e = ui.esc
     payment = model['payment']
-    form = FORMS['OR']
+    form = FORMS[form_key]
     amount = payment['amount_cents']
     details = {
         # Every detail is worded as the office types it on this receipt: short date, the phase instead of the address.
@@ -405,62 +413,6 @@ def sample_model():
     return {'payment': payment, 'allocations': allocations, 'paid_for': f"Water bill {statements.period_span('2026-11')}",
             'is_full': True, 'still_owed_cents': 0, 'balance_after_cents': 0, 'is_water': True}
 
-
-# --- the Acknowledgement Receipt (our own layout, plain paper) -----------------------------------------------
-
-def render_acknowledgement(model, settings, *, signature_url=''):
-    """One A4 landscape sheet: the homeowner's copy and the office copy of the same acknowledgement receipt."""
-    halves = ''.join(_acknowledgement_copy(model, settings, label, signature_url) for label in COPY_LABELS)
-    return ui.raw(f'<article class="doc doc-page rc-sheet">{halves}</article>')
-
-
-def _acknowledgement_copy(model, settings, copy_label, signature_url):
-    e = ui.esc
-    payment = model['payment']
-    amount = payment['amount_cents']
-    merged = defaultdict(int)  # two lines with the same words (e.g. two old balances) are one line on paper
-    for allocation in model['allocations']:
-        merged[short_label(allocation.charge)] += allocation.cents
-    rows = ''.join(f'<tr><td>{e(label)}</td><td class="num">{_figure(cents)}</td></tr>' for label, cents in merged.items())
-    unit = WATER_OFFICE if model['is_water'] else 'Homeowners Association'
-    voided = ('<p class="soa-draft">VOIDED. This payment was cancelled; this is not a valid receipt.</p>'
-              if payment['status'] == 'voided' else '')
-    image = f'<img class="rc-sign-img" src="{e(signature_url)}" alt="Signature">' if signature_url else ''
-    paid_for = ('Full payment: ' if model['is_full'] else 'Partial payment: ') + model['paid_for']
-    return f"""<section class="rc-copy" aria-label="{e(copy_label)}">
-<p class="rc-copy-label">{e(copy_label)}</p>
-{voided}
-<header class="rc-org"><img class="rc-logo" src="/assets/vistaverde-logo.png" alt="" width="64" height="64">
-  <div><p class="rc-org-name">{e(settings['association_name'])}</p><p class="rc-org-unit">{e(unit)}</p>
-  <p class="rc-org-line">{e(settings['association_address'])}</p></div></header>
-<p class="rc-title"><span>{e(RECEIPT_TYPES['AR'])}</span><span class="rc-no">No. <strong>{e(payment['receipt_no'])}</strong></span></p>
-<div class="rc-grid">
-  <div class="rc-box">
-    <p class="rc-box-title">In payment of:</p>
-    <table class="rc-lines"><thead><tr><th>Particulars</th><th class="num">Amount</th></tr></thead>
-    <tbody>{rows}</tbody>
-    <tfoot><tr><th>Total</th><td class="num">{ui.money(amount)}</td></tr></tfoot></table>
-    <p class="rc-box-title">Form of payment:</p>
-    {_methods(payment['method'])}
-    <p class="rc-balance"><span>Balance</span><span>{ui.money(model['still_owed_cents'])}</span></p>
-  </div>
-  <dl class="rc-fill">
-    <div><dt>Date</dt><dd>{e(statements.long_date(payment['paid_on']))}</dd></div>
-    <div><dt>Received from</dt><dd>{e(payment['name'])}<span class="rc-sub">{e(payment['address'])}</span></dd></div>
-    <div><dt>The sum of Pesos</dt><dd>{e(pesos_in_words(amount))} <span class="rc-figure">({ui.money(amount)}) only</span></dd></div>
-    <div><dt>In full / partial payment of</dt><dd>{e(paid_for)}</dd></div>
-  </dl>
-</div>
-<div class="rc-signature">{image}<p class="rc-sign"><span class="rc-sign-name">{e(payment['cashier'] or '')}</span>Authorized signature</p></div>
-</section>"""
-
-
-def _methods(method):
-    """Cash / Check boxes as on the office's booklet; GCash or a bank transfer is written in as a third, ticked line."""
-    choices = [('cash', 'Cash'), ('check', 'Check')] + ([] if method in ('cash', 'check') else [(method, METHOD_LABELS[method])])
-    items = ''.join(f'<li><span class="rc-tick{" is-on" if key == method else ""}" aria-hidden="true"></span>{ui.esc(label)}'
-                    f'{"<span class=sr> (ticked)</span>" if key == method else ""}</li>' for key, label in choices)
-    return f'<ul class="rc-checks">{items}</ul>'
 
 def _figure(cents):
     """Amounts as typed on the office's receipts: figures only, the ₱ is printed on the form."""
