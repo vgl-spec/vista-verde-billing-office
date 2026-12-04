@@ -97,9 +97,9 @@ def _run_startup_maintenance(c):
         alerts.raise_alert(c, 'policy_unconfirmed', 'billing-policy',
                            'Billing rules still need the office to confirm them (penalty, dues, rates).',
                            '/admin', 'warn')
-    corrected = billing.correct_six_to_ten_typed_as_extra(c)
-    if corrected:
-        print(f'{corrected} water rate version(s) corrected: 6–10 m³ is now the whole bill for 6 to 10 m³.', flush=True)
+    restored = billing.restore_ten_cubic_minimum(c)
+    if restored:
+        print(f'{restored} water rate version(s) put back: the minimum covers 0 to 10 m³ again.', flush=True)
     _drafts_follow_rates(c)
 
 

@@ -27,7 +27,8 @@ READ = f"r.flag <> '{TAKEN_BACK}'"
 # monthly dues (Phase 2A: its water does not come from the HOA). Readings, sheets, counts and water workbooks use this.
 ON_WATER = "a.status = 'active' AND a.phase_id NOT IN (SELECT id FROM phases WHERE dues_only = 1)"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
-SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of corrected 6–10 m³ copies
+SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of the withdrawn 6–10 m³ = ₱600 copies
+TEN_CUBIC_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010a0')  # ids of the office versions put back
 
 
 @dataclass(frozen=True)
@@ -120,38 +121,30 @@ def cents_text(cents):
     return str(cents // 100) if cents % 100 == 0 else f'{Decimal(cents) / 100:.2f}'
 
 
-def correct_six_to_ten_typed_as_extra(c):
-    """Add a corrected copy of every rate version whose 6–10 m³ amount equals its 0–5 m³ amount; return how many.
+def restore_ten_cubic_minimum(c):
+    """Put back the office's own version wherever the withdrawn December 3 update replaced it; return how many.
 
-    The 6–10 m³ amount is the whole bill for 6 to 10 m³, but the office says "6-10 is another 300" (0-10 is ₱600
-    residential, ₱800 commercial, Gemma 2026-12-03) and saved 300 and 400, which bills 8 m³ at the 0-5 price. The copy
-    has the same start and is newer, so it is the version that counts; the typed version stays in the history. Only an
-    amount equal to 0–5 is read as "another"; any other low amount is left for a person. The copy's id comes from the
-    typed version's id, so running this again (every start) or on a second computer never adds a second copy.
+    Gemma saved "correction of 6-10 cum rate" (starts 2026-12-03) with 6–10 m³ equal to 0–5 m³: ₱300 residential, ₱400
+    commercial. That update read it as a typing slip ("6-10 is another 300") and, at start-up, added a newer copy with
+    ₱600 / ₱800 (id uuid5(SIX_TO_TEN_NAMESPACE, typed id)). Jorell, 2026-12-04: the minimum is 0 to 10 m³ = ₱300
+    residential, ₱400 commercial, so that copy was wrong. Where it exists, a newer copy of the office's own version
+    (same start) makes the office's amounts count again; both stay in the history. Ids are derived, so running this at
+    every start or on a second computer adds nothing more.
     """
-    corrected = 0
-    for plan in c.all('SELECT id, label, config, effective_from, note FROM rate_plans ORDER BY created_at'):
-        config = plan_config(plan)
-        try:
-            validate_plan_config(config)
-        except UserError:
-            continue  # an incomplete version bills nobody (calculate refuses it); nothing to correct
-        changed = False
-        for category in CATEGORIES:
-            minimums, _ = plan_rates(config, category)
-            if minimums[1] == minimums[0]:
-                config[category]['minimums'][1] = cents_text(minimums[0] * 2)
-                changed = True
-        copy_id = str(uuid.uuid5(SIX_TO_TEN_NAMESPACE, plan['id']))
-        if not changed or get_plan(c, copy_id):
+    restored = 0
+    for plan in c.all('SELECT id, label, config, effective_from FROM rate_plans ORDER BY created_at'):
+        wrong_copy = str(uuid.uuid5(SIX_TO_TEN_NAMESPACE, plan['id']))
+        restore_id = str(uuid.uuid5(TEN_CUBIC_MINIMUM_NAMESPACE, plan['id']))
+        if not get_plan(c, wrong_copy) or get_plan(c, restore_id):
             continue
         c.insert('rate_plans', {
-            'id': copy_id, 'label': f'{plan["label"]} (6–10 m³ as the whole bill)'[:120],
-            'config': json.dumps(config, sort_keys=True), 'effective_from': plan['effective_from'], 'created_at': db.now(),
-            'note': 'Corrected by an update: 6–10 m³ was saved as the amount added to 0–5 m³; '
-                    'it is saved here as the whole bill for 6 to 10 m³ (0–5 amount twice).'})
-        corrected += 1
-    return corrected
+            'id': restore_id, 'label': f'{plan["label"]} (0–10 m³ minimum)'[:120],
+            'config': json.dumps(plan_config(plan), sort_keys=True), 'effective_from': plan['effective_from'],
+            'created_at': db.now(),
+            'note': 'Put back by an update: the minimum covers 0 to 10 m³ (office, December 4); '
+                    'the 6–10 m³ amount of ₱600 / ₱800 added by the December 3 update was wrong.'})
+        restored += 1
+    return restored
 
 
 # --- settings -----------------------------------------------------------------------------------
