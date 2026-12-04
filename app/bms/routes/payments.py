@@ -27,7 +27,11 @@ PAYMENTS_CRUMB = ('Payments', '/payments')
 PAY_PURPOSES = {'bill': 'Water Bills', 'dues': 'Monthly Dues', 'misc': 'Miscellaneous'}
 # The papers each tab may give, the usual one first: water bills always get the pre-printed Water Management Official
 # Receipt; dues and fees get the handwritten Service Invoice (setup visit, 2026-11-30), an AR or an OR if it runs out.
-TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('SI', 'AR', 'OR'), 'misc': ('SI', 'AR', 'OR')}
+# The papers offered on each tab, the first one chosen. Jorell, 2026-12-04: no more Acknowledgement Receipts; dues and
+# fees are printed on the association's pre-printed receipt, which takes the water receipt's layout ("OR").
+TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('OR', 'SI'), 'misc': ('OR', 'SI')}
+# Also accepted when sent: a cashier page opened before that update still offers the AR, a known paper that prints.
+STILL_ACCEPTED = {'dues': ('AR',), 'misc': ('AR',)}
 HANDWRITTEN = 'SI'
 # What a person can confirm at the window (NeedsConfirm.code) -> the note the office finds on To settle, '' when the
 # payment needs nothing more done.
@@ -244,15 +248,15 @@ def _last_used(c, receipt_type, purpose):
 
 
 def _receipt_fields(c, tab):
-    """Water bills always use the pre-printed Official Receipt; dues and fees a handwritten one unless the cashier changes it."""
+    """Water bills always use the pre-printed Official Receipt; dues and fees the association's pre-printed receipt, or a
+    handwritten Service Invoice."""
     allowed = TAB_RECEIPTS[tab]
     number_attrs = f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'
     last = _last_used(c, allowed[0], tab)
     if len(allowed) == 1:
         return ui.field(f'{receipts.RECEIPT_TYPES[allowed[0]]} number', 'receipt_no', attrs=number_attrs,
                         hint=f'The number printed on the Water Management receipt. {last}'.strip())
-    words = {'SI': 'Service Invoice (SI), handwritten', 'AR': 'Acknowledgement Receipt (AR), printed on A4',
-             'OR': 'Official Receipt (OR), printed on the water receipt'}
+    words = {'SI': 'Service Invoice (SI), handwritten', 'OR': 'Receipt (OR), printed on the pre-printed receipt'}
     return ui.join([ui.select('Receipt given', 'receipt_type', [(key, words[key]) for key in allowed], value=allowed[0]),
                     ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give. {last}'.strip(), attrs=number_attrs)])
 
@@ -360,9 +364,9 @@ def _record_payment(req, c):
     if 'purpose' in req.form:
         purpose = req.choice('purpose', PAY_PURPOSES, 'payment type')
         allowed = TAB_RECEIPTS[purpose]
-        # A one-paper tab sends no choice; anything not offered for the tab (e.g. an AR for water) is refused.
+        # A one-paper tab sends no choice; any other paper (e.g. an AR for water) is refused.
         receipt_type = allowed[0] if len(allowed) == 1 and 'receipt_type' not in req.form else req.choice(
-            'receipt_type', allowed, 'receipt')
+            'receipt_type', allowed + STILL_ACCEPTED.get(purpose, ()), 'receipt')
     elif 'pay_form' not in req.form:
         # A cashier page opened before the update had one amount box and an "OR number": it paid water bills with an OR.
         purpose, receipt_type = 'bill', 'OR'
