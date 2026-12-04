@@ -27,9 +27,9 @@ PAYMENTS_CRUMB = ('Payments', '/payments')
 # transactions, each with its own receipt. Keys are ledger purposes: the money pays only that kind of charge.
 PAY_PURPOSES = {'bill': 'Water Bills', 'dues': 'Monthly Dues', 'misc': 'Miscellaneous'}
 # The papers offered on each tab, the first one chosen. Water bills always get the pre-printed Water Management Official
-# Receipt. Dues and fees (Jorell, 2026-12-04): the OR, the Acknowledgement Receipt or the handwritten Service Invoice; the
-# AR is no longer our A4 page but printed with the water receipt's layout, like the OR.
-TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('OR', 'AR', 'SI'), 'misc': ('OR', 'AR', 'SI')}
+# Receipt. Dues and fees (Jorell, 2026-12-04): the Acknowledgement Receipt first (his choice on 2026-12-05), the OR or
+# the handwritten Service Invoice; the AR is no longer our A4 page but printed with the water receipt's layout, like the OR.
+TAB_RECEIPTS = {'bill': ('OR',), 'dues': ('AR', 'OR', 'SI'), 'misc': ('AR', 'OR', 'SI')}
 HANDWRITTEN = 'SI'
 # What a person can confirm at the window (NeedsConfirm.code) -> the note the office finds on To settle, '' when the
 # payment needs nothing more done.
