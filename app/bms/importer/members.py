@@ -7,13 +7,26 @@ on the Import Excel page; the list holds resident personal data, so it never tra
 
 Each member becomes an active homeowner numbered <phase>-<serial> (2A-0001 ...). Members already there (same account
 number, or the same name at the same address) are left alone, so the same or a corrected list can be uploaded again.
+
+Sealed list (owner, 2026-12-04: "make the update do it, no manual importing"). The developer seals the list into the update
+(`tools/seal_member_list.py`) and start-up adds it once (`add_sealed_list`). The update is a PUBLIC repository, so the file
+holds the members only encrypted. The key is wrapped under account ids taken from the office's records file: random
+UUIDs that exist only in the office database and on the developer's USB, never in the repository. A server holding none
+of them (a test, the online demo, another install) cannot open the list and adds nothing.
 """
+import hashlib
+import hmac
 import io
+import json
 import re
+import secrets
+from pathlib import Path
 
 from .. import UserError, audit, db
 
 REASON = 'Added from the member list workbook'
+SEALED_LIST = Path(__file__).with_name('member_list.sealed.json')
+SEALED_VERSION = 1
 
 
 def read_members(data, phase_code):
@@ -75,6 +88,75 @@ def add_members(c, user, phase_code, members):
         people.add((_key(name), _key(address)))
         added += 1
     return added
+
+
+def add_sealed_list(c, path=SEALED_LIST):
+    """Add the members sealed into this update; return how many were added, or None when this server cannot open the
+    list (it does not hold the office's records). Runs at every start but does nothing once the phase has homeowners,
+    so homeowners the office later archives or deletes are never brought back."""
+    if not path.exists():
+        return None
+    sealed = json.loads(path.read_text('utf-8'))
+    if sealed.get('version') != SEALED_VERSION:
+        raise UserError(f'{path.name} is version {sealed.get("version")}; this program reads version {SEALED_VERSION}.')
+    phase_code = sealed['phase']
+    present = c.scalar('SELECT COUNT(*) FROM accounts a JOIN phases p ON p.id = a.phase_id WHERE p.code = ?',
+                       (phase_code,))
+    if present:
+        return 0
+    key = _sealed_key(c, sealed['anchors'])
+    if key is None:
+        return None
+    nonce, cipher = bytes.fromhex(sealed['nonce']), bytes.fromhex(sealed['cipher'])
+    if not hmac.compare_digest(hmac.new(key, nonce + cipher, 'sha256').hexdigest(), sealed['tag']):
+        raise UserError(f'{path.name} is damaged (its check does not match); nothing was added.')
+    members = json.loads(_xor(cipher, _keystream(key, nonce, len(cipher))))
+    return add_members(c, None, phase_code, [(int(serial), name, address) for serial, name, address in members])
+
+
+def seal_list(members, phase_code, anchor_ids):
+    """The sealed file's content for `members` [(serial, name, address)], openable by a database holding any of
+    `anchor_ids`. Developer side only (`tools/seal_member_list.py`)."""
+    if not anchor_ids:
+        raise ValueError('At least one account id of the office records is needed to seal the list.')
+    key, nonce = secrets.token_bytes(32), secrets.token_bytes(16)
+    plain = json.dumps([list(member) for member in members], ensure_ascii=False).encode('utf-8')
+    cipher = _xor(plain, _keystream(key, nonce, len(plain)))
+    return {
+        'version': SEALED_VERSION,
+        'phase': phase_code,
+        'anchors': sorted(({'check': _anchor_digest(b'check', anchor).hex(),
+                            'wrapped': _xor(key, _anchor_digest(b'wrap', anchor)).hex()} for anchor in set(anchor_ids)),
+                          key=lambda anchor: anchor['check']),
+        'nonce': nonce.hex(),
+        'cipher': cipher.hex(),
+        'tag': hmac.new(key, nonce + cipher, 'sha256').hexdigest(),
+    }
+
+
+def _sealed_key(c, anchors):
+    """The list's key, unwrapped with the first account id of this database that the list was sealed for."""
+    wrapped_by_check = {anchor['check']: anchor['wrapped'] for anchor in anchors}
+    for row in c.all('SELECT id FROM accounts'):  # about 2,000 ids, one hash each: milliseconds
+        wrapped = wrapped_by_check.get(_anchor_digest(b'check', row['id']).hex())
+        if wrapped:
+            return _xor(bytes.fromhex(wrapped), _anchor_digest(b'wrap', row['id']))
+    return None
+
+
+def _anchor_digest(purpose, account_id):
+    # Two digests per id: "check" is published to find the id, "wrap" (never published) hides the key.
+    return hashlib.sha256(b'vista-verde-member-list:' + purpose + b':' + str(account_id).encode('ascii')).digest()
+
+
+def _keystream(key, nonce, length):
+    # SHAKE-256 as a stream cipher (standard library only: the office PCs have no crypto package); the HMAC above
+    # authenticates the result, so a damaged or altered file is refused instead of read.
+    return hashlib.shake_256(b'vista-verde-member-list:stream:' + key + nonce).digest(length)
+
+
+def _xor(data, stream):
+    return bytes(a ^ b for a, b in zip(data, stream, strict=True))
 
 
 def _squeeze(text):

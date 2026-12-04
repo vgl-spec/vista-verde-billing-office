@@ -47,6 +47,7 @@ def bootstrap(env=None):
     with db.transaction() as c:
         db.ensure_node(c)
         _run_startup_maintenance(c)
+    _add_sealed_member_list()
     return settings
 
 
@@ -100,6 +101,21 @@ def _run_startup_maintenance(c):
     if corrected:
         print(f'{corrected} water rate version(s) corrected: 6–10 m³ is now the whole bill for 6 to 10 m³.', flush=True)
     _drafts_follow_rates(c)
+
+
+def _add_sealed_member_list():
+    """Homeowners of a dues-only phase that came with the update (importer/members.py, sealed list). Its own
+    transaction, so a failure adds nobody; it never stops the server from starting (Import Excel can still add them)."""
+    from . import db
+    from .importer import members
+    try:
+        with db.transaction() as c:
+            added = members.add_sealed_list(c)
+    except Exception as error:  # noqa: BLE001 - reported on the console; the office can still upload the list by hand
+        print(f'The member list that came with the update was not added: {error}', flush=True)
+        return
+    if added:
+        print(f'{added} Phase 2A homeowners added from the member list that came with the update.', flush=True)
 
 
 def _drafts_follow_rates(c):
