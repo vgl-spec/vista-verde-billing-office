@@ -16,6 +16,7 @@ from . import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, db, 
 from .money import format_pesos
 
 MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
+DUES_MONTHS_BACK = 24          # how far back a receipt that names its months may start
 MAX_MISC_DETAILS = 120
 MAX_PAYER_NAME = 120
 WATER_MEMO = 'Water bill and balance'
@@ -212,25 +213,42 @@ def dues_amount(covered, new_periods, rate):
     return sum(cents for _, cents in covered) + rate * len(new_periods)
 
 
-def record_dues(c, user, account, months, receipt, *, imported_from=''):
-    """Save one monthly dues payment; returns its id. Months not charged yet are charged by the same receipt."""
+def record_dues(c, user, account, months, receipt, *, first_period=None, imported_from=''):
+    """Save one monthly dues payment; returns its id. Months not charged yet are charged by the same receipt, from
+    `first_period` (a billing month from `dues_first_periods`) when the receipt names the months, else from the billing month."""
     rate = dues_rate(c)
     entries = account_entries(c, account['id'])
     most = unpaid_dues_months(ledger.fifo_open_charges(entries), rate) + MAX_DUES_AHEAD
     if not 1 <= months <= most:
         raise UserError(f'Choose from 1 to {most} months of dues.')
-    covered, new_periods = plan_dues(entries, months, dues_start(c, account['id']), rate)
+    covered, new_periods = plan_dues(entries, months, _first_period(c, account, first_period), rate)
     return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
 
 
-def record_dues_amount(c, user, account, amount_cents, receipt, *, allow_years=False, imported_from=''):
+def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=None, allow_years=False, imported_from=''):
     """Save a dues receipt of any amount: unpaid dues first, then whole months ahead. What is less than a month, or more
     than a year ahead, stays as dues credit, so the payment is always exactly the amount of the receipt."""
     rate = dues_rate(c)
     if amount_cents <= 0:
         raise UserError('The amount paid must be more than zero.')
-    covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years)
+    covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years, _first_period(c, account, first_period))
     return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
+
+
+def dues_first_periods(c):
+    """The billing months a dues receipt may start from when it names its months (Jorell, 2026-12-04: a receipt of
+    November 14 paid January to December 2026, and the system put it on October 2026 to September 2027). Two years back
+    covers a homeowner who never paid in the system (Phase 2A); a year ahead matches MAX_DUES_AHEAD."""
+    current = billing.current_period(c)
+    return [statements.add_months(current, offset) for offset in range(-DUES_MONTHS_BACK, MAX_DUES_AHEAD + 1)]
+
+
+def _first_period(c, account, first_period):
+    if not first_period:
+        return dues_start(c, account['id'])
+    if first_period not in dues_first_periods(c):
+        raise UserError('Choose the first month of dues from the list.')  # fail closed: a typed or stale month is refused
+    return first_period
 
 
 def dues_rate(c):
@@ -240,7 +258,7 @@ def dues_rate(c):
     return rate
 
 
-def _plan_dues_amount(c, account, amount_cents, rate, allow_years):
+def _plan_dues_amount(c, account, amount_cents, rate, allow_years, start):
     entries = account_entries(c, account['id'])
     aging = ledger.fifo_open_charges(entries)
     ahead = max(0, amount_cents - dues_owed(aging)) // rate
@@ -250,7 +268,7 @@ def _plan_dues_amount(c, account, amount_cents, rate, allow_years):
                                'charged now and the rest stays as dues credit.', 'years')
         ahead = MAX_DUES_AHEAD
     covered = [(ch, cents) for ch, cents in receipts.spread([ch for ch in aging.open_charges if ch.purpose == 'dues'], amount_cents) if ch]
-    charged, new_periods, cursor = charged_dues_periods(entries), [], dues_start(c, account['id'])
+    charged, new_periods, cursor = charged_dues_periods(entries), [], start
     while len(new_periods) < ahead:
         if cursor not in charged:
             new_periods.append(cursor)
@@ -408,7 +426,7 @@ def assign(c, user, payment, account, *, payer_name='', reason=''):
         kept_for = _post_water(c, user, account, payment['id'], receipt, _plan_water(c, account, amounts, True))
     elif purpose == 'dues':
         rate = dues_rate(c)
-        covered, new_periods = _plan_dues_amount(c, account, total, rate, True)
+        covered, new_periods = _plan_dues_amount(c, account, total, rate, True, dues_start(c, account['id']))
         _post_dues(c, user, account, payment['id'], receipt, covered, new_periods, total, rate)
     else:
         [charge] = [line for line in lines if line['kind'] == 'other']

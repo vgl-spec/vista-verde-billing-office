@@ -133,7 +133,7 @@ def _account_card(req, c, account, tab):
     if tab == 'bill':
         fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
     elif tab == 'dues':
-        fields += [dues, _dues_amount_field(), _receipt_fields(c, tab)]
+        fields += [dues, _dues_first_field(c), _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
@@ -212,6 +212,16 @@ def _dues_with_water(c, dues_select, owed_dues):
         ui.field('Dues receipt number (handwritten)', 'dues_receipt_no', hint=_last_used(c, HANDWRITTEN, 'dues'),
                  attrs=f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'),
         ui.raw('</div>')])
+
+
+def _dues_first_field(c):
+    """The month the receipt starts paying, when it names its months ("JAN 2026 - DEC 2026 MD"). Months are dues months,
+    as the office names them (the statement of November collects October's dues)."""
+    options = [('', 'The next unpaid month (usual)')] + [
+        (period, statements.month_label(statements.dues_month(period))) for period in cashier.dues_first_periods(c)]
+    return ui.select('First month paid', 'dues_from', options, value='', required=False,
+                     hint='Only when the receipt names its months, for example January to December 2026. Unpaid months are '
+                          'still paid first; months already paid are skipped.')
 
 
 def _dues_amount_field():
@@ -467,9 +477,11 @@ def _typed_misc(req):
 
 def _record_dues(req, c, account, receipt, confirmed):
     text = req.text('dues_amount', 'Dues amount', limit=32, required=False)
+    first = req.form.get('dues_from', '').strip()  # cashier._first_period refuses anything not offered
     if text:
-        return cashier.record_dues_amount(c, req.user, account, parse_pesos(text), receipt, allow_years='years' in confirmed)
-    return cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0), receipt)
+        return cashier.record_dues_amount(c, req.user, account, parse_pesos(text), receipt, first_period=first,
+                                          allow_years='years' in confirmed)
+    return cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0), receipt, first_period=first)
 
 
 def _record_name_later(req, c, purpose, receipt):
