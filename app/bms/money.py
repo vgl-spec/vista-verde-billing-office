@@ -13,6 +13,8 @@ READING_PATTERN = re.compile(rf'[0-9]{{1,{MAX_READING_DIGITS}}}(?:\.[0-9]{{1,2}}
 def parse_pesos(text):
     """'1,050.00', '₱1050', 'PHP 1050.5' -> centavos. Rejects malformed comma groups."""
     value = re.sub(r'^(?:₱|PHP)\s*', '', str(text).strip(), flags=re.IGNORECASE)
+    if value.startswith('.'):
+        value = '0' + value  # '.50' is how the office writes loose centavos (the cash drawer's coins box)
     if len(value) > 32 or not PESO_PATTERN.fullmatch(value):
         raise UserError('Enter an amount like 1050 or 1,050.00, with up to two decimal places.')
     amount = Decimal(value.replace(',', ''))

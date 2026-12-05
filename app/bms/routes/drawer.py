@@ -242,6 +242,11 @@ def close_form(req):
     if drawer['status'] == 'closed':
         return Response.redirect(f"{HOME}/{drawer['id']}")
     values = {name: req.query.get(name, '') for name in _count_fields() + [REMOVED_FIELD] + _non_cash_fields()}
+    return req.page('Ending cash', _close_form_body(req, drawer, values), active='payments', live=False)
+
+
+def _close_form_body(req, drawer, values, problem=''):
+    """The closing count form; after a refused box it comes back with the problem and everything typed kept."""
     # Blind count: the expected amount is shown only after counting, so the ending is what is really in the drawer.
     form = ui.form(f"{HOME}/{drawer['id']}/close", req.user['csrf'], ui.join([
         count_grid(values),
@@ -254,10 +259,11 @@ def close_form(req):
         ui.heading('Count the ending cash', 'Count every note, coin and check in the drawer, and list the GCash and bank transfers, before looking at the totals.',
                    crumbs=[CASHIER_CRUMB, DRAWER_CRUMB, 'Closing']),
         ui.raw(f"<p class=\"muted\">Closing {ui.esc(_day_text(drawer['business_date']))}</p>"),
+        ui.notice(f'Problem: {problem}', 'danger') if problem else '',
         # Wide: the rows for checks and transfers have six columns, more than an ordinary form's width.
         ui.well(ui.join([ui.raw('<div class="wide">'), form, ui.raw('</div>')])),
     ])
-    return req.page('Ending cash', body, active='payments', live=False)
+    return body
 
 
 @route('POST', f'{HOME}/{{id}}/close', roles=DRAWER_ROLES)
@@ -267,15 +273,15 @@ def close_day(req, c):
     already_closed = Redirect(report, ('info', 'This day is already closed. Nothing new was saved.'))
     if drawer['status'] == 'closed':
         return already_closed
-    counts = cash_drawer.parse_counts(req.form)
+    try:
+        counts, removed, non_cash = _typed_closing(req)
+    except UserError as error:
+        # Never a dead end: the count page comes back with the problem and every box as typed (rolled back, key unused).
+        typed = {name: req.form.get(name, '') for name in _count_fields() + [REMOVED_FIELD] + _non_cash_fields()}
+        raise ShowPage('Ending cash', _close_form_body(req, drawer, typed, str(error)), active='payments', status=400) from None
     closing = cash_drawer.count_total(counts)
-    removed_text = req.form.get(REMOVED_FIELD, '').strip()
-    removed = parse_pesos(removed_text) if removed_text else 0
-    if removed > closing:
-        raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
     collected, other = cash_drawer.day_collections(c, drawer['business_date'])
     not_in_drawer = _not_in_drawer(c, drawer['business_date'])
-    non_cash = cash_drawer.parse_non_cash(req.form)
     non_cash_differences = _non_cash_differences(non_cash, not_in_drawer)
     summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None,
                                      cash_drawer.taken_out(c, drawer['id']))
@@ -301,6 +307,20 @@ def close_day(req, c):
               reason=note)
     return Redirect(report, ('success', f"{_day_text(drawer['business_date'])} closed with {ui.money(closing)}: "
                                         f"{_result_words(summary.difference_cents)}."))
+
+
+def _typed_closing(req):
+    """(counts, cash taken out, checks and transfers) from the closing form; UserError names the box that is wrong."""
+    counts = cash_drawer.parse_counts(req.form)
+    closing = cash_drawer.count_total(counts)
+    removed_text = req.form.get(REMOVED_FIELD, '').strip()
+    try:
+        removed = parse_pesos(removed_text) if removed_text else 0
+    except UserError as error:
+        raise UserError(f'Cash taken out after counting: {error}') from None
+    if removed > closing:
+        raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
+    return counts, removed, cash_drawer.parse_non_cash(req.form)
 
 
 def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, non_cash, *, missing_note):

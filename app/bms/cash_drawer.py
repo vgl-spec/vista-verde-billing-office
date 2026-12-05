@@ -90,7 +90,10 @@ def parse_counts(form):
             raise UserError(f'{denomination_label(denomination)}: type how many pieces, a whole number from 0 to {MAX_PIECES:,}.')
         counts[str(denomination)] = pieces
     coins_text = str(form.get(LOOSE_COINS, '')).strip()
-    coins = parse_pesos(coins_text) if coins_text else 0
+    try:
+        coins = parse_pesos(coins_text) if coins_text else 0
+    except UserError as error:
+        raise UserError(f'Coins below ₱1: {error}') from None
     if coins > MAX_LOOSE_COINS_CENTS:
         raise UserError(f'Coins below ₱1: {format_pesos(coins)} is more than {format_pesos(MAX_LOOSE_COINS_CENTS)}. '
                         'Count the ₱1 and larger coins in their own boxes.')
