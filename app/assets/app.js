@@ -45,17 +45,23 @@
 
   const submitButtons = (form) => form.querySelectorAll('button[type="submit"], button:not([type])');
 
+  // A form that saves nothing (data-read-only, e.g. a comparison that downloads an Excel file) may answer with a download,
+  // which never replaces the page: it unlocks again after a while, since pressing it twice changes nothing.
+  const READ_ONLY_UNLOCK_MS = 8000;
+
   function lockForm(form) {
     form.dataset.pending = 'true';
+    const isReadOnly = form.hasAttribute('data-read-only');
     // Deferred so the browser has already serialised the clicked button's name/value.
     window.setTimeout(() => {
       submitButtons(form).forEach((button) => {
         button.dataset.saving = 'true';
         button.savedChildren = Array.from(button.childNodes);
-        button.replaceChildren(document.createTextNode('Saving…'));
+        button.replaceChildren(document.createTextNode(isReadOnly ? 'Working…' : 'Saving…'));
         button.disabled = true;
       });
     }, 0);
+    if (isReadOnly) window.setTimeout(() => unlockForm(form), READ_ONLY_UNLOCK_MS);
   }
 
   function unlockForm(form) {
@@ -142,6 +148,9 @@
       return;
     }
     event.preventDefault();
+    // A form the browser would refuse (a missing reason, months that do not add up) says so first; asking "Continue?"
+    // and then refusing reads as if the save went wrong.
+    if (trigger.form && !trigger.form.reportValidity()) return;
     const label = trigger.textContent.trim() || 'Confirm';
     askToConfirm(trigger.dataset.confirm, label, () => {
       trigger.dataset.confirmed = 'true';
@@ -357,45 +366,81 @@
   // Cashier, monthly dues: how many months From and To make and what they cost, and the receipt number box of each later
   // year (one receipt per year), filled with the next number until the cashier types one. A guide only: the server works
   // out the months, the amount and the receipts again on save.
+  // The dues tab's From and To (month calendars, YYYY-MM): the summary of months and amount, and To kept in From's year
+  // (one receipt covers one year, Jorell 2026-12-05). The server works the months and the amount out again on save.
   function setupDuesRange() {
     const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const nextNumber = (text, step) => {
-      const match = /^(.*?)(\d+)$/.exec(text.trim());
-      return match ? match[1] + String(Number(match[2]) + step).padStart(match[2].length, '0') : '';
+    const monthsBetween = (first, last) => {
+      const months = [];
+      let [year, month] = first.split('-').map(Number);
+      while (months.length < 240) {
+        const value = `${year}-${String(month).padStart(2, '0')}`;
+        if (value > last) break;
+        months.push(value);
+        month += 1;
+        if (month > 12) { month = 1; year += 1; }
+      }
+      return months;
+    };
+    const setValue = (input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
     };
     const refresh = (block) => {
-      const form = block.closest('form');
-      const from = form.querySelector('select[name="dues_from"]');
-      const to = form.querySelector('select[name="dues_to"]');
-      const costs = JSON.parse(block.dataset.duesCosts);
-      const years = JSON.parse(block.dataset.duesYears);
-      const periods = Array.from(from.options, (option) => option.value);
-      const chosen = periods.slice(periods.indexOf(from.value), periods.indexOf(to.value) + 1);
-      const needed = [...new Set(chosen.map((period) => years[period]))];
-      const first = form.querySelector('input[name="receipt_no"]');
-      form.querySelectorAll('[data-dues-year]').forEach((box) => {
-        const step = needed.indexOf(box.dataset.duesYear);
-        box.hidden = step < 1;
-        box.querySelectorAll('input').forEach((input) => {
-          input.disabled = box.hidden;
-          if (!box.hidden && input.dataset.typed !== 'yes' && first) input.value = nextNumber(first.value, step);
-        });
-      });
+      const from = block.querySelector('input[name="dues_from"]');
+      const to = block.querySelector('input[name="dues_to"]');
       const output = block.querySelector('[data-dues-summary]');
-      if (!chosen.length) output.textContent = 'The month in To is before the month in From';
-      else if (chosen.some((period) => costs[period] === null)) output.textContent = 'A month here is already paid or is on a water statement';
-      else {
-        const total = chosen.reduce((sum, period) => sum + costs[period], 0);
-        output.textContent = `${chosen.length} month${chosen.length === 1 ? '' : 's'}, ${peso(total)}`
-          + (needed.length > 1 ? `, on ${needed.length} receipts (one for each year)` : '');
+      if (!from || !to || !output) return;
+      to.setCustomValidity('');
+      if (!from.value || !to.value) { output.textContent = 'Choose From and To'; return; }
+      if (to.value < from.value) { output.textContent = 'The month in To is before the month in From'; return; }
+      if (to.hasAttribute('data-same-year') && to.value.slice(0, 4) !== from.value.slice(0, 4)) {
+        output.textContent = 'From and To must be in the same year';
+        return;
       }
+      const chosen = monthsBetween(from.value, to.value);
+      // Changing the months of a receipt: as many months as it paid, checked while the person picks (and on save).
+      const needed = Number(block.dataset.duesCount || 0);
+      if (needed) {
+        const words = (count) => `${count} month${count === 1 ? '' : 's'}`;
+        const fits = chosen.length === needed;
+        output.textContent = fits ? `${words(needed)}, as the receipt paid`
+          : `${words(chosen.length)} chosen. This receipt paid ${words(needed)}: choose ${words(needed)}.`;
+        output.classList.toggle('is-wrong', !fits);
+        if (!fits) to.setCustomValidity(`This receipt paid ${words(needed)} of dues. Choose ${words(needed)} (From and To both count).`);
+        return;
+      }
+      const costs = JSON.parse(block.dataset.duesCosts);
+      if (chosen.some((month) => costs[month] === null || costs[month] === undefined)) {
+        output.textContent = 'A month here is already paid or is on a water statement';
+        return;
+      }
+      const total = chosen.reduce((sum, month) => sum + costs[month], 0);
+      output.textContent = `${chosen.length} month${chosen.length === 1 ? '' : 's'}, ${peso(total)}`;
     };
     const onChange = (event) => {
-      if (!(event.target instanceof Element)) return;
-      if (event.target.matches('input[data-dues-number]')) event.target.dataset.typed = 'yes';
-      const form = event.target.closest('form');
-      const block = form && form.querySelector('[data-dues-range]');
-      if (block && !event.target.matches('input[data-dues-number]')) refresh(block);
+      if (!(event.target instanceof HTMLInputElement)) return;
+      const block = event.target.closest('[data-dues-range]');
+      if (!block) return;
+      const needed = Number(block.dataset.duesCount || 0);
+      if (event.type === 'change' && event.target.name === 'dues_from' && event.target.value && needed) {
+        // Changing the months of a receipt: To follows From, so the count stays what the receipt paid.
+        const to = block.querySelector('input[name="dues_to"]');
+        const [year, month] = event.target.value.split('-').map(Number);
+        const end = new Date(Date.UTC(year, month - 1 + needed - 1, 1));
+        const last = `${end.getUTCFullYear()}-${String(end.getUTCMonth() + 1).padStart(2, '0')}`;
+        if (to && to.value !== last) setValue(to, last);
+      } else if (event.type === 'change' && event.target.name === 'dues_from' && event.target.value) {
+        const to = block.querySelector('input[name="dues_to"]');
+        const year = event.target.value.slice(0, 4);
+        // A new year in From moves To to December of that year (or the last month offered).
+        if (to && (to.value.slice(0, 4) !== year || to.value < event.target.value)) {
+          const december = `${year}-12`;
+          setValue(to, to.max && december > to.max ? to.max : december);
+        }
+      }
+      refresh(block);
     };
     document.addEventListener('input', onChange);
     document.addEventListener('change', onChange);
@@ -1097,7 +1142,87 @@
     });
   }
 
+  // "Go back" returns to where the person was (Jorell, 2026-12-05): a search, its filters, page and sort are not typed
+  // again. Each page's last address in this browser tab is kept, and every breadcrumb to that page goes back to it.
+  // The Back link goes to the page the person came from; after a Back press it follows the breadcrumb, so two pages
+  // never send the person back and forth between each other.
+  const PLACES_KEY = 'bms:places';
+  const VIA_BACK_KEY = 'bms:via-back';
+  const MAX_PLACES = 60;
+
+  function readStored(key, fallback) {
+    try {
+      const value = JSON.parse(sessionStorage.getItem(key));
+      return value === null ? fallback : value;
+    } catch (error) {
+      return fallback; // private window or blocked storage: links stay as the server wrote them
+    }
+  }
+
+  function writeStored(key, value) {
+    try {
+      sessionStorage.setItem(key, JSON.stringify(value));
+    } catch (error) { /* as above */ }
+  }
+
+  function setupReturnPlaces() {
+    const places = readStored(PLACES_KEY, {});
+    const here = window.location.pathname;
+    const heading = document.querySelector('main h1');
+    delete places[here]; // re-added last: the oldest place is dropped first
+    places[here] = { url: here + window.location.search, title: heading ? heading.textContent.trim() : '' };
+    Object.keys(places).slice(0, -MAX_PLACES).forEach((path) => { delete places[path]; });
+    writeStored(PLACES_KEY, places);
+
+    const cameBack = readStored(VIA_BACK_KEY, false);
+    writeStored(VIA_BACK_KEY, false);
+    document.querySelectorAll('.crumbs a').forEach((link) => {
+      const target = new URL(link.getAttribute('href'), window.location.href);
+      const place = places[target.pathname];
+      if (target.origin === window.location.origin && !target.search && place) link.setAttribute('href', place.url);
+      link.addEventListener('click', () => writeStored(VIA_BACK_KEY, true));
+    });
+
+    const back = document.querySelector('.crumbs-back');
+    if (!back || cameBack || !document.referrer) return;
+    let from;
+    try {
+      from = new URL(document.referrer);
+    } catch (error) {
+      return;
+    }
+    const place = places[from.pathname];
+    if (from.origin !== window.location.origin || from.pathname === here || !place || !place.title) return;
+    back.setAttribute('href', from.pathname + from.search);
+    back.lastChild.textContent = 'Back to ' + place.title;
+  }
+
+  // A tab is a link to the same page with another section, so the browser opened it at the top and the person had to
+  // scroll back down to the tabs after every press (office, 2026-12-05). The tab bar keeps its place on the screen.
+  const TAB_PLACE_KEY = 'bms:tab-place';
+  const TAB_PLACE_FRESH_MS = 15000;
+
+  function setupTabPlace() {
+    const tabs = document.querySelector('main .tabs');
+    if (!tabs) return;
+    tabs.addEventListener('click', (event) => {
+      const link = event.target.closest('a[href]');
+      if (!link) return;
+      writeStored(TAB_PLACE_KEY, { path: window.location.pathname, top: tabs.getBoundingClientRect().top, at: Date.now() });
+    });
+    const saved = readStored(TAB_PLACE_KEY, null);
+    writeStored(TAB_PLACE_KEY, null);
+    if (!saved || saved.path !== window.location.pathname || Date.now() - saved.at > TAB_PLACE_FRESH_MS) return;
+    const keepTabsInPlace = () => window.scrollTo(0, window.scrollY + tabs.getBoundingClientRect().top - saved.top);
+    keepTabsInPlace();
+    const placed = window.scrollY;
+    // Fonts and pictures can still move the page; follow them unless the person has scrolled meanwhile.
+    window.addEventListener('load', () => { if (window.scrollY === placed) keepTabsInPlace(); }, { once: true });
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
+    setupReturnPlaces();
+    setupTabPlace();
     setupTables();
     setupCopy();
     setupFilterAutoApply();

@@ -12,13 +12,14 @@ from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, billing, db, statements, ui
-from ..http import NotFound, route
+from .. import UserError, billing, db, statements, ui, xlsx
+from ..http import NotFound, Response, route
 from .accounts import load_phases
 from .cycle import plan_for
 from .reports import REPORT_ROLES, REPORTS_CRUMB
 
 PAGE = '/reports/phase-totals'
+EXCEL_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 # The office reads the meters on the 11th, so a billing month covers the 12th of the month before to the 11th
 # (their sheets: "OCT. 12 - NOV. 11, 2026" is November).
 READING_DAY = 11
@@ -31,6 +32,7 @@ _ROWS_SQL = (
     'b.status AS bill_status, b.water_cents{extra} '
     'FROM readings r JOIN accounts a ON a.id = r.account_id '
     "LEFT JOIN bills b ON b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled' "
+    '{joins}'
     f'WHERE {billing.READ} '
 )
 
@@ -62,7 +64,7 @@ def period_covered(period, *, with_year=True):
     return f'{first} – {end:%b} {end.day}, {end.year}'
 
 
-def _plan(c, period):
+def month_plan(c, period):
     try:
         return plan_for(c, period)
     except UserError:
@@ -92,8 +94,8 @@ def phase_totals(req):
         if year not in years:
             raise NotFound('There are no readings for that year.')
         periods = [f'{year}-{month:02d}' for month in range(1, 13)]
-        rows = c.all(_ROWS_SQL.format(extra='') + 'AND r.period >= ? AND r.period <= ?', (periods[0], periods[-1]))
-        plans = {period: _plan(c, period) for period in {row['period'] for row in rows}}
+        rows = c.all(_ROWS_SQL.format(extra='', joins='') + 'AND r.period >= ? AND r.period <= ?', (periods[0], periods[-1]))
+        plans = {period: month_plan(c, period) for period in {row['period'] for row in rows}}
         maynilad = _maynilad_figures(c, periods)
         phases = load_phases(c, water=True)
     cells = defaultdict(lambda: {'m3': Decimal(0), 'cents': 0, 'readings': 0, 'without': 0})
@@ -114,6 +116,7 @@ def phase_totals(req):
     ])
     body = ui.join([
         ui.heading('Totals per phase', f'{year}. Press a figure to see every homeowner behind it.',
+                   actions=ui.button_link(PAGE + '/compare', 'Compare with an Excel workbook', kind='secondary'),
                    crumbs=[REPORTS_CRUMB, 'Totals per phase']),
         form,
         ui.section('Total consumption per phase', _year_table(phases, periods, cells, maynilad, year, 'm3'),
@@ -175,6 +178,63 @@ def _cell_link(cell, period, phase, year, in_m3):
 
 @route('GET', PAGE + '/detail', roles=REPORT_ROLES)
 def phase_month(req):
+    period, phase, lines, plan = _month_lines(req)
+    month = statements.month_label(period)
+    year = req.query.get('year', period[:4])
+    total_m3 = sum((line['used'] for line in lines), Decimal(0))
+    total_cents = sum(line['cents'] for line in lines if line['cents'] is not None)
+    without = sum(1 for line in lines if line['cents'] is None)
+    table_rows = []
+    for line in lines:
+        table_rows.append([line['account_no'], line['name'], TYPE_LETTERS[line['category']], line['previous'], line['present'],
+                           f"{line['used']:,}", _worked_out(line['lines']),
+                           ui.money(line['cents']) if line['cents'] is not None else '—', _trace_cell(line)])
+    foot = ['Total', f'{len(lines):,} homeowners', '', '', '', f'{total_m3:,}', '', ui.money(total_cents),
+            f'{without:,} without an amount' if without else ''] if lines else None
+    download = ui.button_link(f'{PAGE}/detail.xlsx?' + urlencode({'period': period, 'phase': phase['id']}), 'Download Excel',
+                              kind='secondary')
+    body = ui.join([
+        ui.heading(f"{phase['name']}, {month}", f'{period_covered(period)}. Every reading of the month, with the water amount, how it '
+                   'is worked out and where each figure comes from. Lay it beside the office workbook to compare.',
+                   actions=download,
+                   crumbs=[REPORTS_CRUMB, ('Totals per phase', f'{PAGE}?' + urlencode({'year': year})), f"{phase['name']}, {month}"]),
+        ui.facts([('Homeowners with a reading', f'{len(lines):,}'), ('Total consumption', f'{total_m3:,} m³'),
+                  ('Total amount to collect (water)', ui.money(total_cents)),
+                  ('Readings without an amount', f'{without:,}'),
+                  ('Rates of the month (every row unless the row names others)', _rates_words(plan) if plan else 'None saved')]),
+        ui.raw('<div class="dense-table">'),
+        ui.table(['Account no.', 'Homeowner', 'Type', 'Previous', 'Present', 'Used (m³)', 'How it is worked out', 'Amount',
+                  'Where the figures come from'],
+                 table_rows, empty='No readings for this phase in this month.', numeric_cols=(3, 4, 5, 7), foot=foot),
+        ui.raw('</div>'),
+        _rates_section(plan, month),
+    ])
+    return req.page(f"{phase['name']}, {month}", body, active='reports')
+
+
+@route('GET', PAGE + '/detail.xlsx', roles=REPORT_ROLES)
+def phase_month_download(req):
+    period, phase, lines, plan = _month_lines(req)
+    headers = ['Account no.', 'Homeowner', 'Type', 'Previous reading', 'Read on (previous)', 'Present reading', 'Read on (present)',
+               'Used (m3)', 'Water amount', 'How it is worked out', 'Amount from', 'Statement no.', 'Rates used',
+               'Readings from', 'Type confirmed']
+    rows = [[xlsx.Cell(text, 'head') for text in headers]]
+    for line in lines:
+        rows.append([line['account_no'], line['name'], line['category'].title(), xlsx.Cell(Decimal(line['previous'])),
+                     line['previous_on'], xlsx.Cell(Decimal(line['present'])), line['present_on'], xlsx.Cell(line['used']),
+                     xlsx.Cell(Decimal(line['cents']) / 100, 'money') if line['cents'] is not None else None,
+                     ' + '.join(_step_text(step) for step in line['lines']), line['amount_from'],
+                     line['statement_no'], line['rates'], line['reading_from'], line['type_note']])
+    total_cents = sum(line['cents'] for line in lines if line['cents'] is not None)
+    rows.append([xlsx.Cell('Total', 'total'), xlsx.Cell(f'{len(lines):,} homeowners', 'total'), '', '', '', '', '',
+                 xlsx.Cell(sum((line['used'] for line in lines), Decimal(0)), 'total'), xlsx.Cell(Decimal(total_cents) / 100, 'total_money')])
+    sheet = xlsx.Sheet(f"{phase['code']} {period}", rows, widths=(12, 30, 12, 10, 18, 10, 18, 9, 13, 60, 22, 18, 40, 50, 30),
+                       frozen_rows=1, landscape=True)
+    return Response.download(xlsx.workbook([sheet]), EXCEL_TYPE, f"water-{phase['code']}-{period}.xlsx")
+
+
+def _month_lines(req):
+    """(period, phase, lines, the month's rate plan) for the page and its Excel download, so both always say the same."""
     period = req.query.get('period', '')
     if not billing.PERIOD_PATTERN.fullmatch(period):
         raise NotFound('That billing month is not valid.')
@@ -182,51 +242,110 @@ def phase_month(req):
         phase = c.one('SELECT id, code, name FROM phases WHERE id = ?', (req.query.get('phase', ''),))
         if phase is None:
             raise NotFound('That phase was not found.')
-        rows = c.all(_ROWS_SQL.format(extra=', b.detail, a.account_no, a.name') + 'AND r.period = ? AND a.phase_id = ? '
-                     'ORDER BY a.account_no, a.id', (period, phase['id']))
-        plan = _plan(c, period)
-    plan_lines = {}
-    table_rows, total_m3, total_cents, without = [], Decimal(0), 0, 0
+        lines, plan = month_lines(c, period, phase)
+    return period, phase, lines, plan
+
+
+def month_lines(c, period, phase):
+    """(one dict per reading of the phase-month, the month's rate plan): every figure the system holds for the month and
+    where each comes from. Also what Reports > Compare with an Excel workbook holds the workbook against."""
+    rows = c.all(_ROWS_SQL.format(extra=_TRACE_COLUMNS, joins=_TRACE_JOINS) + 'AND r.period = ? AND a.phase_id = ? '
+                 'ORDER BY a.account_no, a.id', (period, phase['id']))
+    plan = month_plan(c, period)
+    imported = _imported_rows(c, period, phase['code'])
+    previous_on = _previous_read_on(c, period, phase['id'])
+    plan_lines, lines = {}, []
     for row in rows:
         cents, source = water_amount(row, plan)
         used = _usage(row)
-        total_m3 += used
-        if cents is None:
-            without += 1
-        else:
-            total_cents += cents
         if row['detail']:
-            lines = json.loads(row['detail'])['lines']
+            steps = json.loads(row['detail'])['lines']
         elif source == 'worked out':
             key = (row['category'], used)
             if key not in plan_lines:
                 calc = billing.calculate(row['previous'], row['present'], billing.plan_config(plan), row['category'])
-                plan_lines[key] = [line.to_dict() for line in calc.lines]
-            lines = plan_lines[key]
+                plan_lines[key] = [step.to_dict() for step in calc.lines]
+            steps = plan_lines[key]
         else:
-            lines = []
-        status = STATUS_WORDS.get(row['status'])
-        status_note = f'<span class="grid-sub">{ui.esc(status)}</span>' if status else ''
-        source_text = ui.raw(f'{ui.esc(SOURCES.get(source, source))}{status_note}')
-        table_rows.append([row['account_no'], row['name'], TYPE_LETTERS[row['category']], row['previous'], row['present'],
-                           f'{used:,}', _worked_out(lines), ui.money(cents) if cents is not None else '—', source_text])
-    month = statements.month_label(period)
-    year = req.query.get('year', period[:4])
-    foot = ['Total', f'{len(rows):,} homeowners', '', '', '', f'{total_m3:,}', '', ui.money(total_cents),
-            f'{without:,} without an amount' if without else ''] if rows else None
-    body = ui.join([
-        ui.heading(f"{phase['name']}, {month}", f'{period_covered(period)}. Every reading of the month, with the water amount and how it is worked out.',
-                   crumbs=[REPORTS_CRUMB, ('Totals per phase', f'{PAGE}?' + urlencode({'year': year})), f"{phase['name']}, {month}"]),
-        ui.facts([('Homeowners with a reading', f'{len(rows):,}'), ('Total consumption', f'{total_m3:,} m³'),
-                  ('Total amount to collect (water)', ui.money(total_cents)),
-                  ('Readings without an amount', f'{without:,}')]),
-        ui.raw('<div class="dense-table">'),
-        ui.table(['Account no.', 'Homeowner', 'Type', 'Previous', 'Present', 'Used (m³)', 'How it is worked out', 'Water amount', 'From'],
-                 table_rows, empty='No readings for this phase in this month.', numeric_cols=(3, 4, 5, 7), foot=foot),
-        ui.raw('</div>'),
-        _rates_section(plan, month),
-    ])
-    return req.page(f"{phase['name']}, {month}", body, active='reports')
+            steps = []
+        if row['bill_status'] in ('issued', 'draft'):
+            rates, rates_id = row['bill_rates'] or 'Rates saved with the bill', row['bill_rate_plan_id']
+        elif plan is not None and source == 'worked out':
+            rates, rates_id = _rates_words(plan), plan['id']
+        else:
+            rates, rates_id = '', None
+        lines.append({
+            'account_no': row['account_no'], 'name': row['name'], 'category': row['category'],
+            'previous': row['previous'], 'present': row['present'], 'used': used, 'cents': cents, 'lines': steps,
+            'amount_from': _amount_from(SOURCES.get(source, source), STATUS_WORDS.get(row['status'], '')),
+            'statement_no': row['statement_no'] if row['bill_status'] == 'issued' else '',
+            'rates': rates, 'is_month_rates': plan is not None and rates_id == plan['id'],
+            'present_on': statements.long_date(row['read_on']) if row['read_on'] else '',
+            'previous_on': previous_on.get(row['account_id'], ''),
+            'reading_from': _reading_from(row, imported.get(row['account_id'])),
+            'type_note': f"To check: {row['type_check']}" if row['type_check'] else 'Yes',
+            'is_bill': row['bill_status'] in ('issued', 'draft'),
+        })
+    return lines, plan
+
+
+_TRACE_COLUMNS = (', b.detail, b.statement_no, a.account_no, a.name, r.account_id, r.read_on, r.flag, r.entered_at, '
+                  'u.display_name AS entered_by_name, rp.label AS bill_rates, b.rate_plan_id AS bill_rate_plan_id')
+
+
+def _amount_from(source, status):
+    """"Issued bill", or "Issued bill (homeowner disconnected)": the status only when the source does not already say it."""
+    if not status or source.startswith(status):
+        return source
+    return f'{source} (homeowner {status.lower()})'
+
+
+def _rates_words(plan):
+    return f"{plan['label']}, from {statements.long_date(plan['effective_from'])}"
+_TRACE_JOINS = ('LEFT JOIN users u ON u.id = r.entered_by LEFT JOIN rate_plans rp ON rp.id = b.rate_plan_id ')
+
+
+def _imported_rows(c, period, phase_code):
+    """{account id: (workbook file, row of its readings sheet)} for the month's applied imports of this phase, one query."""
+    found = {}
+    for row in c.all('SELECT ir.account_id, ir.sheet_row, ib.filename FROM import_rows ir JOIN import_batches ib ON ib.id = ir.batch_id '
+                     "WHERE ib.period = ? AND ib.phase = ? AND ib.status = 'applied' AND ir.account_id IS NOT NULL "
+                     'ORDER BY ib.applied_at', (period, phase_code)):
+        found[row['account_id']] = (row['filename'], row['sheet_row'])
+    return found
+
+
+def _previous_read_on(c, period, phase_id):
+    """{account id: date of last month's reading}: the previous reading of this month is last month's present one."""
+    rows = c.all('SELECT r.account_id, r.read_on FROM readings r JOIN accounts a ON a.id = r.account_id '
+                 f'WHERE r.period = ? AND a.phase_id = ? AND {billing.READ}', (statements.add_months(period, -1), phase_id))
+    return {row['account_id']: statements.long_date(row['read_on']) for row in rows if row['read_on']}
+
+
+def _reading_from(row, imported):
+    if imported:
+        filename, sheet_row = imported
+        return f'Excel workbook "{filename}", readings sheet row {sheet_row}'
+    who = row['entered_by_name'] or 'someone'
+    when = db.office_minute(row['entered_at']) if row['entered_at'] else ''
+    words = f'Entered by {who}' + (f', {when}' if when else '')
+    return words + (f" ({row['flag']})" if row['flag'] else '')
+
+
+def _trace_cell(line):
+    parts = [f"Amount: {line['amount_from']}", f"Readings: {line['reading_from']}"]
+    if line['rates'] and not line['is_month_rates']:  # the month's own rates are named once above the table
+        parts.append(f"Rates: {line['rates']}")
+    if line['statement_no']:
+        parts.append(f"Statement {line['statement_no']}")
+    return ui.raw(''.join(f'<span class="trace-step">{ui.esc(part)}</span>' for part in parts))
+
+
+def _step_text(step):
+    amount = _pesos(step['amount_cents'])
+    if step['qty'] is None:
+        return f"{step['label']}: {amount}"
+    return f"{step['label']}: {step['qty']} x {_pesos(step['rate_cents'])} = {amount}"
 
 
 def _worked_out(lines):

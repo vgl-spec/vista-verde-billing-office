@@ -23,6 +23,8 @@ ACTIONS = {
     'payment.dues_months': ('Dues months of a receipt changed', 'payments'),
     'payment.restore': ('Voided payment brought back', 'payments'),
     'payment.free_number': ('Receipt number of a voided payment freed', 'payments'),
+    'receipt.spoil': ('Spoiled receipt recorded', 'payments'),
+    'receipt.unspoil': ('Spoiled receipt taken back', 'payments'),
     'bill.make_drafts': ('Draft bills made', 'bills'),
     'bill.discard_drafts': ('Draft bills taken back', 'bills'),
     'bill.issue': ('Bill issued', 'bills'),

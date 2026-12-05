@@ -663,6 +663,9 @@ html.sheet-open { overflow: hidden; }
 .dense-table .grid-sub { font-size: 0.8rem; }
 /* One bracket per line, never broken inside: "11–20 m³: 10 × ₱70.00 = ₱700.00". */
 .bill-step { display: block; white-space: nowrap; font-size: 0.875rem; }
+/* Sources are sentences (file names, who entered a reading): they wrap, each one starting on its own line. */
+.trace-step { display: block; min-width: 6.5rem; font-size: 0.875rem; }
+.trace-step + .trace-step { margin-top: 0.25rem; }
 .table-empty { color: var(--muted); text-align: center; }
 
 /* Sortable headers: server links on paged tables, buttons added by app.js on the rest. Same look. */
@@ -902,6 +905,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.65; }
 .pay-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 1rem; align-items: start; }
 .pay-parts[hidden] { display: none; }
 .pay-total { margin: 0; font-size: 1.15rem; font-weight: 700; }
+.pay-total .is-wrong { color: var(--danger); }
 
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1rem; margin-top: 0.5rem; }
 
@@ -1269,19 +1273,20 @@ td.nowrap, th.nowrap, .copy-text.nowrap { white-space: nowrap; }
 
 /* Nested pages: the trail sits above the h1 inside the title block, so the title block itself starts
    at the same place on every page. Phones get one "‹ Back to …" link instead of the trail. */
-.crumbs { margin-bottom: 0.4rem; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1.25rem; margin-bottom: 0.4rem; }
 .crumbs-trail { display: flex; flex-wrap: wrap; align-items: baseline; padding: 0; list-style: none; color: var(--muted); }
 .crumbs-trail li { overflow-wrap: anywhere; }
 .crumbs-trail li + li::before { content: "›" / ""; margin-inline: 0.5rem; color: var(--muted); }
 .crumbs-trail a { font-weight: 700; }
-.crumbs-back { display: none; }
+/* "Back" is on every size (Jorell): it returns to the page and the search the person came from (app.js). */
+.crumbs-back { order: -1; display: inline-flex; align-items: center; gap: 0.4rem; font-weight: 700; text-decoration: none; }
+.crumbs-back:hover { text-decoration: underline; }
 /* Print documents (statements, route sheets, notices): the trail gets its own line above the Print button. */
 .doc-toolbar .crumbs { flex-basis: 100%; margin-bottom: 0; }
 
 @media (max-width: 767.98px) {
   .crumbs-trail { display: none; }
-  .crumbs-back { display: inline-flex; align-items: center; gap: 0.4rem; min-height: var(--control); font-weight: 700; text-decoration: none; }
-  .crumbs-back:hover { text-decoration: underline; }
+  .crumbs-back { min-height: var(--control); }
 }
 
 /* Desktop and tablet: a table wider than the page scrolls inside its own wrapper; the page never

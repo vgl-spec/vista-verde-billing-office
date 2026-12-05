@@ -1,11 +1,10 @@
 """Cashier, payment list, voids (and bringing a voided payment back) and bill cancellation."""
-import dataclasses
 import json
 import math
 from datetime import date
 from urllib.parse import urlencode
 
-from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, receipts, statements, ui
+from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, receipts, spoiled, statements, ui
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, parse_pesos
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
@@ -38,11 +37,13 @@ CONFIRMABLE = {
     'dues_twin': 'The same dues receipt number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
     'number': 'The receipt number was already used, so a letter was added. Check which payment really has the number.',
     'dues_number': 'The dues receipt number was already used, so a letter was added. Check which payment really has the number.',
+    'spoiled': 'This receipt was recorded as spoiled, then paid. The spoiled entry was taken back: check the paper receipt.',
+    'dues_spoiled': 'This dues receipt was recorded as spoiled, then paid. The spoiled entry was taken back: check the paper receipt.',
     'late': 'Saved after the drawer of its day was closed. That day’s closing shows the difference.',
     'unopened': 'Saved before the drawer of the day was opened. Its cash must not be in the opening count.',
 }
 DUPLICATE_MARKS = ('-B', '-C', '-D', '-E', '-F', '-G', '-H')
-MAX_TOGETHER = 4   # receipts saved by one press: at most one dues receipt for each year the months can reach
+MAX_TOGETHER = 4   # receipts the done page shows together (one press saves the water receipt and its dues receipt)
 MAX_CARRIED_FIELDS = 40
 PURPOSE_SHORT = {'bill': 'Water bill', 'dues': 'Dues', 'misc': 'Misc', '': 'Balance'}
 # Sortable columns of the paged lists: column index -> public key, and key -> SQL (whitelists).
@@ -109,7 +110,8 @@ def cashier_page(req):
 
 def _other_payers():
     return ui.join([ui.button_link('/payments/cashier?walkin=later', 'Name to follow', kind='secondary'),
-                    ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary')])
+                    ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary'),
+                    ui.button_link('/payments/spoiled', 'Spoiled receipt', kind='secondary')])
 
 
 def _account_card(req, c, account, tab):
@@ -137,8 +139,7 @@ def _account_card(req, c, account, tab):
         dues = _dues_select(entries, aging, rate, start, paid_through)
         fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
     elif tab == 'dues':
-        fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through), _dues_amount_field(),
-                   _receipt_fields(c, tab, years=sorted({statements.dues_month(p)[:4] for p in cashier.dues_periods_offered(c)}))]
+        fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through), _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
@@ -220,27 +221,34 @@ def _dues_with_water(c, dues_select, owed_dues):
 
 
 def _dues_range_fields(c, entries, aging, rate, start, paid_through):
-    """From and To: the months the dues receipt names, both counted (Jorell, 2026-12-04). Months are dues months, as the
-    office names them (the statement of November collects October's dues). The summary and the receipt box of each later
-    year follow the choice in the browser; the server works the months and the amount out again on save."""
+    """From and To: the months the dues receipt names, both counted (Jorell, 2026-12-04), in one year (2026-12-05). They
+    are month calendars of dues months, as the office names them (the statement of November collects October's dues). The
+    summary follows the choice in the browser; the server works the months and the amount out again on save."""
     offered = cashier.dues_periods_offered(c)
     first, last = (min(max(period, offered[0]), offered[-1]) for period in cashier.default_dues_range(entries, start))
-    options = [(period, statements.month_label(statements.dues_month(period))) for period in offered]
     costs = cashier.dues_month_costs(entries, offered, rate) if rate > 0 else dict.fromkeys(offered)
-    years = {period: statements.dues_month(period)[:4] for period in offered}
+    costs_by_month = {statements.dues_month(period): cost for period, cost in costs.items()}
     with_months = sum(ch.open_cents for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
     without_months = cashier.dues_owed(aging) - with_months
     hint = (f"{format_pesos(rate)} a month · "
             + (f"paid through {statements.month_label(statements.dues_month(paid_through))}" if paid_through else 'none paid yet')
-            + '. From starts at the oldest month not paid. A payment that reaches the next year is saved as one receipt per year.')
+            + '. From starts at the oldest month not paid. From and To are in the same year: the next year is another receipt.')
     if without_months > 0:
         hint += (f' {format_pesos(without_months)} of dues brought from the Excel statements has no months: pay it with '
                  '"Or another dues amount".')
     return ui.join([
-        ui.raw(f"<div class=\"pay-parts\" data-dues-range data-dues-costs='{json.dumps(costs)}' data-dues-years='{json.dumps(years)}'>"),
-        ui.select('From', 'dues_from', options, value=first),
-        ui.select('To', 'dues_to', options, value=last, hint=hint),
+        ui.raw(f"<div class=\"pay-parts\" data-dues-range data-dues-costs='{json.dumps(costs_by_month)}'>"),
+        *dues_month_fields(offered, first, last, hint),
         ui.raw('<p class="pay-total">Months paid: <output data-dues-summary>—</output></p></div>')])
+
+
+def dues_month_fields(offered, first, last, hint='', *, one_year=True):
+    """From and To as month calendars (dues months), limited to the months a receipt may name; on a new receipt To stays
+    in From's year (cashier.dues_range)."""
+    bounds = (f'min="{statements.dues_month(offered[0])}" max="{statements.dues_month(offered[-1])}"')
+    same_year = ' data-same-year' if one_year else ''
+    return [ui.field('From', 'dues_from', type='month', value=statements.dues_month(first), attrs=bounds),
+            ui.field('To', 'dues_to', type='month', value=statements.dues_month(last), hint=hint, attrs=bounds + same_year)]
 
 
 def _dues_amount_field():
@@ -262,10 +270,9 @@ def _last_used(c, receipt_type, purpose):
     return f'Last one recorded: {last}.' if last else ''
 
 
-def _receipt_fields(c, tab, *, years=()):
+def _receipt_fields(c, tab):
     """Water bills always use the pre-printed Official Receipt; dues and fees a pre-printed receipt (OR or AR, both printed
-    with the water receipt's layout) or a handwritten Service Invoice. `years`: the dues tab's box for the receipt of each
-    later year, shown in the browser only when the months chosen reach that year."""
+    with the water receipt's layout) or a handwritten Service Invoice."""
     allowed = TAB_RECEIPTS[tab]
     number_attrs = f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'
     last = _last_used(c, allowed[0], tab)
@@ -274,12 +281,8 @@ def _receipt_fields(c, tab, *, years=()):
                         hint=f'The number printed on the Water Management receipt. {last}'.strip())
     words = {'OR': 'Official Receipt (OR), printed on the pre-printed receipt',
              'AR': 'Acknowledgement Receipt (AR), printed on the pre-printed receipt', 'SI': 'Service Invoice (SI), handwritten'}
-    later = [ui.raw(f'<div data-dues-year="{ui.esc(year)}">') + ui.field(
-        f'Receipt number for the {year} dues', f'receipt_no_{year}', required=False, attrs=number_attrs + ' data-dues-number',
-        hint=f'Each year of dues has its own receipt. Needed only when the months reach {year}.') + ui.raw('</div>') for year in years]
-    first_hint = 'The number on the receipt you give' + (', for the first year of the months' if years else '') + f'. {last}'
     return ui.join([ui.select('Receipt given', 'receipt_type', [(key, words[key]) for key in allowed], value=allowed[0]),
-                    ui.field('Receipt number', 'receipt_no', hint=first_hint.strip(), attrs=number_attrs), *later])
+                    ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give. {last}'.strip(), attrs=number_attrs)])
 
 
 def _dues_select(entries, aging, rate, period, paid_through):
@@ -418,21 +421,20 @@ def _record_payment(req, c):
         # A second payment would only hide the first one; show the recorded receipt instead.
         return Redirect(f'/payments/{recorded}', ('warn', f'{receipt_type} {receipt_no} is already recorded, shown below. '
                                                           'Nothing new was saved.'))
-    number = _number_to_use(c, receipt_type, receipt_no, 'number', confirmed)
-    dues_number = _number_to_use(c, HANDWRITTEN, dues_receipt_no, 'dues_number', confirmed) if with_dues else ''
+    number = _number_to_use(c, req.user, receipt_type, receipt_no, 'number', confirmed)
+    dues_number = _number_to_use(c, req.user, HANDWRITTEN, dues_receipt_no, 'dues_number', confirmed) if with_dues else ''
     if purpose != 'bill':
         _check_twin(c, receipt_type, receipt_no, 'twin', confirmed)
     if with_dues:
         _check_twin(c, HANDWRITTEN, dues_receipt_no, 'dues_twin', confirmed)
 
     receipt = cashier.Receipt(receipt_type, number, paid_on, method, payer_name, bool(confirmed & {'late', 'unopened'}))
-    later_years = []   # the dues receipts of the later years, when the months chosen reach the next year
     if who == 'later':
         payment_id = _record_name_later(req, c, purpose, receipt)
     elif purpose == 'bill':
         payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt, allow_over='over' in confirmed)
     elif purpose == 'dues':
-        payment_id, *later_years = _record_dues_tab(req, c, account, receipt, confirmed)
+        payment_id = _record_dues_tab(req, c, account, receipt, confirmed)
     else:
         kind, details = _typed_misc(req)
         payment_id = cashier.record_misc(c, req.user, account, kind, details, req.pesos('misc_amount', 'Amount paid'), receipt)
@@ -443,12 +445,6 @@ def _record_payment(req, c):
                         ('success', f'{receipt_type} {number}, {ui.money(saved)}, saved. Choose its homeowner later on Cashier > To settle.'))
     target = f'/payments/{payment_id}/done'
     message = f"Payment of {ui.money(saved)} saved for {payer_name or account['name']}."
-    if later_years:
-        marks = ', '.join('?' for _ in later_years)
-        saved += c.scalar(f'SELECT SUM(amount_cents) FROM payments WHERE id IN ({marks})', later_years)
-        target += '?' + urlencode({'with': ','.join(later_years)})
-        message = (f"Monthly dues of {ui.money(saved)} saved for {account['name']} on {len(later_years) + 1} receipts, "
-                   'one for each year. Print or write each one.')
     if with_dues:
         dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled), confirmed)
         _leave_notes(req, c, dues_id, confirmed & {'dues_twin', 'dues_number'})
@@ -475,8 +471,17 @@ def _recorded_already(c, receipt_type, number, account, payer_name):
     return None
 
 
-def _number_to_use(c, receipt_type, number, code, confirmed):
-    """The number as typed, or with a letter behind it when another payment has it and the cashier confirmed."""
+def _number_to_use(c, user, receipt_type, number, code, confirmed):
+    """The number as typed, or with a letter behind it when another payment has it and the cashier confirmed. A number
+    recorded as spoiled is asked about first; when the cashier confirms, the spoiled entry is taken back."""
+    spoiled_code = code.replace('number', 'spoiled')
+    spoiled_entry = spoiled.find(c, receipt_type, number)
+    if spoiled_entry and spoiled_code not in confirmed:
+        raise NeedsConfirm(f"{receipt_type} {number} was recorded as spoiled on {statements.long_date(spoiled_entry['spoiled_on'])} "
+                           f"({spoiled_entry['reason']}). If the number was typed wrong, go back and correct it. If this receipt was "
+                           'really paid, save it: it is no longer counted as spoiled.', spoiled_code)
+    if spoiled_entry:
+        spoiled.withdraw(c, user, spoiled_entry, 'Paid after all: recorded as a payment at the cashier')
     other = c.one(_NUMBER_SQL, (receipt_type, number))
     if other is None:
         return number
@@ -507,31 +512,19 @@ def _typed_misc(req):
 
 
 def _record_dues_tab(req, c, account, receipt, confirmed):
-    """[payment id, ...]: the dues tab's From and To, one receipt per year of the months (Jorell, 2026-12-04). An amount
-    typed instead, or a page of before From/To (a number of months), is one receipt as before."""
+    """The dues tab's receipt: the months From and To name, in one year (Jorell, 2026-12-04 and 05). An amount typed
+    instead, or a page of before From/To (a number of months), works as before."""
     if 'dues_to' not in req.form or req.form.get('dues_amount', '').strip():
-        return [_record_dues(req, c, account, receipt, confirmed)]
+        return _record_dues(req, c, account, receipt, confirmed)
     periods = cashier.dues_range(c, req.form.get('dues_from', '').strip(), req.form.get('dues_to', '').strip())
-    ids, numbers = [], {receipt.number, req.form.get('receipt_no', '').strip()}
-    for index, (year, months) in enumerate(cashier.dues_years(periods)):
-        this = receipt if index == 0 else _later_year_receipt(req, c, receipt, year, numbers, confirmed)
-        numbers.add(this.number)
-        ids.append(cashier.record_dues_months(c, req.user, account, months, this))
-    return ids
-
-
-def _later_year_receipt(req, c, receipt, year, numbers, confirmed):
-    """The receipt of one later year of dues: its own number, checked like the first one."""
-    typed = req.text(f'receipt_no_{year}', f'Receipt number for the {year} dues', limit=MAX_RECEIPT_LENGTH)
-    if typed in numbers:
-        raise UserError(f'The {year} dues need a receipt of their own: type a number different from the other receipt.')
-    _check_twin(c, receipt.type, typed, 'twin', confirmed)
-    return dataclasses.replace(receipt, number=_number_to_use(c, receipt.type, typed, 'number', confirmed))
+    return cashier.record_dues_months(c, req.user, account, periods, receipt)
 
 
 def _record_dues(req, c, account, receipt, confirmed):
     text = req.text('dues_amount', 'Dues amount', limit=32, required=False)
-    first = req.form.get('dues_from', '').strip()  # cashier._first_period refuses anything not offered
+    month = req.form.get('dues_from', '').strip()
+    # From names a dues month; its billing month is the one after. cashier._first_period refuses anything not offered.
+    first = statements.add_months(month, 1) if cashier.is_dues_month(month) else month
     if text:
         return cashier.record_dues_amount(c, req.user, account, parse_pesos(text), receipt, first_period=first,
                                           allow_years='years' in confirmed)
@@ -736,7 +729,8 @@ def payment_list(req):
         empty='No payments match these filters.', numeric_cols=(6,), sort=sort, keys=[r['id'] for r in rows])
     exports = ui.join([ui.button_link('/exports/payments?' + urlencode({**query, 'format': fmt}), label, kind='secondary')
                        for fmt, label in (('xlsx', 'Download Excel'), ('csv', 'Download CSV'))])
-    actions = ui.join([ui.button_link('/payments/cashier', 'Record a payment'), exports]
+    actions = ui.join([ui.button_link('/payments/cashier', 'Record a payment'), exports,
+                       ui.button_link('/payments/spoiled', 'Spoiled receipts', kind='secondary')]
                       + ([ui.button_link('/activity?group=payments', 'Activity log', kind='secondary')] if req.user['role'] == 'admin' else []))
     body = ui.join([
         ui.heading('Payments', f"{statements.long_date(start)} to {statements.long_date(end)}", actions=actions,
@@ -764,10 +758,24 @@ def _paid_for(c, payment_ids):
 
 @route('GET', '/payments/{id}', roles=CASHIER_ROLES)
 def payment_detail(req):
+    return req.page('Payment', _payment_body(req), active='payments')
+
+
+def _payment_body(req, months_refused=None):
+    """The receipt page. `months_refused` is (the problem, the form sent) when a change of dues months was refused: the
+    section shows the problem and keeps what was typed. Read on its own connection, so a refused change rolled back in
+    the POST's transaction is never shown."""
     with db.connect() as c:
         payment = load_payment(c, req.params['id'])
         dues_months = cashier.dues_months_of(c, payment) if payment['status'] == 'posted' and req.user['role'] == 'admin' else []
         offered = cashier.dues_periods_offered(c) if dues_months else []
+        typed_months = None
+        if months_refused:
+            try:
+                typed_months = cashier.dues_range(c, months_refused[1].get('dues_from', ''), months_refused[1].get('dues_to', ''),
+                                                  one_year=False)
+            except UserError:
+                pass  # months that cannot be read start again from the receipt's own
     status = ui.pill('Voided', 'neutral') if payment['status'] == 'voided' else ui.pill('Posted', 'success')
     is_unnamed = payment['account_id'] == cashier.NAME_LATER_ID
     facts = [('Name to follow', payment['payer_name'] or '(no name yet)') if is_unnamed
@@ -791,7 +799,7 @@ def payment_detail(req):
              ui.section('Leave a note for the office', note_form(req, payment_id=payment['id']),
                         lead='Something wrong with this receipt? It stays on Cashier > To settle until it is done.')]
     if dues_months:
-        parts.append(_dues_months_section(req, payment, [row['period'] for row in dues_months], offered))
+        parts.append(_dues_months_section(req, payment, [row['period'] for row in dues_months], offered, months_refused, typed_months))
     if payment['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this payment', ui.form(
             f"/payments/{payment['id']}/void", req.user['csrf'],
@@ -806,19 +814,25 @@ def payment_detail(req):
                                                                 'anyone: a test, or a number typed by mistake.'),
             'Let the number be used again', confirm='The voided payment stays on record under a marked number, and the cashier can record a '
                                                     'real payment with this receipt number. Continue?')))
-    return req.page('Payment', ui.join(parts), active='payments')
+    return ui.join(parts)
 
 
-def _dues_months_section(req, payment, months, offered):
+def _dues_months_section(req, payment, months, offered, refused=None, typed_months=None):
     def words(period):
         return statements.month_label(statements.dues_month(period))
-    options = [(period, words(period)) for period in offered]
-    first, last = (min(max(period, offered[0]), offered[-1]) for period in (months[0], months[-1]))
+    shown = typed_months or months
+    first, last = (min(max(period, offered[0]), offered[-1]) for period in (shown[0], shown[-1]))
+    count = len(months)
+    # data-dues-count: the page counts the months while they are picked and holds the save until they match.
     fields = ui.join([
-        ui.select('From', 'dues_from', options, value=first),
-        ui.select('To', 'dues_to', options, value=last, hint=f'{len(months)} month{"s" if len(months) != 1 else ""}: choose as many.'),
-        ui.reason('Why are the months changed?', hint='Required. For example: the receipt says January to December 2026.')])
-    span = words(months[0]) if len(months) == 1 else f'{words(months[0])} to {words(months[-1])}'
+        ui.notice(refused[0], 'danger') if refused else '',
+        ui.raw(f'<div class="pay-parts" data-dues-range data-dues-count="{count}">'),
+        *dues_month_fields(offered, first, last, f'{count} month{"s" if count != 1 else ""}: choose as many, '
+                           'as written on the receipt.', one_year=False),
+        ui.raw('<p class="pay-total">Months chosen: <output data-dues-summary>—</output></p></div>'),
+        ui.reason('Why are the months changed?', hint='Required. For example: the receipt says January to December 2026.',
+                  value=refused[1].get('reason', '') if refused else '')])
+    span = words(months[0]) if count == 1 else f'{words(months[0])} to {words(months[-1])}'
     return ui.section('Change the months of these dues (administrator)', ui.form(
         f"/payments/{payment['id']}/dues-months", req.user['csrf'], fields, 'Change the months',
         confirm='Move the dues months of this receipt? The amount, the receipt and the cash stay the same.'),
@@ -829,9 +843,14 @@ def _dues_months_section(req, payment, months, offered):
 @route('POST', '/payments/{id}/dues-months', roles=ADMIN_ONLY, reason=True)
 def change_dues_months(req, c):
     payment = load_payment(c, req.params['id'])
-    periods = cashier.dues_range(c, req.form.get('dues_from', ''), req.form.get('dues_to', ''))
     target = f"/payments/{payment['id']}"
-    if not cashier.change_dues_months(c, req.user, payment, periods, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
+    try:
+        periods = cashier.dues_range(c, req.form.get('dues_from', ''), req.form.get('dues_to', ''), one_year=False)
+        changed = cashier.change_dues_months(c, req.user, payment, periods, req.text('reason', 'Reason', limit=ui.REASON_MAX))
+    except UserError as refused:
+        # Back on the receipt with the problem and what was typed, never a dead end; nothing is saved (rolled back).
+        raise ShowPage('Payment', _payment_body(req, (str(refused), req.form)), active='payments', status=400) from None
+    if not changed:
         return Redirect(target, ('info', 'The receipt already pays these months. Nothing was changed.'))
     return Redirect(target, ('success', f'The dues months of receipt {receipts.receipt_label(payment)} were changed.'))
 

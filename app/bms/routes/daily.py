@@ -2,7 +2,7 @@
 the pieces counted for each bank deposit, and the printed report."""
 from urllib.parse import urlencode
 
-from .. import UserError, audit, cash_drawer, db, funds, ledger, statements, ui
+from .. import UserError, audit, cash_drawer, db, funds, ledger, spoiled, statements, ui
 from ..funds import FUNDS
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, route
 from ..money import format_pesos
@@ -23,6 +23,7 @@ def daily_report(req):
         sheets = funds.day_sheets(c, day)
         counts = funds.deposit_counts(c, day)
         voided = c.scalar("SELECT COUNT(*) FROM payments WHERE paid_on = ? AND status = 'voided'", (day,))
+        spoiled_today = spoiled.of_day(c, day)
     query = urlencode({'date': day})
     actions = ui.join([ui.button_link(f'{HOME}/print?{query}', 'Print the report'),
                        ui.button_link(f'/exports/daily?{query}&format=xlsx', 'Download Excel', kind='secondary')])
@@ -32,11 +33,19 @@ def daily_report(req):
         ui.field('Day', 'date', type='date', value=day),
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>'),
         ui.notice(f"{voided} voided receipt{'s' if voided != 1 else ''} on this day, not counted below.", 'info') if voided else '',
+        _spoiled_notice(spoiled_today),
         ui.section('Summary', _summary_table(sheets),
                    lead='Each fund has its own receipts and its own bank account. The funds add up to the day’s collections.'),
         *(_fund_section(fund, sheets[fund], counts.get(fund), day) for fund in FUNDS if sheets[fund] or fund != 'cash_bond'),
     ])
     return req.page('Daily collections', body, active='payments', live=('payments', 'ledger_entries'))
+
+
+def _spoiled_notice(rows):
+    if not rows:
+        return ''
+    listed = ', '.join(f"{r['receipt_type']} {r['receipt_no']} ({r['reason']})" for r in rows)
+    return ui.notice(f"Spoiled, no money ({len(rows)}): {listed}.", 'info', action=ui.button_link('/payments/spoiled', 'Spoiled receipts', kind='secondary'))
 
 
 def _summary_table(sheets):

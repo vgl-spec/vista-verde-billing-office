@@ -10,7 +10,7 @@ what to do instead. tests/test_activity.py checks every logged action is in exac
 """
 import json
 
-from . import UserError, alerts, audit, auth, billing, db, ledger, statements
+from . import UserError, alerts, audit, auth, billing, db, ledger, spoiled, statements
 from .activity import load_snapshot
 from .routes import accounts, admin, archive, cycle, drawer, payments
 
@@ -53,6 +53,11 @@ def _void_payment(c, user, entry, before, after, reason):
 
 def _restore_payment(c, user, entry, before, after, reason):
     payments.restore_voided(c, user, entry['entity_id'], reason, reverts_id=entry['id'])
+
+
+def _unspoil(c, user, entry, before, after, reason):
+    if not spoiled.withdraw(c, user, spoiled.load(c, entry['entity_id']), reason, reverts_id=entry['id']):
+        raise UserError('This spoiled receipt was already taken back.')
 
 
 # --- bills -----------------------------------------------------------------------------------------------------
@@ -352,7 +357,7 @@ def _alert(open_again):
 
 
 UNDO = {
-    'payment.record': _void_payment, 'payment.restore': _void_payment, 'payment.void': _restore_payment,
+    'payment.record': _void_payment, 'payment.restore': _void_payment, 'payment.void': _restore_payment, 'receipt.spoil': _unspoil,
     'bill.issue': _cancel_bill, 'bill.cancel': _remake_bill, 'bill.discard': _remake_bill, 'bill.restore': _discard_bill,
     'bill.make_drafts': _discard_drafts, 'bill.charges': _restore_draft_values('other_lines'),
     'bill.dues_months': _restore_draft_values('months'), 'bill.notes': _restore_notes, 'penalty.post': _undo_penalties,
@@ -371,6 +376,7 @@ _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
     'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
+    'receipt.unspoil': 'Record the receipt as spoiled again (Payments > Spoiled receipts).',
     'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',
     'bill.discard_drafts': 'Press “Make draft bills” on the Bills page to make them again.',
     'bill.add_charge': 'This entry is from before charges could be undone. Remove the charge from the draft bill.',

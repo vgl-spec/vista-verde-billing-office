@@ -50,6 +50,8 @@ def reports_home(req):
         ('/reports/disconnections', 'Disconnection list', 'Homeowners past the allowed delay, with printable notice letters.'),
         ('/reports/phase-totals', 'Totals per phase', 'Each month’s water use and amount to collect per phase, like the office’s '
                                                       'yearly sheets, with every homeowner behind each total.'),
+        ('/reports/phase-totals/compare', 'Compare with an Excel workbook', 'Upload an office SOA workbook: every homeowner '
+                                                                          'whose water charge differs, why, and what to do.'),
         ('/reports/consumption', 'Water use and system loss', 'Water used per phase compared with the Maynilad bulk rate.'),
         ('/reports/usage', '3-month comparison', 'Each homeowner’s last three months of water use, odd ones flagged.'),
         ('/alerts', 'Alerts', 'Everything that needs someone’s attention.'),

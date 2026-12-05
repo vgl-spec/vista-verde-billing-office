@@ -9,12 +9,14 @@ A payer at the window is never sent away (owner, 2026-12-01). Money for a bill t
 month; money of a homeowner not known yet is kept on a hidden account until a person names the homeowner; anything
 unusual raises NeedsConfirm, which the cashier may confirm, instead of a refusal.
 """
+import re
 import uuid
 from dataclasses import dataclass
 
 from . import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, db, ledger, receipts, statements
 from .money import format_pesos
 
+_MONTH = re.compile(r'20\d\d-(0[1-9]|1[0-2])')
 MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
 DUES_MONTHS_BACK = 24          # how far back a receipt that names its months may start
 MAX_MISC_DETAILS = 120
@@ -251,29 +253,34 @@ def dues_periods_offered(c):
     return periods
 
 
-def dues_range(c, first, last):
-    """The billing months from `first` to `last`, both counted: "from October to November" is two months."""
-    offered = dues_periods_offered(c)
-    if first not in offered or last not in offered:
-        raise UserError('Choose the months of dues from the lists.')  # fail closed: a typed or stale month is refused
-    if last < first:
+def is_dues_month(text):
+    """True for a month as From and To send it (YYYY-MM)."""
+    return bool(_MONTH.fullmatch(text or ''))
+
+
+def dues_range(c, first_month, last_month, *, one_year=True):
+    """The billing months that collect the dues of `first_month` to `last_month` (YYYY-MM, the months as the office and the
+    receipt name them), both counted: "from October to November" is two months. A new receipt covers one year (Jorell,
+    2026-12-05): October 2026 to March 2027 is refused, the next year is a receipt of its own. `one_year=False` is for
+    correcting a receipt already given: the office wrote receipts across two years until then (53 in 2026 alone)."""
+    if not (is_dues_month(first_month) and is_dues_month(last_month)):
+        raise UserError('Choose the months of dues in From and To.')  # fail closed: a typed or stale value is refused
+    if last_month < first_month:
         raise UserError('The month in "To" is before the month in "From". Choose the months again.')
+    if one_year and first_month[:4] != last_month[:4]:
+        raise UserError(f'One receipt covers one year: choose From and To in {first_month[:4]}. '
+                        f'The months of {last_month[:4]} are paid on a receipt of their own.')
+    offered = dues_periods_offered(c)
+    first, last = statements.add_months(first_month, 1), statements.add_months(last_month, 1)
+    if first not in offered or last not in offered:
+        raise UserError(f'Choose months from {statements.month_label(statements.dues_month(offered[0]))} to '
+                        f'{statements.month_label(statements.dues_month(offered[-1]))}.')
     return offered[offered.index(first):offered.index(last) + 1]
 
 
-def dues_years(periods):
-    """[(year, [billing months])]: the months split by the year of their dues month, oldest first. Each year gets a receipt
-    of its own (Jorell, 2026-12-04: paying a year ahead in October is one receipt for October to December and one for
-    January on)."""
-    groups = {}
-    for period in periods:
-        groups.setdefault(statements.dues_month(period)[:4], []).append(period)
-    return list(groups.items())
-
-
 def default_dues_range(entries, start):
-    """(From, To) the cashier sees first: From is the oldest month without dues paid (Jorell, 2026-12-04), To the billing
-    month `start`, or From when that is later (dues paid ahead)."""
+    """(From, To) billing months the cashier sees first: From is the oldest month without dues paid (Jorell, 2026-12-04),
+    To the billing month `start`, or From when that is later (dues paid ahead), never past December of From's year."""
     aging = ledger.fifo_open_charges(entries)
     unpaid = sorted(ch.period for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
     charged = charged_dues_periods(entries)
@@ -283,7 +290,8 @@ def default_dues_range(entries, start):
         first = statements.add_months(max(charged), 1)
     else:
         first = start
-    return first, max([first, start] + unpaid)
+    year_end = f'{int(statements.dues_month(first)[:4]) + 1}-01'  # the billing month that collects December's dues
+    return first, min(max([first, start] + unpaid), year_end)
 
 
 def dues_month_costs(entries, periods, rate):

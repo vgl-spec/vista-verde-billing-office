@@ -76,11 +76,15 @@
   }
 
   // The other end of a From / To pair, so each limits the other and the range can be shaded.
+  // "from" pairs with "to", "dues_from" with "dues_to".
   function partner(input) {
-    if (!input.form || !['from', 'to'].includes(input.name)) return null;
-    const other = input.form.elements.namedItem(input.name === 'from' ? 'to' : 'from');
+    const match = /^(.*)(from|to)$/.exec(input.name);
+    if (!input.form || !match) return null;
+    const other = input.form.elements.namedItem(match[1] + (match[2] === 'from' ? 'to' : 'from'));
     return other instanceof HTMLInputElement && other.type === input.type ? other : null;
   }
+
+  const isTo = (input) => input.name.endsWith('to');
 
   function limits(picker) {
     const { input, monthOnly } = picker;
@@ -88,8 +92,15 @@
     let max = parse(input.max, monthOnly);
     const other = partner(input);
     const otherDate = other ? parse(other.value, monthOnly) : null;
-    if (otherDate && input.name === 'to' && (!min || otherDate > min)) min = otherDate;
-    if (otherDate && input.name === 'from' && (!max || otherDate < max)) max = otherDate;
+    if (otherDate && isTo(input) && (!min || otherDate > min)) min = otherDate;
+    // A "To" marked data-same-year stays in From's year (one dues receipt covers one year). Its From is then free to move
+    // to another year; the page moves To along (app.js setupDuesRange).
+    if (otherDate && isTo(input) && 'sameYear' in input.dataset) {
+      const yearEnd = new Date(otherDate.getFullYear(), 11, 1);
+      if (!max || yearEnd < max) max = yearEnd;
+    }
+    const isFree = other && 'sameYear' in other.dataset;
+    if (otherDate && !isTo(input) && !isFree && (!max || otherDate < max)) max = otherDate;
     return { min, max };
   }
 
