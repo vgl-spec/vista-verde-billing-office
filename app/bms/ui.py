@@ -822,7 +822,8 @@ def _who(user: Mapping) -> str:
     role = _get(user, "role")
     role_label = _ROLE_LABELS.get(role, role.title())
     name = _get(user, "display_name") or _get(user, "username")
-    return f'<div class="who"><span class="who-name">{_text(name)}</span><span class="who-role">{_text(role_label)}</span></div>'
+    return (f'<a class="who" href="/account/profile" title="My profile"><span class="who-name">{_text(name)}</span>'
+            f'<span class="who-role">{_text(role_label)}</span></a>')
 
 
 def _flash(flash) -> str:

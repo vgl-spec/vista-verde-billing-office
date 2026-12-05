@@ -317,6 +317,56 @@ def record_dues_months(c, user, account, periods, receipt, *, imported_from=''):
     return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
 
 
+def dues_months_of(c, payment):
+    """The dues charges a receipt made and that still stand, oldest month first: [{id, period, amount_cents}]."""
+    return c.all("SELECT id, period, amount_cents FROM ledger_entries WHERE payment_id = ? AND account_id = ? AND kind = 'dues' "
+                 'AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL) ORDER BY period',
+                 (payment['id'], payment['account_id']))
+
+
+def change_dues_months(c, user, payment, periods, reason):
+    """Put the dues months a receipt paid on the months it really named (office visit 2026-12-05: a year of dues taken before
+    From and To landed on the wrong months). The receipt, its amount and the cash stay as they are: the months that move are
+    taken back and charged again on the new months, with the same receipt. Returns False when the months are already these.
+
+    The receipt's money then pays the new months. When other dues months are still unpaid, the money would pay those first
+    (oldest first), so that is refused: the office settles them before moving the months."""
+    if payment['status'] != 'posted':
+        raise UserError('This payment is voided. Only a posted dues receipt can have its months changed.')
+    made = dues_months_of(c, payment)
+    if not made:
+        raise UserError('This receipt did not charge any months of dues, so there are no months to change.')
+    old = [row['period'] for row in made]
+    if periods == old:
+        return False
+    if len(periods) != len(old):
+        raise UserError(f'This receipt paid {len(old)} month{"s" if len(old) != 1 else ""} of dues. Choose {len(old)} months '
+                        '(the months in From and To both count).')
+    entries = account_entries(c, payment['account_id'])
+    unpaid_before = [ch for ch in ledger.fifo_open_charges(entries).open_charges if ch.purpose == 'dues']
+    charged = charged_dues_periods(entries) - set(old)
+    for period in periods:
+        if period in charged:
+            raise UserError(f'The dues of {statements.month_label(statements.dues_month(period))} already have a charge (a water statement '
+                            'or another receipt). Choose other months.')
+    memo = f'Months of {receipts.receipt_label(payment)} changed: {reason}'
+    leaving = [row for row in made if row['period'] not in periods]
+    for row in leaving:
+        ledger.reverse(c, row['id'], memo, user)
+    # Each new month costs what the month it replaces cost, so the receipt's amount is spread exactly as before.
+    for row, period in zip(leaving, [period for period in periods if period not in old]):
+        ledger.post(c, payment['account_id'], 'dues', row['amount_cents'], period=period, memo='Monthly dues (paid at the cashier)',
+                    user=user, payment_id=payment['id'], posted_on=payment['paid_on'])
+    after = ledger.fifo_open_charges(account_entries(c, payment['account_id'])).open_charges
+    if any(ch.purpose == 'dues' and ch.kind == 'dues' and ch.period in periods for ch in after):
+        others = sorted({statements.month_label(statements.dues_month(ch.period)) if ch.kind == 'dues' and ch.period
+                         else 'dues brought from Excel' for ch in unpaid_before})
+        raise UserError(f'Other unpaid dues ({", ".join(others)}) would take this receipt’s money first, and the months chosen '
+                        'would stay unpaid. Settle those first, then change the months.')
+    audit.log(c, user, 'payment.dues_months', 'payment', payment['id'], {'months': old}, {'months': periods}, reason=reason)
+    return True
+
+
 def _dues_open_by_period(entries):
     """{billing month: [unpaid monthly dues charges of that month]}. Dues brought from Excel as one balance have no
     month of their own; they are paid with an amount."""

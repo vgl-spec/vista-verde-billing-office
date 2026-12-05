@@ -17,6 +17,7 @@ from ..http import HttpError, NotFound, Redirect, Response, ShowPage, _is_uuid, 
 from ..money import format_pesos, format_reading, parse_pesos
 from ..statements import SETTING_DEFAULTS
 from . import cycle
+from .auth_routes import profile_fields
 from .payments import receipt_document
 
 ADMIN = ('admin',)
@@ -319,6 +320,8 @@ def user_page(req):
     body = ui.join([
         ui.facts([('Username', user['username']), ('Name', user['display_name']), ('Role', dict(ROLE_OPTIONS)[user['role']]),
                   ('Status', 'Active' if user['active'] else 'Turned off')]),
+        ui.section('Name and username', ui.form(f'{base}/profile', req.user['csrf'], ui.join([
+            profile_fields(user), ui.reason('Why are they being changed?')]), 'Save name and username')),
         ui.section('Change role', ui.form(f'{base}/role', req.user['csrf'], ui.join([
             ui.select('Role', 'role', ROLE_OPTIONS, value=user['role']), ui.reason('Why is the role being changed?')]), 'Save role',
             confirm='Change this person’s role? It changes what they can see and do.')),
@@ -336,6 +339,14 @@ def user_page(req):
         ui.button_link(f"/activity?record=user:{user['id']}", 'Account history', kind='secondary'),
         ui.button_link('/admin/users', 'All users', kind='secondary')]))
     return req.page(user['username'], ui.join([heading, body]), active='admin')
+
+
+@route('POST', '/admin/users/{id}/profile', roles=ADMIN, reason=True)
+def change_profile(req, c):
+    user = load_user(c, req.params['id'])
+    changed = auth.update_profile(c, req.user, user, req.form.get('username', ''), req.text('display_name', 'Full name', limit=80, required=False),
+                                  reason=req.text('reason', 'Reason', limit=ui.REASON_MAX))
+    return Redirect(f"/admin/users/{user['id']}", ('success', 'Name and username saved.') if changed else ('info', 'Nothing was changed.'))
 
 
 @route('POST', '/admin/users/{id}/role', roles=ADMIN, reason=True)

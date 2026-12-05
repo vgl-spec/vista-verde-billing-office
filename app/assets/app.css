@@ -356,7 +356,8 @@ html.js .js-only { display: inline-flex !important; }
 
 .topbar-tools { display: flex; align-items: center; gap: 0.5rem; }
 
-.who { display: none; line-height: 1.25; text-align: right; }
+.who { display: none; line-height: 1.25; text-align: right; color: inherit; text-decoration: none; }
+.who:hover .who-name, .who:focus-visible .who-name { text-decoration: underline; }
 .who-name { display: block; font-weight: 700; }
 .who-role { display: block; color: var(--muted); font-size: 0.875rem; }
 .signout { display: none; margin: 0; }

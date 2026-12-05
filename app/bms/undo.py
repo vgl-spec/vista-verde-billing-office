@@ -10,7 +10,7 @@ what to do instead. tests/test_activity.py checks every logged action is in exac
 """
 import json
 
-from . import UserError, alerts, audit, billing, db, ledger, statements
+from . import UserError, alerts, audit, auth, billing, db, ledger, statements
 from .activity import load_snapshot
 from .routes import accounts, admin, archive, cycle, drawer, payments
 
@@ -323,6 +323,12 @@ def _restore_role(c, user, entry, before, after, reason):
     admin.set_role(c, user, person, before['role'], reason=reason, reverts_id=entry['id'])
 
 
+def _restore_profile(c, user, entry, before, after, reason):
+    person = admin.load_user(c, entry['entity_id'])
+    _require(person['username'] == after['username'] and person['display_name'] == after['display_name'])
+    auth.update_profile(c, user, person, before['username'], before['display_name'], reason=reason, reverts_id=entry['id'])
+
+
 def _set_active(active):
     def handler(c, user, entry, before, after, reason):
         person = admin.load_user(c, entry['entity_id'])
@@ -356,7 +362,7 @@ UNDO = {
     'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment, 'account.archive': _bring_back,
     'cash_drawer.close': _void_closing, 'cash_drawer.correct_opening': _restore_opening,
     'settings.update': _restore_settings, 'settings.receipt_form': _restore_receipt_form, 'maynilad.save': _restore_maynilad,
-    'rate_plan.create': _restore_rates, 'user.role': _restore_role, 'user.create': _set_active(False),
+    'rate_plan.create': _restore_rates, 'user.role': _restore_role, 'user.profile': _restore_profile, 'user.create': _set_active(False),
     'user.activate': _set_active(False), 'user.deactivate': _set_active(True), 'alert.resolve': _alert(True), 'alert.reopen': _alert(False),
 }
 
@@ -364,6 +370,7 @@ _NOTHING = 'Nothing was changed by this, so there is nothing to undo.'
 _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
+    'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
     'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',
     'bill.discard_drafts': 'Press “Make draft bills” on the Bills page to make them again.',
     'bill.add_charge': 'This entry is from before charges could be undone. Remove the charge from the draft bill.',

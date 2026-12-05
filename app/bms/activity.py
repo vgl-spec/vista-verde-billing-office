@@ -20,6 +20,7 @@ GROUPS = {
 ACTIONS = {
     'payment.record': ('Payment recorded', 'payments'),
     'payment.void': ('Payment voided', 'payments'),
+    'payment.dues_months': ('Dues months of a receipt changed', 'payments'),
     'payment.restore': ('Voided payment brought back', 'payments'),
     'payment.free_number': ('Receipt number of a voided payment freed', 'payments'),
     'bill.make_drafts': ('Draft bills made', 'bills'),
@@ -76,6 +77,7 @@ ACTIONS = {
     'rate_plan.create': ('New water rates saved', 'settings'),
     'user.create': ('Person added', 'people'),
     'user.role': ('Role changed', 'people'),
+    'user.profile': ('Name or username changed', 'people'),
     'user.activate': ('Account turned on', 'people'),
     'user.deactivate': ('Account turned off', 'people'),
     'user.password_change': ('Password changed', 'people'),

@@ -766,6 +766,8 @@ def _paid_for(c, payment_ids):
 def payment_detail(req):
     with db.connect() as c:
         payment = load_payment(c, req.params['id'])
+        dues_months = cashier.dues_months_of(c, payment) if payment['status'] == 'posted' and req.user['role'] == 'admin' else []
+        offered = cashier.dues_periods_offered(c) if dues_months else []
     status = ui.pill('Voided', 'neutral') if payment['status'] == 'voided' else ui.pill('Posted', 'success')
     is_unnamed = payment['account_id'] == cashier.NAME_LATER_ID
     facts = [('Name to follow', payment['payer_name'] or '(no name yet)') if is_unnamed
@@ -788,6 +790,8 @@ def payment_detail(req):
              ui.facts(facts),
              ui.section('Leave a note for the office', note_form(req, payment_id=payment['id']),
                         lead='Something wrong with this receipt? It stays on Cashier > To settle until it is done.')]
+    if dues_months:
+        parts.append(_dues_months_section(req, payment, [row['period'] for row in dues_months], offered))
     if payment['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this payment', ui.form(
             f"/payments/{payment['id']}/void", req.user['csrf'],
@@ -803,6 +807,33 @@ def payment_detail(req):
             'Let the number be used again', confirm='The voided payment stays on record under a marked number, and the cashier can record a '
                                                     'real payment with this receipt number. Continue?')))
     return req.page('Payment', ui.join(parts), active='payments')
+
+
+def _dues_months_section(req, payment, months, offered):
+    def words(period):
+        return statements.month_label(statements.dues_month(period))
+    options = [(period, words(period)) for period in offered]
+    first, last = (min(max(period, offered[0]), offered[-1]) for period in (months[0], months[-1]))
+    fields = ui.join([
+        ui.select('From', 'dues_from', options, value=first),
+        ui.select('To', 'dues_to', options, value=last, hint=f'{len(months)} month{"s" if len(months) != 1 else ""}: choose as many.'),
+        ui.reason('Why are the months changed?', hint='Required. For example: the receipt says January to December 2026.')])
+    span = words(months[0]) if len(months) == 1 else f'{words(months[0])} to {words(months[-1])}'
+    return ui.section('Change the months of these dues (administrator)', ui.form(
+        f"/payments/{payment['id']}/dues-months", req.user['csrf'], fields, 'Change the months',
+        confirm='Move the dues months of this receipt? The amount, the receipt and the cash stay the same.'),
+        lead=f'This receipt paid the dues of {span}. When those are not the months written on the receipt, choose the right ones. '
+             'Nothing else changes: same receipt, same amount, same day of cash.')
+
+
+@route('POST', '/payments/{id}/dues-months', roles=ADMIN_ONLY, reason=True)
+def change_dues_months(req, c):
+    payment = load_payment(c, req.params['id'])
+    periods = cashier.dues_range(c, req.form.get('dues_from', ''), req.form.get('dues_to', ''))
+    target = f"/payments/{payment['id']}"
+    if not cashier.change_dues_months(c, req.user, payment, periods, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
+        return Redirect(target, ('info', 'The receipt already pays these months. Nothing was changed.'))
+    return Redirect(target, ('success', f'The dues months of receipt {receipts.receipt_label(payment)} were changed.'))
 
 
 FREED_MARK = '-VOID'

@@ -195,3 +195,37 @@ def change_password(req, c):
         raise UserError('The two new passwords are not the same.')
     auth.set_password(c, req.user['id'], new_password, actor=req.user, keep_session_hash=req.user['token_hash'])
     return Redirect('/', ('success', 'Your password was changed.'))
+
+
+# --- own profile ---------------------------------------------------------------------------------------------------
+
+PROFILE_PATH = '/account/profile'
+
+
+@route('GET', PROFILE_PATH)
+def profile_page(req):
+    with db.connect() as c:
+        me = c.one('SELECT username, display_name FROM users WHERE id = ?', (req.user['id'],))
+    body = ui.join([
+        ui.heading('My profile', 'Your name is shown at the top of every page and on the reports you prepare.',
+                   crumbs=[('Home', '/'), 'My profile']),
+        ui.form(PROFILE_PATH, req.user['csrf'], profile_fields(me), 'Save my profile'),
+        ui.section('Password', ui.button_link(PASSWORD_CHANGE_PATH, 'Change my password', kind='secondary')),
+    ])
+    return req.page('My profile', body)
+
+
+@route('POST', PROFILE_PATH)
+def save_profile(req, c):
+    me = c.one('SELECT id, username, display_name FROM users WHERE id = ?', (req.user['id'],))
+    changed = auth.update_profile(c, req.user, me, req.form.get('username', ''), req.text('display_name', 'Full name', limit=80, required=False))
+    return Redirect(PROFILE_PATH, ('success', 'Your profile was saved.') if changed else ('info', 'Nothing was changed.'))
+
+
+def profile_fields(person):
+    """The name and username boxes, shared by "My profile" and the administrator's page of a person."""
+    return ui.join([
+        ui.field('Full name', 'display_name', value=person['display_name'], required=False, hint='For example: Maria Santos'),
+        ui.field('Username', 'username', value=person['username'], hint='Used to sign in. Small letters and numbers, for example: maria',
+                 attrs='autocomplete="off" autocapitalize="none"'),
+    ])

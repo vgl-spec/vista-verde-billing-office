@@ -334,6 +334,7 @@ def account_detail(req):
         ui.section('Notes from the old records', ui.table(
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
+        _old_balance_section(req, account) if req.user['role'] == 'admin' else '',
         _adjust_section(req, account) if req.user['role'] == 'admin' else '',
         _archive_section(req, account, balance) if can_edit else '',
     ])
@@ -379,6 +380,47 @@ def _adjust_section(req, account):
                    confirm='Change this homeowner’s balance? It is recorded with your name and the reason.')
     return ui.section('Correct the balance (administrator)', form,
                       lead='For agreed corrections only. Nothing is erased: the correction is a new line in the ledger.')
+
+
+# An old balance the Excel statement carried and the records lack (office visit 2026-12-05: a statement whose name and
+# typed reading matched no homeowner lost its "bal sys loss" lines at import). key -> (words, cashier tab that pays it).
+# The words start the memo, so the statement prints the line as the imported ones ("System loss (previous)").
+OLD_BALANCE_KINDS = {'system_loss': ('System loss', 'bill'), 'water': ('Water bill', 'bill'), 'penalty': ('Penalty', 'bill'),
+                     'dues': ('Monthly dues', 'dues'), 'other': ('Other', 'bill')}
+
+
+def _old_balance_section(req, account):
+    fields = ui.join([
+        ui.select('What is it', 'old_kind', [(key, words) for key, (words, _) in OLD_BALANCE_KINDS.items()]),
+        ui.field('Which month, as written on the Excel statement', 'old_month', attrs='autocomplete="off" maxlength="60"',
+                 hint='For example: AUGUST 2026, OR # 12359. For Other, what it is: Contribution for Maynilad (2 of 18 months)'),
+        ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
+        ui.reason(hint='Required, kept in the activity log. For example: on the November Excel statement, not brought in.'),
+    ])
+    form = ui.form(f"/accounts/{account['id']}/old-balance", req.user['csrf'], fields, 'Add old balance',
+                   confirm='Add this old balance? It is owed from now on and shows on the next statement.')
+    return ui.section('Add an old balance (administrator)', form, lead=(
+        'For a balance on the office’s Excel statement that is missing here. One line per month, like the Excel statement. '
+        'Water bill, system loss and penalty are paid on the Water Bills tab, monthly dues on the Monthly Dues tab.'))
+
+
+@route('POST', '/accounts/{id}/old-balance', roles=('admin',), reason=True)
+def add_old_balance(req, c):
+    account = _load_account(c, req.params['id'])
+    refuse_archived(account)
+    words, purpose = OLD_BALANCE_KINDS[req.choice('old_kind', OLD_BALANCE_KINDS, 'kind of balance')]
+    month = req.text('old_month', 'Which month', limit=60)
+    amount = req.pesos('amount', 'Amount')
+    if amount <= 0:
+        raise UserError('The amount must be more than zero.')
+    reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
+    memo = f'{words}, {month}'
+    # The month before the billing month, like the balances the import brought in: the next statement lists it as old.
+    period = statements.add_months(billing.current_period(c), -1)
+    entry_id = ledger.post(c, account['id'], 'opening', amount, period=period, memo=memo, user=req.user, applies_to=purpose)
+    audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
+              {'amount_cents': amount, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': memo})
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}.'))
 
 
 def refuse_archived(account):

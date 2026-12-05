@@ -106,6 +106,26 @@ def create_user(c, username, display_name, password, role, *, actor=None, must_c
     return user_id
 
 
+def update_profile(c, actor, user, username, display_name, *, reason='', reverts_id=None):
+    """Change a person's username and full name (each person on their own profile, an administrator for anyone).
+    Returns False when nothing changed. Logged with the old values, so the change can be undone."""
+    cleaned = normalize_username(username)
+    name = display_name.strip() or cleaned
+    if len(name) > 80:
+        raise UserError('The full name must be at most 80 characters.')
+    if cleaned == user['username'] and name == user['display_name']:
+        return False
+    if cleaned != user['username'] and c.scalar('SELECT 1 FROM users WHERE username = ? AND id <> ?', (cleaned, user['id'])):
+        raise UserError('That username is already taken.')
+    try:
+        c.execute('UPDATE users SET username = ?, display_name = ? WHERE id = ?', (cleaned, name, user['id']))
+    except db.IntegrityError:
+        raise UserError('That username is already taken.') from None
+    audit.log(c, actor, 'user.profile', 'user', user['id'], {'username': user['username'], 'display_name': user['display_name']},
+              {'username': cleaned, 'display_name': name}, reason=reason, reverts_id=reverts_id)
+    return True
+
+
 def set_password(c, user_id, new_password, *, actor, keep_session_hash=None):
     """Replace a password and end every other session of that user."""
     c.execute('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?',

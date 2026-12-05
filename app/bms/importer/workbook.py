@@ -275,7 +275,8 @@ def _text(value):
 
 
 def normalize_name(value):
-    return re.sub(r'[^A-Z0-9Ñ ]', '', _text(value).upper()).strip()
+    # Spaces are squeezed after the punctuation goes: "SANTOS , A." on a statement is "SANTOS, A." on the reading sheet.
+    return ' '.join(re.sub(r'[^A-Z0-9Ñ ]', '', _text(value).upper()).split())
 
 
 def normalize_meter(value):
