@@ -162,8 +162,11 @@ def fifo_open_charges(entries):
        no older balance in the meantime. Once that bill (or a later one) is there, what is left is ordinary credit.
     2. A payment line tagged with a purpose (monthly dues, say) pays charges of that purpose, oldest first. What it
        does not use stays as credit for that purpose only (dues paid ahead never pay an old water bill).
-    3. Untagged credits (payments recorded before tick boxes existed, opening credits, adjustments) then pay
-       whatever is still open, oldest first; penalties before principal within a period.
+    3. A credit brought from Excel (a negative opening balance: change from a water bill, a water rate offset) is water
+       money and pays only water bill charges (office visit 2026-12-05: it had paid a homeowner's October dues, which
+       the office keeps apart and collects on a dues receipt).
+    4. Untagged credits (payments recorded before tick boxes existed, adjustments) then pay whatever is still open,
+       oldest first; penalties before principal within a period.
 
     Reversed entries and their reversals cancel out and are skipped. Pure function over dicts with
     id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id and (optional) applies_to, part, pays_id.
@@ -190,6 +193,8 @@ def fifo_open_charges(entries):
             statement_credit += credit
         elif entry.get('applies_to'):
             targeted[entry['applies_to']] += credit
+        elif entry['kind'] == 'opening':
+            targeted['bill'] += credit
         else:
             general += credit
 

@@ -239,9 +239,16 @@ def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=
 def dues_periods_offered(c):
     """The billing months a dues receipt may name (Jorell, 2026-12-04: a receipt of November 14 paid January to December
     2026, and the system put it on October 2026 to September 2027). Two years back covers a homeowner who never paid in
-    the system (Phase 2A); a year ahead matches MAX_DUES_AHEAD."""
+    the system (Phase 2A). Ahead, they reach the dues of December of next year (office visit 2026-12-05: paid in December
+    for October to December 2026 and all of 2027), and at least a year."""
     current = billing.current_period(c)
-    return [statements.add_months(current, offset) for offset in range(-DUES_MONTHS_BACK, MAX_DUES_AHEAD + 1)]
+    first = statements.add_months(current, -DUES_MONTHS_BACK)
+    # The billing month that collects December's dues is the January after it.
+    last = max(f'{int(current[:4]) + 2}-01', statements.add_months(current, MAX_DUES_AHEAD))
+    periods = [first]
+    while periods[-1] < last:
+        periods.append(statements.add_months(periods[-1], 1))
+    return periods
 
 
 def dues_range(c, first, last):
