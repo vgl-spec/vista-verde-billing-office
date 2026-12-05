@@ -39,6 +39,8 @@ SHORT_KIND = {'water': 'Water Bill', 'system_loss': 'Sys Loss', 'penalty': 'Pena
 _WATER_WORDS = re.compile(r'bill|water', re.I)
 LONG_LINE, LONGEST_LINE = 44, 60   # characters that still fit the receipt's lines at the normal and the smaller size
 MAX_MONTHS_SPELLED = 3         # more months than this do not fit the receipt's line: written as first to last
+# How a payment that is not cash is named on the receipt; cash (and the old "other") prints no note.
+METHOD_NOTE_WORDS = {'check': 'CHECK', 'gcash': 'GCASH', 'bank': 'BANK TRANSFER'}
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,9 @@ FORMS = {
             'date': Box(145.5, 44.8, 30), 'name': Box(81, 54.2, 110), 'address': Box(81, 60.5, 110),
             'words': Box(81, 67.6, 112), 'figure': Box(137, 74.4, 25, align='right'), 'paid_for': Box(80.5, 80.9, 115),
             'signature': Box(146, 90, 42),
+            # The blank under "as payment for", left of the signature: how a check, GCash or transfer came in (office,
+            # 2026-12-05), as the office writes it on the margin of a cash receipt. Two lines at most.
+            'method': Box(55, 88.5, 86, line=4),
         },
         guides=(('rect', 4.6, 20.0, 40.0, 82.0), ('text', 6, 22.0, 'IN PAYMENT OF:'), ('text', 120, 33.0, 'RECEIPT   No. (pre-printed)'),
                 ('text', 134, 45.4, 'Date:'), ('line', 144, 49.6, 34), ('text', 55, 55.0, 'Received from'), ('line', 79, 59.2, 112),
@@ -372,6 +377,9 @@ def render_official(model, *, form_key='OR', signature_url=''):
         'paid_for': office_period_words(model['allocations']) or ('' if model['is_water'] else model['paid_for'].upper()),
     }
     texts = ''.join(f'<span class="rp-f rp-{key}{_squeeze(value)}">{e(value)}</span>' for key, value in details.items() if value)
+    note = method_note(payment)
+    if note:  # its own small type (app.css), so it never takes the squeeze sizes of the lines above
+        texts += f'<span class="rp-f rp-method">{e(note)}</span>'
     if signature_url:
         texts += f'<img class="rp-f rp-signature rp-sign-img" src="{e(signature_url)}" alt="Signature">'
     for key, label, cents in particular_rows(model['allocations']):
@@ -384,6 +392,21 @@ def render_official(model, *, form_key='OR', signature_url=''):
     voided = '<p class="rp-void no-print">VOIDED: do not hand this receipt over.</p>' if payment['status'] == 'voided' else ''
     return ui.raw(f'{voided}<div class="rp-sheet"><div class="rp-page" aria-label="{e(form.name)}">'
                   f'<div class="rp-content">{guides}{texts}</div></div></div>')
+
+
+def method_note(payment):
+    """'CHECK NO. 000123, BDO, ACCT. 0012-3456-78, DATED 12-20-26': how a payment that is not cash came in, as printed
+    on its receipt. The number comes first, so a long bank name is what the two lines cut off. A check saved before the
+    details were asked for (or brought from an Excel receipt) still says CHECK."""
+    words = METHOD_NOTE_WORDS.get(payment['method'])
+    if words is None:
+        return ''
+    number = 'NO.' if payment['method'] == 'check' else 'REF. NO.'
+    parts = [f"{number} {payment['reference_no']}" if payment['reference_no'] else '', payment['bank'],
+             f"ACCT. {payment['bank_account_no']}" if payment['bank_account_no'] else '',
+             f"DATED {date.fromisoformat(payment['check_date']):%m-%d-%y}" if payment['check_date'] else '']
+    details = ', '.join(part for part in parts if part)
+    return f'{words} {details}'.upper() if details else words
 
 
 def _squeeze(text):
@@ -401,8 +424,9 @@ def _guide(index, guide):
 def sample_model():
     """Invented details for the calibration test print: long enough to fill every blank."""
     payment = {'receipt_type': 'OR', 'receipt_no': 'TEST', 'name': 'Sample, Juan D.', 'address': 'Lot 1 Block 2 Sample Street',
-               'phase': '1D', 'is_hidden': 0, 'paid_on': '2026-11-24', 'amount_cents': 123456, 'method': 'cash', 'status': 'posted',
-               'created_by': None, 'has_signature': 0}
+               'phase': '1D', 'is_hidden': 0, 'paid_on': '2026-11-24', 'amount_cents': 123456, 'status': 'posted',
+               'created_by': None, 'has_signature': 0, 'method': 'check', 'bank': 'Sample Savings Bank',
+               'bank_account_no': '0012-3456-7890', 'reference_no': '0001234567', 'check_date': '2026-11-30', 'remarks': ''}
     water = ledger.OpenCharge('w', 'water', '2026-11', '2026-11-22', '', 81072, 81072)
     loss = ledger.OpenCharge('l', 'system_loss', '2026-11', '2026-11-22', 'System loss', 21232, 21232)
     old = ledger.OpenCharge('o', 'opening', '2026-10', '2026-10-01', 'PREV. BILL', 11152, 11152)

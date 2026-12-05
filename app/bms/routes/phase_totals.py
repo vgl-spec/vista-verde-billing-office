@@ -33,7 +33,9 @@ _ROWS_SQL = (
     'FROM readings r JOIN accounts a ON a.id = r.account_id '
     "LEFT JOIN bills b ON b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled' "
     '{joins}'
-    f'WHERE {billing.READ} '
+    # An archived homeowner left (disconnected, moved, no tenant): the office no longer counts its m³ or amount
+    # (office, 2026-12-05: the totals came out larger than Excel by exactly those rows).
+    f"WHERE {billing.READ} AND a.archived_status = '' "
 )
 
 

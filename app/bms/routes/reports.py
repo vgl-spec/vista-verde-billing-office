@@ -5,7 +5,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, db, exports, funds, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, db, exports, funds, ledger, payment_details, receipt_numbers, receipts, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, route
 from ..money import format_reading
 from .accounts import load_phases, phase_field, search_clause
@@ -46,6 +46,10 @@ def reports_home(req):
     items = [
         ('/payments/daily', 'Daily collections', 'One day’s receipts per fund, in the office’s columns, and the cash counted for the bank.'),
         ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier.'),
+        ('/reports/payment-methods', 'Payments by method', 'Cash, checks, GCash and bank transfers of a date range, each payment with its '
+                                                          'bank, account and check or reference number, adding up to the total received.'),
+        ('/reports/receipt-numbers', 'Receipt numbers', 'Every OR, AR or SI number in order, paid, voided and spoiled, and the '
+                                                        'numbers missing between them.'),
         ('/reports/aging', 'Unpaid balances', 'Who owes, and for how long: 0–30, 31–60, 61–90 and over 90 days.'),
         ('/reports/disconnections', 'Disconnection list', 'Homeowners past the allowed delay, with printable notice letters.'),
         ('/reports/phase-totals', 'Totals per phase', 'Each month’s water use and amount to collect per phase, like the office’s '
@@ -113,6 +117,102 @@ def collections_report(req):
                                           empty='No payments in this range.', numeric_cols=(1, 2))),
     ])
     return req.page('Collections', body, active='reports')
+
+
+# --- payments by method ---------------------------------------------------------------------------------
+
+# A range with more payments shows the totals only; the Excel file always holds every payment.
+MAX_LISTED_PAYMENTS = 2000
+
+
+@route('GET', '/reports/payment-methods', roles=REPORT_ROLES)
+def payment_methods_report(req):
+    """Office, 2026-12-05: each method's payments with what the bank needs to match them (a check's bank, account and
+    number), the method totals adding up to the total received of the range."""
+    start, end = exports.date_range(req.query)
+    with db.connect() as c:
+        groups = exports.payments_by_method(c, start, end)
+    totals = [(method, len(rows), sum(r['amount_cents'] for r in rows)) for method, rows in groups]
+    count, total = sum(n for _, n, _ in totals), sum(cents for *_, cents in totals)
+    is_long = count > MAX_LISTED_PAYMENTS
+    summary = ui.table(['Method', 'Payments', 'Total'],
+                       [[receipts.METHOD_LABELS[method], f'{n:,}', ui.money(cents)] for method, n, cents in totals],
+                       foot=['Total received', f'{count:,}', ui.money(total)], numeric_cols=(1, 2), fixed_order=True,
+                       empty='No payments in this range.')
+    sections = [] if is_long else [method_section(method, rows) for method, rows in groups]
+    body = ui.join([
+        ui.heading('Payments by method', f'{statements.long_date(start)} to {statements.long_date(end)}',
+                   actions=_export_buttons('payment_methods', {'from': start, 'to': end}), crumbs=[REPORTS_CRUMB, 'Payments by method']),
+        _range_form('/reports/payment-methods', start, end),
+        ui.figures([('Total received', str(ui.money(total)), _payments(count)),
+                    *((receipts.METHOD_LABELS[method], str(ui.money(cents)), _payments(n)) for method, n, cents in totals)]),
+        ui.section('Totals', summary, lead='Voided receipts are not counted. The same total as Reports > Collections for these dates.'),
+        ui.notice(f'{count:,} payments are too many to list here. Download Excel for every payment, or choose fewer days.', 'info')
+        if is_long else '',
+        *sections,
+    ])
+    return req.page('Payments by method', body, active='reports')
+
+
+def method_section(method, rows):
+    """One method's payments with the details the bank needs and their total (also on the cash drawer's day)."""
+    # Only the details someone typed get a column: a range without post-dated checks has no "Check date" column.
+    names = [name for name in payment_details.SHOWN[method] if any(r[name] for r in rows)]
+    headers = ['Date', 'Receipt', 'Paid by', 'For', 'Amount', *(payment_details.short_label(method, name) for name in names)]
+    lines = [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/{ui.esc(r["id"])}">{ui.esc(receipts.receipt_label(r))}</a>'),
+              f"{r['name']} ({r['account_no']})" if r['account_no'] else r['name'], exports.paid_for_words(r), ui.money(r['amount_cents']),
+              *(statements.long_date(r[name]) if name == 'check_date' else r[name] for name in names)] for r in rows]
+    cents = sum(r['amount_cents'] for r in rows)
+    foot = ['Total', _payments(len(rows)), '', '', ui.money(cents), *([''] * len(names))]
+    label = receipts.METHOD_LABELS[method]
+    return ui.section(f'{label}: {ui.money(cents)}', ui.table(headers, lines, numeric_cols=(4,), foot=foot, fixed_order=True))
+
+
+def _payments(count):
+    return f'{count:,} payment' + ('' if count == 1 else 's')
+
+
+# --- receipt numbers ---------------------------------------------------------------------------------------
+
+RECEIPT_STATES = {'posted': ('Paid', 'success'), 'voided': ('Voided', 'neutral'), 'spoiled': ('Spoiled', 'warn'), 'missing': ('Missing', 'danger')}
+RECEIPT_PAGE_SIZE = 200
+
+
+@route('GET', '/reports/receipt-numbers', roles=REPORT_ROLES)
+def receipt_numbers_report(req):
+    start, end = exports.date_range(req.query)
+    paper = req.list_filter('paper', tuple(receipt_numbers.PAPERS), default='OR')
+    with db.connect() as c:
+        entries = receipt_numbers.load(c, paper, start, end)
+    counts = defaultdict(int)
+    for entry in entries:
+        counts[entry.state] += entry.count
+    pages = max(1, math.ceil(len(entries) / RECEIPT_PAGE_SIZE))
+    page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
+    shown = entries[(page - 1) * RECEIPT_PAGE_SIZE:page * RECEIPT_PAGE_SIZE]
+    rows = [[entry.number, ui.pill(*RECEIPT_STATES[entry.state]), receipt_numbers.describe_day(entry),
+             entry.who, ui.money(entry.amount_cents) if entry.amount_cents is not None else '', entry.note] for entry in shown]
+    query = {'paper': paper, 'from': start, 'to': end}
+    filters = ui.join([
+        ui.raw('<form class="form filters" method="get" action="/reports/receipt-numbers">'),
+        ui.select('Paper', 'paper', list(receipt_numbers.PAPERS.items()), value=paper),
+        ui.field('From', 'from', type='date', value=start), ui.field('To', 'to', type='date', value=end),
+        ui.raw('<div class="form-actions"><button class="btn btn-primary" type="submit">Show</button></div></form>')])
+    body = ui.join([
+        ui.heading('Receipt numbers', f'{receipt_numbers.PAPERS[paper]}, {statements.long_date(start)} to {statements.long_date(end)}: '
+                                      'every number in order, the paid, voided and spoiled alike, and the numbers missing between them.',
+                   crumbs=[REPORTS_CRUMB, 'Receipt numbers']),
+        filters,
+        ui.figures([('Paid', f"{counts['posted']:,}"), ('Voided', f"{counts['voided']:,}"), ('Spoiled', f"{counts['spoiled']:,}"),
+                    ('Missing numbers', f"{counts['missing']:,}")]),
+        ui.notice('A number counts as missing only when no payment or spoiled receipt of this paper has it on any day. Record a '
+                  'spoiled receipt on Cashier > Payments > Spoiled receipts, never as a ₱0.01 payment.')
+        if counts['missing'] else '',
+        ui.table(['Receipt no.', 'Status', 'Date', 'Paid by', 'Amount', 'Note'], rows, numeric_cols=(4,), fixed_order=True,
+                 empty='No receipts of this paper in these dates.'),
+        ui.pagination(page, pages, '/reports/receipt-numbers?' + urlencode(query), total=len(entries), noun='row'),
+    ])
+    return req.page('Receipt numbers', body, active='reports')
 
 
 # --- aging and disconnections ----------------------------------------------------------------------------

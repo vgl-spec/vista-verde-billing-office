@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from . import UserError, billing, cashier, db, funds, ledger, receipts, statements, xlsx
+from . import UserError, billing, cashier, db, funds, ledger, payment_details, receipts, statements, xlsx
 from .http import DATE_PATTERN, PERIOD_PATTERN
 
 ALL_ROLES = ('admin', 'staff', 'cashier')
@@ -146,8 +146,10 @@ def load_payments(c, query):
 def aging_rows(c):
     """Every account that owes something: buckets by age of the unpaid charge. One ledger query."""
     today = date.fromisoformat(db.today())
+    # Archived homeowners are out of the lists, their balances too (office, 2026-12-05); the archive page still shows them.
     grouped = statements.entries_by_account(
-        c, 'SELECT account_id FROM ledger_entries GROUP BY account_id HAVING SUM(amount_cents) > 0')
+        c, 'SELECT l.account_id FROM ledger_entries l JOIN accounts a ON a.id = l.account_id '
+           "WHERE a.archived_status = '' GROUP BY l.account_id HAVING SUM(l.amount_cents) > 0")
     if not grouped:
         return []
     marks = ', '.join('?' for _ in grouped)
@@ -197,6 +199,51 @@ def collection_split(c, start, end):
     return by_fund, by_phase
 
 
+def payments_by_method(c, start, end):
+    """[(method, [payment rows])] of the posted payments of a date range, in the order of `receipts.METHOD_LABELS`, each
+    method's in date and receipt order. A row carries the bank, check or reference number, remarks and what it paid for.
+    Its amounts add up to the same total as `collection_summary` (office, 2026-12-05: the check total must match the bank)."""
+    flags = ', '.join(f"MAX(CASE WHEN {funds.FUND_SQL} = '{fund}' THEN 1 ELSE 0 END) AS {fund}" for fund in funds.FUNDS)
+    rows = c.all(
+        'SELECT p.id, p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.bank, p.bank_account_no, p.reference_no, '
+        "p.check_date, p.remarks, CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, "
+        "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
+        + ', '.join(f'COALESCE(s.{fund}, 0) AS {fund}' for fund in funds.FUNDS) +
+        ' FROM payments p JOIN accounts a ON a.id = p.account_id '
+        f'LEFT JOIN (SELECT l.payment_id, l.account_id, {flags} FROM ledger_entries l JOIN payments q ON q.id = l.payment_id '
+        "WHERE l.kind = 'payment' AND q.paid_on >= ? AND q.paid_on <= ? GROUP BY l.payment_id, l.account_id) s "
+        'ON s.payment_id = p.id AND s.account_id = p.account_id '
+        "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? ORDER BY p.paid_on, p.receipt_type, p.receipt_no",
+        (start, end, start, end))
+    grouped = {method: [] for method in receipts.METHOD_LABELS}
+    for row in rows:
+        grouped[row['method']].append(row)
+    return [(method, found) for method, found in grouped.items() if found]
+
+
+def paid_for_words(row):
+    """'Water, Monthly dues': the funds one receipt paid (a row of `payments_by_method`)."""
+    return ', '.join(label for fund, label in funds.FUNDS.items() if row[fund])
+
+
+def load_payment_methods(c, query):
+    """Every posted payment of the range under its method, a total line per method and the total received."""
+    start, end = date_range(query)
+    headers = ['Method', 'Date paid', 'Receipt', 'Account no.', 'Name', 'For', 'Amount (PHP)', 'Bank', 'Account no. on the check',
+               'Check or reference no.', 'Date on the check', 'Remarks']
+    blank = [''] * 5
+    rows, count, total = [], 0, 0
+    for method, found in payments_by_method(c, start, end):
+        label = receipts.METHOD_LABELS[method]
+        rows += [[label, r['paid_on'], receipts.receipt_label(r), r['account_no'], r['name'], paid_for_words(r), _pesos(r['amount_cents']),
+                  r['bank'], r['bank_account_no'], r['reference_no'], r['check_date'], r['remarks']] for r in found]
+        cents = sum(r['amount_cents'] for r in found)
+        rows.append([f'Total {label}', '', f'{len(found)} payments', '', '', '', _pesos(cents), *blank])
+        count, total = count + len(found), total + cents
+    rows.append(['Total received', '', f'{count} payments', '', '', '', _pesos(total), *blank])
+    return f'payments-by-method-{start}-to-{end}', headers, rows
+
+
 def load_daily(c, query):
     """One day's receipts, every fund, in the columns of the office's daily sheets."""
     day = _date(query.get('date'), db.today())
@@ -228,4 +275,5 @@ DATASETS = {
     'daily': Dataset('Daily collections', ALL_ROLES, load_daily),
     'aging': Dataset('Unpaid balances', OFFICE_ROLES, load_aging),
     'collections': Dataset('Collections', OFFICE_ROLES, load_collections),
+    'payment_methods': Dataset('Payments by method', OFFICE_ROLES, load_payment_methods),
 }

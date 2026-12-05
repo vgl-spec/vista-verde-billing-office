@@ -14,7 +14,7 @@ CRUMB = ('Excel receipts', HOME)
 PAGE_SIZE = 50
 # The balances brought in from the November statements count the payments up to November 20, 2026. Checked on the records:
 # homeowners who paid their October bill up to the 20th owe no October here; those who paid it on the 21st still do.
-FIRST_DAY = '2026-11-21'
+FIRST_DAY = cashier.BALANCES_FROM
 FUND_LABELS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous'}
 _OPEN = f'NOT {cashbook.RECORDED_SQL} AND r.is_left_out = 0'
 VIEWS = {

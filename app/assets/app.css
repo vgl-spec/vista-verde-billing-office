@@ -1150,6 +1150,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rp-name, .rp-figure { font-weight: 700; }
 .rp-long { font-size: 9.5pt; }
 .rp-longest { font-size: 8pt; }
+.rp-method { font-size: 9pt; max-height: 8mm; }  /* two of its 4 mm lines; anything longer is cut */
 .rp-label { display: flex; align-items: center; font-size: 9pt; font-weight: 700; line-height: 1.05; white-space: normal; }
 .rp-sign-img { height: 12mm; object-fit: contain; object-position: center bottom; }
 .rp-g { position: absolute; color: var(--paper-guide); font-family: Arial, sans-serif; font-size: 7.5pt; line-height: 1.2; white-space: nowrap; }

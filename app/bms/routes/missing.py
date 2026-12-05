@@ -437,12 +437,8 @@ def _fill(c, user, phase, period, rows, filename):
         # The month's old balances are on its statements, and only Import Excel reads those.
         raise UserError(f'The {month} workbook of Phase {phase} is newer than the one imported last. Use Import Excel: it brings the '
                         'readings and the old balances together.')
-    saved = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.status FROM accounts a WHERE a.phase_id = ? AND {LISTED}', (phase_id,))
+    saved, readings = _phase_homeowners(c, phase_id, period)
     in_phase = f'account_id IN (SELECT a.id FROM accounts a WHERE a.phase_id = ? AND {LISTED})'
-    readings = defaultdict(dict)
-    for row in c.all(f'SELECT * FROM readings WHERE {in_phase} AND period >= ? AND period <= ?',
-                     (phase_id, statements.add_months(period, -3), statements.add_months(period, 1))):
-        readings[row['account_id']][row['period']] = row
     billed = {row['account_id'] for row in c.all(f"SELECT account_id FROM bills WHERE period = ? AND status <> 'cancelled' AND {in_phase}",
                                                  (period, phase_id))}
     meters = _meters_of(c, [account['id'] for account in saved])
@@ -467,9 +463,30 @@ def _fill(c, user, phase, period, rows, filename):
     return added, words
 
 
+def homeowners_of_rows(c, phase, period, rows):
+    """[(workbook row, homeowner or None)] for the rows of one phase's month, matched as Import Excel and Missing readings
+    match them. The workbook's own numbers follow its row order, which the office changes between months, so a number
+    alone never says who a row is (Phase 2: no September row kept its October number)."""
+    phase_id = batches.phase_id_of(c, phase)
+    saved, readings = _phase_homeowners(c, phase_id, period)
+    return _pair(c, phase, period, rows, saved, readings)
+
+
+def _phase_homeowners(c, phase_id, period):
+    """(homeowners listed in the phase, {account id: {month: reading}} from three months before `period` to one after)."""
+    saved = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.status FROM accounts a WHERE a.phase_id = ? AND {LISTED}', (phase_id,))
+    in_phase = f'account_id IN (SELECT a.id FROM accounts a WHERE a.phase_id = ? AND {LISTED})'
+    readings = defaultdict(dict)
+    for row in c.all(f'SELECT * FROM readings WHERE {in_phase} AND period >= ? AND period <= ?',
+                     (phase_id, statements.add_months(period, -3), statements.add_months(period, 1))):
+        readings[row['account_id']][row['period']] = row
+    return saved, readings
+
+
 def _pair(c, phase, period, rows, saved, readings):
     """[(workbook row, homeowner or None)]. Beyond the import's own matching (name, meter, address), a row belongs to the
-    homeowner with its number when their months join: it ends where the next month starts, or starts where the last ended."""
+    homeowner with its number when that homeowner has the same name (an address typed another way, no meter), or when
+    their months join: it ends where the next month starts, or starts where the last ended."""
     numbers = {row.sheet_row: row.account_no for row in rows}  # match_homeowners renumbers what it cannot match
     batches.match_homeowners(c, rows, saved, phase)
     by_number = {account['account_no']: account for account in saved}
@@ -478,7 +495,9 @@ def _pair(c, phase, period, rows, saved, readings):
     for row in rows:
         account = by_number.get(row.account_no)
         candidate = by_number.get(numbers[row.sheet_row])
-        if account is None and candidate and candidate['account_no'] not in taken and _joins(row, period, readings[candidate['id']]):
+        if account is None and candidate and candidate['account_no'] not in taken and (
+                workbook.normalize_name(candidate['name']) == workbook.normalize_name(row.name)
+                or _joins(row, period, readings[candidate['id']])):
             account = candidate
             taken.add(candidate['account_no'])
         pairs.append((row, account))

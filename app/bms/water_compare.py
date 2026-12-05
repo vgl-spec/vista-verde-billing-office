@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from . import UserError, billing, statements, xlsx
+from .importer import batches
 
 # verdict -> (what the office sees, what to do about it)
 VERDICTS = {
@@ -20,6 +21,9 @@ VERDICTS = {
     'excel_rates': ('Excel used other rates', 'The system uses the rates in force on the 11th of the month.'),
     'bill_rates': ('System bill kept other rates', 'The bill was made with other rates. Check which rates the month should use.'),
     'excel_error': ('Excel amount fits no rate', 'The system follows the rates: likely a typing or formula slip in Excel.'),
+    'excel_no_reading': ('Billed in Excel without a reading',
+                         'Excel charged water with no meter reading. The system bills only from a reading: type the reading '
+                         '(present = previous gives the minimum) or ask Jorell whether this homeowner pays water.'),
     'no_statement': ('No statement in Excel', 'The workbook has the readings but no statement for this homeowner. Check by hand.'),
     'not_in_excel': ('Not in the workbook', 'The system has a reading of this month; the workbook has no row for it.'),
     'not_in_system': ('Not in the system', 'No reading of this month in the system for this account number.'),
@@ -72,19 +76,23 @@ def compare(books, system_lines, month_plans, every_plan):
     findings = []
     for book in books:
         lines = {line['account_no']: line for line in system_lines.get((book.period, book.phase), [])}
-        statements_by_row = {block.link_row: block for block in book.blocks if block.is_current and block.link_row}
+        statements_by_row = _statements_by_row(book)
         seen = set()
         for row in book.rows:
-            if row.present == '' and row.previous == '':
-                continue
             block = statements_by_row.get(row.sheet_row)
+            billed_blind = (row.present == '' or row.previous == '') and _charges_this_month(block, book.period)
+            if row.present == '' and row.previous == '' and not billed_blind:
+                continue  # no meter, not connected: nothing to compare
             finding = Finding(book.period, book.phase, row.account_no, row.name,
                               excel_previous=as_number(row.previous), excel_present=as_number(row.present),
                               excel_category=row.category or _hint_category(block),
                               excel_cents=block.water_cents if block else None, system=lines.get(row.account_no))
             seen.add(row.account_no)
             finding.trace = _excel_trace(row, block) + _system_trace(finding.system)
-            finding.verdict, finding.why = _judge(finding, month_plans.get(book.period), every_plan)
+            if billed_blind:
+                finding.verdict, finding.why = 'excel_no_reading', _billed_blind_why(finding)
+            else:
+                finding.verdict, finding.why = _judge(finding, month_plans.get(book.period), every_plan)
             findings.append(finding)
         for account_no, line in lines.items():
             if account_no not in seen:
@@ -94,10 +102,39 @@ def compare(books, system_lines, month_plans, every_plan):
     return findings
 
 
+def _statements_by_row(book):
+    """{readings sheet row: this month's statement}. Linked the way Import Excel links them (the reading formula when the
+    surname agrees, then name and meter, then a name used once), then by the bare formula for rows still without one. A
+    statement typed by hand has no formula, so linking by formula alone called it 'No statement in Excel' (office, 2026-12-05)."""
+    current = [block for block in book.blocks if block.is_current]
+    by_row = {}
+    for block, sheet_row, _ in batches.link_blocks(book.rows, current):
+        if sheet_row:
+            by_row.setdefault(sheet_row, block)
+    for block in current:
+        if block.link_row:
+            by_row.setdefault(block.link_row, block)
+    return by_row
+
+
+def _charges_this_month(block, period):
+    """The statement bills water for this very month. Old statements stay in the sheet with their old amounts (a
+    homeowner disconnected in 2022 still shows its last bill), so the month covered must be the workbook's."""
+    return block is not None and block.water_cents > 0 and block.covers == period
+
+
+def _billed_blind_why(finding):
+    month = statements.month_label(finding.period)
+    system = (f' The system has {_pesos(finding.system_cents)}.' if finding.system_cents is not None else
+              ' The system has no bill for it.')
+    return f'Excel charged {_pesos(finding.excel_cents)} for {month} with no meter reading on the readings sheet.{system}'
+
+
 def _judge(finding, month_plan, every_plan):
     line, excel = finding.system, finding.excel_cents
     if line is None:
-        return 'not_in_system', ('The workbook row has no account number.' if not finding.account_no else
+        return 'not_in_system', ('No homeowner in the system matches this workbook row (name and meter, name and address, '
+                                 'or the meter alone).' if not finding.account_no else
                                  f'No reading of {statements.month_label(finding.period)} in the system for {finding.account_no}.')
     if finding.excel_previous is None or finding.excel_present is None:
         return 'readings', 'A reading cell of the workbook row is empty or not a number.'

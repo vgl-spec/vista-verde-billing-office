@@ -1,10 +1,13 @@
 """Reports > Totals per phase > Compare with an Excel workbook: upload an office SOA workbook and see, per homeowner, where
 its water charges differ from what the system holds, why, and what to do (water_compare.py). Read only: the file is not
 kept and nothing is recorded."""
+import copy
+
 from .. import UserError, billing, db, statements, ui, water_compare
 from ..http import MAX_BODY_UPLOAD, Response, route
-from ..importer import workbook
+from ..importer import batches, workbook
 from .importer import _short_name, workbook_problem
+from .missing import homeowners_of_rows
 from .phase_totals import EXCEL_TYPE, PAGE as TOTALS_PAGE, TYPE_LETTERS, month_lines, month_plan
 from .reports import REPORT_ROLES, REPORTS_CRUMB
 
@@ -32,19 +35,26 @@ def compare_workbook(req):
             books = workbook.parse(upload_file.data, billing.get_setting(c, 'dues_cents'))
         except UserError as error:
             return _page(req, problem=f'{_short_name(upload_file.filename)}: {error}', status=400)
-        findings = water_compare.compare(books, *_system_side(c, books))
+        lines, plans, every_plan = _system_side(c, books)
+        archived = _leave_out_archived(c, books, lines)
+        findings = water_compare.compare(books, lines, plans, every_plan)
     if req.form.get('as') == 'excel':
         months = '-'.join(sorted({book.period for book in books}))
         phases = '-'.join(book.phase for book in books)
         return Response.download(water_compare.workbook_bytes(findings), EXCEL_TYPE, f'compare-{phases}-{months}.xlsx')
-    return _page(req, findings=findings, filename=_short_name(upload_file.filename))
+    return _page(req, findings=findings, filename=_short_name(upload_file.filename), archived=archived)
 
 
 def _system_side(c, books):
-    """(system lines per month and phase, the rates in force per month, every rate version) for the workbook's months."""
+    """(system lines per month and phase, the rates in force per month, every rate version) for the workbook's months.
+    Each workbook row first gets the account number of its homeowner, matched by name, meter and address ('' when none):
+    the workbook's own numbers follow its row order, which changes between months."""
     lines, month_plans = {}, {}
     for book in books:
         phase = c.one('SELECT id, code, name FROM phases WHERE code = ?', (book.phase,))
+        if phase is not None:
+            for row, account in homeowners_of_rows(c, book.phase, book.period, book.rows):
+                row.account_no = account['account_no'] if account else ''
         if phase is not None and (book.period, book.phase) not in lines:
             lines[(book.period, book.phase)], month_plans[book.period] = month_lines(c, book.period, phase)
         month_plans.setdefault(book.period, month_plan(c, book.period))
@@ -52,7 +62,33 @@ def _system_side(c, books):
     return lines, month_plans, every_plan
 
 
-def _page(req, *, findings=None, filename='', problem='', status=200):
+def _leave_out_archived(c, books, lines):
+    """Take the homeowners archived in the system out of both sides; returns how many workbook rows were theirs.
+
+    The office archives a homeowner who left; the workbook may still have the row (office, 2026-12-05: an archived
+    homeowner showed as "not in the system"). Only rows no listed homeowner took are looked at, matched to the archived
+    ones by name, meter and address as Import Excel does. Run after _system_side, which gives rows their homeowner."""
+    left_out = 0
+    for book in books:
+        phase_id = c.scalar('SELECT id FROM phases WHERE code = ?', (book.phase,))
+        archived = c.all("SELECT a.id, a.account_no, a.name, a.address, a.status FROM accounts a "
+                         "WHERE a.phase_id = ? AND a.is_hidden = 0 AND a.archived_status <> ''", (phase_id,)) if phase_id else []
+        if not archived:
+            continue
+        numbers = {account['account_no'] for account in archived}
+        unmatched = [row for row in book.rows if not row.account_no]
+        twins = [copy.copy(row) for row in unmatched]  # match_homeowners renumbers the rows it is given
+        batches.match_homeowners(c, twins, archived, book.phase)
+        theirs = {id(row) for row, twin in zip(unmatched, twins) if twin.account_no in numbers}
+        left_out += len(theirs)
+        book.rows[:] = [row for row in book.rows if id(row) not in theirs]
+        key = (book.period, book.phase)
+        if key in lines:
+            lines[key] = [line for line in lines[key] if line['account_no'] not in numbers]
+    return left_out
+
+
+def _page(req, *, findings=None, filename='', problem='', status=200, archived=0):
     form = ui.form(PAGE, req.user['csrf'], ui.field(
         'SOA workbook (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
         hint='The office\'s monthly SOA workbook of any phase (1A to 2). Up to 25 MB. The file is not kept.'),
@@ -66,6 +102,9 @@ def _page(req, *, findings=None, filename='', problem='', status=200):
         ui.well(form),
     ]
     if findings is not None:
+        if archived:
+            parts.append(ui.notice(f'{archived:,} workbook row{"s belong" if archived != 1 else " belongs"} to homeowners archived in the '
+                                   'system, so they are left out of the comparison.'))
         parts.append(_results(findings, filename))
     return req.page(TITLE, ui.join(parts), active='reports', status=status, live=False)
 

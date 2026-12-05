@@ -130,6 +130,7 @@ class SoaBlock:
     notes: list = field(default_factory=list)     # free text, in sheet order
     status_hint: str = ''
     former_owner: str = ''
+    covers: str = ''           # YYYY-MM of the PERIOD COVERED's last month: an old statement left in the sheet covers an older one
 
 
 @dataclass
@@ -430,7 +431,20 @@ def _block(sheet, formulas, values, start, base, last, is_current, dues_cents, l
                                 if (word := _text(_cell(values, row, base + offset)).upper()) in CATEGORY_CODES), '')
     block.notes = texts
     block.status_hint = status_from_notes(texts)
+    block.covers = _covered_month(values, start, last, base)
     return block
+
+
+def _covered_month(values, start, last, base):
+    """'YYYY-MM' of the TO month under PERIOD COVERED ('' when unreadable). The heading row reads MONTH DAY MONTH DAY
+    YEAR from the block's first column; the row below holds the months and the year."""
+    for row in range(start, last + 1):
+        if _text(_cell(values, row, base + 4)).upper() == 'YEAR':
+            month = MONTHS.get(_text(_cell(values, row + 1, base + 2)).upper()[:3])
+            year = _cell(values, row + 1, base + 4)
+            year = _text(int(year) if isinstance(year, float) and year.is_integer() else year)
+            return f'{int(year):04d}-{month:02d}' if month and year.isdigit() else ''
+    return ''
 
 
 def _link_row(formula, layout):

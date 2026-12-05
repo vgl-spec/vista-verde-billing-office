@@ -504,7 +504,10 @@ def _balance_figure(balance):
 def _describe(entry):
     parts = [KIND_LABELS[entry['kind']]]
     if entry['period']:
-        parts.append(f"for {_month_label(entry['period'])}")
+        # A dues charge's period is the statement that collects it; people name the month the dues are for (the
+        # November statement collects October's dues), as the receipt line beside it does.
+        month = statements.dues_month(entry['period']) if entry['kind'] == 'dues' else entry['period']
+        parts.append(f"for {_month_label(month)}")
     text = ' '.join(parts)
     return f"{text} — {entry['memo']}" if entry['memo'] else text
 

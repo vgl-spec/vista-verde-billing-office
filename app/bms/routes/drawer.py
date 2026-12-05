@@ -9,11 +9,12 @@ them once more on Confirm and never trusts a total sent by the browser.
 import math
 from urllib.parse import urlencode
 
-from .. import UserError, audit, cash_drawer, db, statements, ui
+from .. import UserError, audit, cash_drawer, db, exports, statements, ui
 from ..cash_drawer import DENOMINATIONS, LOOSE_COINS
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import parse_pesos
-from ..receipts import METHOD_LABELS, receipt_label
+from ..receipts import receipt_label
+from .reports import method_section
 
 DRAWER_ROLES = ('admin', 'staff', 'cashier')
 ADMIN_ONLY = ('admin',)
@@ -271,12 +272,13 @@ def close_day(req, c):
     if removed > closing:
         raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
     collected, other = cash_drawer.day_collections(c, drawer['business_date'])
+    not_in_drawer = _not_in_drawer(c, drawer['business_date'])
     summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None,
                                      cash_drawer.taken_out(c, drawer['id']))
     note = req.text('note', 'Note', limit=MAX_NOTE, required=False)
     needs_note = summary.difference_cents != 0
     if req.form.get('confirmed') != 'yes' or (needs_note and not note):
-        raise ShowPage('Check the ending', _close_review(req, drawer, counts, removed, summary, note,
+        raise ShowPage('Check the ending', _close_review(req, drawer, counts, removed, summary, note, not_in_drawer,
                                                          missing_note=req.form.get('confirmed') == 'yes'),
                        active='payments', status=200)
     # The conditional flip is the guard: a second person closing the same day at the same moment matches nothing here.
@@ -290,12 +292,13 @@ def close_day(req, c):
               {'closing_id': closing_id, 'business_date': drawer['business_date'], 'opening_cents': drawer['opening_cents'],
                'closing_cents': closing, 'earned_cents': summary.earned_cents, 'cash_collected_cents': collected,
                'difference_cents': summary.difference_cents, 'removed_cents': removed, 'taken_out_cents': summary.taken_out_cents,
-               'counts': counts}, reason=note)
+               'counts': counts, 'not_in_drawer_cents': {method: sum(r['amount_cents'] for r in rows) for method, rows in not_in_drawer}},
+              reason=note)
     return Redirect(report, ('success', f"{_day_text(drawer['business_date'])} closed with {ui.money(closing)}: "
                                         f"{_result_words(summary.difference_cents)}."))
 
 
-def _close_review(req, drawer, counts, removed, summary, note, *, missing_note):
+def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, *, missing_note):
     needs_note = summary.difference_cents != 0
     parts = [ui.heading('Check the ending cash', 'Nothing is saved until you press Confirm.',
                         crumbs=[CASHIER_CRUMB, DRAWER_CRUMB, 'Closing']),
@@ -314,9 +317,11 @@ def _close_review(req, drawer, counts, removed, summary, note, *, missing_note):
                                  'Count again', kind='secondary'))
     parts += [ui.figures(closed_figures(summary)),
               ui.facts([('Check, GCash, bank today (not in the drawer)', ui.money(summary.other_collected_cents)),
+                        ('All collections today, cash and not cash',
+                         ui.money(summary.cash_collected_cents + summary.other_collected_cents)),
                         ('Taken out for the bank', ui.money(removed)),
                         ('Left in the drawer for tomorrow', ui.money(summary.left_in_drawer_cents))]),
-              counts_table(counts), ui.well(form)]
+              counts_table(counts), *_not_in_drawer_sections(not_in_drawer), ui.well(form)]
     return ui.join(parts)
 
 
@@ -433,8 +438,7 @@ def day_report(req):
                           "COALESCE(u.display_name, '') AS cashier FROM payments p JOIN accounts a ON a.id = p.account_id "
                           "LEFT JOIN users u ON u.id = p.created_by WHERE p.status = 'posted' AND p.method = 'cash' "
                           'AND p.paid_on = ? ORDER BY p.created_at', (day,))
-        other_rows = c.all("SELECT method, COUNT(*) AS n, SUM(amount_cents) AS total FROM payments WHERE status = 'posted' "
-                           "AND method <> 'cash' AND paid_on = ? GROUP BY method ORDER BY method", (day,))
+        not_in_drawer = _not_in_drawer(c, day)
         takeouts = c.all('SELECT * FROM cash_drawer_takeouts WHERE drawer_id = ? ORDER BY taken_at', (drawer['id'],))
         names = _user_names(c, [t['taken_by'] for t in takeouts] + [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
     is_admin = req.user['role'] == 'admin'
@@ -488,11 +492,10 @@ def day_report(req):
         empty='No cash payments on this day.', numeric_cols=(4,),
         foot=['Total', '', '', '', ui.money(summary.cash_collected_cents)] if cash_rows else None),
         lead='Collection for the day, cash only: this is what Earned today must equal.'))
-    if other_rows:
-        parts.append(ui.section('Not in the drawer', ui.table(
-            ['Paid by', 'Payments', 'Amount'],
-            [[METHOD_LABELS.get(r['method'], r['method']), str(r['n']), ui.money(r['total'])] for r in other_rows],
-            numeric_cols=(1, 2)), lead='Check, GCash and bank payments are collections too, but they never enter the drawer.'))
+    parts += _not_in_drawer_sections(not_in_drawer)
+    if not_in_drawer:
+        parts.append(ui.facts([('All collections this day, cash and not cash',
+                                ui.money(summary.cash_collected_cents + summary.other_collected_cents))]))
     if closings:
         parts.append(ui.section('Closing history', ui.table(
             ['Closed', 'By', 'Ending', 'Result then', 'Status', 'Voided by', 'Reason'],
@@ -684,6 +687,21 @@ def _result_kind(difference, *, figure=False):
     if difference < 0:
         return 'bad' if figure else 'danger'
     return 'warn'
+
+
+def _not_in_drawer(c, day):
+    """[(method, payment rows)] of the day's checks, GCash and bank transfers, with the details the bank needs."""
+    return [(method, rows) for method, rows in exports.payments_by_method(c, day, day) if method != 'cash']
+
+
+def _not_in_drawer_sections(groups):
+    """The closing's record of what came in without cash (office, 2026-12-05): a section per method, each payment
+    with its bank, account and check or reference number, so the checks handed over can be matched one by one."""
+    if not groups:
+        return []
+    lead = ui.raw('<p class="muted">Not in the drawer: check, GCash and bank payments are collections too, but they never '
+                  'enter the drawer. Hand the checks over with the cash.</p>')
+    return [lead, *(method_section(method, rows) for method, rows in groups)]
 
 
 def _drawer_or_404(c, drawer_id):

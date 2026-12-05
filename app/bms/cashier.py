@@ -13,12 +13,13 @@ import re
 import uuid
 from dataclasses import dataclass
 
-from . import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, db, ledger, receipts, statements
+from . import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, db, ledger, payment_details, receipts, statements
 from .money import format_pesos
 
 _MONTH = re.compile(r'20\d\d-(0[1-9]|1[0-2])')
 MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
 DUES_MONTHS_BACK = 24          # how far back a receipt that names its months may start
+PREPAID_MONTHS_BACK = 120      # dues paid before the system: every month this far back counts as paid, past any receipt's reach
 MAX_MISC_DETAILS = 120
 MAX_PAYER_NAME = 120
 WATER_MEMO = 'Water bill and balance'
@@ -33,6 +34,11 @@ NAME_LATER_NAME = 'Name to follow'
 _HIDDEN_ACCOUNTS = {WALK_IN_ID: ('NOT-A-HOMEOWNER', WALK_IN_NAME), NAME_LATER_ID: ('NAME-TO-FOLLOW', NAME_LATER_NAME)}
 KEPT_PARTS = ('current', 'system_loss')   # the boxes whose money is kept for a bill not issued yet
 MAX_NOTE = 300
+# Payments made before this day are counted in the balances brought from the November statements (cut-off proven on the
+# data, 2026-12-01). A receipt of those Excel days can only have paid what Excel still showed: never a bill the system
+# made, all of which are from November on.
+BALANCES_FROM = '2026-11-21'
+SETTLED_IN_EXCEL = 'Bill already settled in Excel, not brought into the system'
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,7 @@ class Receipt:
     method: str
     payer_name: str = ''
     is_drawer_settled: bool = False   # the day's drawer was asked about, or the money was counted in Excel already
+    details: payment_details.Details = payment_details.NONE   # bank, check or reference number, remarks
 
 
 def statement_period(c):
@@ -146,17 +153,61 @@ def water_lines(aging, period, amounts, *, allow_over=False, is_waiting=False):
     return lines
 
 
-def record_water(c, user, account, amounts, receipt, *, allow_over=False, imported_from=''):
-    """Save one water payment; returns its id. `amounts` is {part: centavos}."""
+def record_water(c, user, account, amounts, receipt, *, allow_over=False, settle_excel_days=False, imported_from=''):
+    """Save one water payment; returns its id. `amounts` is {part: centavos}.
+
+    A receipt dated before BALANCES_FROM pays only what was owed on its day: the balances brought from Excel and any
+    charge posted by then, oldest first. What it paid beyond them was a bill Excel had already settled and left off the
+    November statement (office visit 2026-12-05: OR 15398 paid ₱2,050 still on the statement and ₱1,090 already taken
+    off, and the ₱1,090 had lowered the December bill). That part is recorded as a charge the receipt itself pays, so the
+    paper's amount is kept and no balance moves. NeedsConfirm('excel_days') asks first; `settle_excel_days` is the yes."""
     total = sum(amounts.values())
     if total <= 0 or any(cents < 0 for cents in amounts.values()):
         raise UserError('The amount paid must be more than zero.')
-    lines = _plan_water(c, account, amounts, allow_over)
-    payment_id = _insert_payment(c, user, account, total, receipt)
+    if receipt.paid_on < BALANCES_FROM:
+        lines, settled = _plan_excel_days_water(c, account, total, receipt.paid_on)
+    else:
+        lines, settled = _plan_water(c, account, amounts, allow_over), 0
+    payment_id = _insert_payment(c, user, account, total, receipt)  # the day's cash drawer is asked about first
+    if settled and not settle_excel_days:
+        # Raised inside the caller's transaction, so the payment just inserted is rolled back with it.
+        raise NeedsConfirm(excel_days_question(receipt, total - settled, settled), 'excel_days')
+    if settled:
+        lines.append((_settled_in_excel_charge(c, user, account, payment_id, receipt, settled), settled, 'old', None))
     kept_for = _post_water(c, user, account, payment_id, receipt, lines)
     _log(c, user, account, payment_id, receipt, total, 'bill', WATER_MEMO, imported_from,
-         parts={part: cents for part, cents in amounts.items() if cents}, **({'kept_for': kept_for} if kept_for else {}))
+         parts={part: cents for part, cents in amounts.items() if cents}, **({'kept_for': kept_for} if kept_for else {}),
+         **({'settled_in_excel': settled} if settled else {}))
     return payment_id
+
+
+def excel_days_question(receipt, on_balances, settled):
+    paid = (f'{format_pesos(on_balances)} of it pays the balance owed on that day. The other {format_pesos(settled)}'
+            if on_balances else f'Nothing was owed here on that day, so all {format_pesos(settled)} of it')
+    return (f'{receipt.type} {receipt.number} is dated {statements.long_date(receipt.paid_on)}, before the balances were taken '
+            f'from the November statements ({statements.long_date(BALANCES_FROM)}). {paid} paid a bill Excel had already settled, '
+            'which is not in the system: it is recorded as paid on this receipt and changes no balance. If this receipt is '
+            'for this homeowner, save it.')
+
+
+def _plan_excel_days_water(c, account, total, paid_on):
+    """([(open charge, centavos, part, None)], centavos beyond them): the receipt pays the water balances brought from
+    Excel and the charges posted by its day, oldest first; never a bill the system issued after it."""
+    aging = ledger.fifo_open_charges(account_entries(c, account['id']))
+    period = statement_period(c)
+    payable = [ch for ch in aging.open_charges if ch.purpose == 'bill' and (ch.kind == 'opening' or ch.posted_on <= paid_on)]
+    lines = [(charge, cents, ledger.water_part(charge, period), None) for charge, cents in receipts.spread(payable, total) if charge]
+    return lines, total - sum(cents for _, cents, _, _ in lines)
+
+
+def _settled_in_excel_charge(c, user, account, payment_id, receipt, cents):
+    """The bill the receipt paid that Excel settled and never passed on. It carries the payment's id, so a void takes it
+    back together with the money that paid it."""
+    period = receipt.paid_on[:7]
+    entry_id = ledger.post(c, account['id'], 'opening', cents, period=period, user=user, payment_id=payment_id,
+                           posted_on=receipt.paid_on, applies_to='bill',
+                           memo=f'{SETTLED_IN_EXCEL}: paid with {receipt.type} {receipt.number}')
+    return ledger.OpenCharge(entry_id, 'opening', period, receipt.paid_on, SETTLED_IN_EXCEL, cents, cents, 'bill')
 
 
 def _plan_water(c, account, amounts, allow_over):
@@ -187,7 +238,7 @@ def unpaid_dues_months(aging, rate):
     return -(-dues_owed(aging) // rate) if rate > 0 else 0
 
 
-def plan_dues(entries, months, period, rate):
+def plan_dues(entries, months, period, rate, prepaid=''):
     """What paying `months` months of dues covers: ([(open dues charge, centavos)], [new months to charge]).
 
     Unpaid dues come first, oldest first; the rest are the next months from the billing month on that have no dues
@@ -197,7 +248,7 @@ def plan_dues(entries, months, period, rate):
     unpaid = unpaid_dues_months(aging, rate)
     pay = min(dues_owed(aging), months * rate)
     covered = [(ch, cents) for ch, cents in receipts.spread([ch for ch in aging.open_charges if ch.purpose == 'dues'], pay) if ch]
-    charged = charged_dues_periods(entries)
+    charged = charged_dues_periods(entries, prepaid)
     new_periods, cursor = [], period
     while unpaid + len(new_periods) < months:
         if cursor not in charged:
@@ -206,9 +257,34 @@ def plan_dues(entries, months, period, rate):
     return covered, new_periods
 
 
-def charged_dues_periods(entries):
+def charged_dues_periods(entries, prepaid=''):
+    """Billing months whose dues are charged (paid or not), the months a receipt paid out of dues brought from Excel
+    (is_excel_dues_month), and every month up to `prepaid`: the dues the homeowner paid before the system, in the Excel
+    days (prepaid.py). Those count as charged and paid, so nothing charges them again."""
     reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
-    return {e['period'] for e in entries if e['kind'] == 'dues' and e['period'] and e['id'] not in reversed_ids}
+    charged = {e['period'] for e in entries if (e['kind'] == 'dues' or is_excel_dues_month(e)) and e['period']
+               and e['id'] not in reversed_ids}
+    return charged | prepaid_periods(prepaid)
+
+
+def is_excel_dues_month(entry):
+    """A dues payment line that paid one named month out of a dues balance brought from Excel as one line ("Monthly dues
+    - extra months"): it pays that balance (pays_id) and keeps the month it was for in `period`. Lines kept for a bill not
+    issued yet name a month but no charge (ledger.is_kept_for_month), so the two never mix."""
+    return (entry['kind'] == 'payment' and entry.get('applies_to') == 'dues' and bool(entry.get('pays_id'))
+            and bool(entry['period']))
+
+
+def prepaid_periods(prepaid):
+    """The billing months up to `prepaid` that any receipt or statement could still name ('' -> none)."""
+    if not prepaid:
+        return set()
+    return {statements.add_months(prepaid, -back) for back in range(PREPAID_MONTHS_BACK + 1)}
+
+
+def prepaid_through(c, account_id):
+    """The billing month whose dues were the last paid before the system, '' when none."""
+    return c.scalar('SELECT dues_prepaid_through FROM accounts WHERE id = ?', (account_id,)) or ''
 
 
 def dues_amount(covered, new_periods, rate):
@@ -224,7 +300,7 @@ def record_dues(c, user, account, months, receipt, *, first_period=None, importe
     most = unpaid_dues_months(ledger.fifo_open_charges(entries), rate) + MAX_DUES_AHEAD
     if not 1 <= months <= most:
         raise UserError(f'Choose from 1 to {most} months of dues.')
-    covered, new_periods = plan_dues(entries, months, _first_period(c, account, first_period), rate)
+    covered, new_periods = plan_dues(entries, months, _first_period(c, account, first_period), rate, prepaid_through(c, account['id']))
     return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
 
 
@@ -278,12 +354,12 @@ def dues_range(c, first_month, last_month, *, one_year=True):
     return offered[offered.index(first):offered.index(last) + 1]
 
 
-def default_dues_range(entries, start):
+def default_dues_range(entries, start, prepaid=''):
     """(From, To) billing months the cashier sees first: From is the oldest month without dues paid (Jorell, 2026-12-04),
     To the billing month `start`, or From when that is later (dues paid ahead), never past December of From's year."""
     aging = ledger.fifo_open_charges(entries)
     unpaid = sorted(ch.period for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
-    charged = charged_dues_periods(entries)
+    charged = charged_dues_periods(entries, prepaid)
     if unpaid:
         first = unpaid[0]
     elif charged:
@@ -294,26 +370,40 @@ def default_dues_range(entries, start):
     return first, min(max([first, start] + unpaid), year_end)
 
 
-def dues_month_costs(entries, periods, rate):
+def dues_month_costs(entries, periods, rate, prepaid=''):
     """{billing month: centavos that month's dues cost on this receipt, or None when the month cannot be paid here}."""
-    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries)
+    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries, prepaid)
     return {period: _dues_month_cost(open_by_period, charged, period, rate) for period in periods}
 
 
-def plan_dues_months(entries, periods, rate):
-    """What paying the dues months `periods` covers: ([(open dues charge, centavos)], [months to charge]). Pure.
+def plan_dues_months(entries, periods, rate, prepaid=''):
+    """What paying the dues months `periods` (oldest first) covers: ([(open dues charge, centavos)], [months to charge],
+    [(dues balance from Excel, centavos, month)]). Pure.
 
-    Each month is one month of dues: what is unpaid of its charge, or a new charge when the month has none. A month
-    already paid, or charged on a water statement, is refused, so a receipt never pays a month twice."""
-    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries)
-    covered, new_periods = [], []
+    Each month is one month of dues: what is unpaid of its charge; else a month's worth of a dues balance brought from
+    Excel, when the month is old enough to be in it; else a new charge. A month already paid, or charged on a water
+    statement, is refused, so a receipt never pays a month twice.
+
+    Why the Excel balance comes before a new charge (office visit 2026-12-05): a statement's "AUGUST-SEPT ₱200" came in as
+    one ₱100 line of earlier months with no month named. A receipt for August and September then charged both months
+    again and left that ₱100 owing, though it was the same August."""
+    open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries, prepaid)
+    balances = _excel_dues_balances(entries)
+    left = {balance.entry_id: balance.open_cents for balance in balances}
+    covered, new_periods, from_excel = [], [], []
     for period in periods:
         month = statements.month_label(statements.dues_month(period))
         if _dues_month_cost(open_by_period, charged, period, rate) is None:
             raise UserError(f'The dues of {month} are already paid, or they are on a water statement (pay those on the Water Bills '
                             'tab). Choose the months again.')
         if period not in charged:
-            new_periods.append(period)
+            # The balance belongs to the statement after its own month, so it holds only months up to that one.
+            balance = next((b for b in balances if period <= b.period and left[b.entry_id] >= rate), None)
+            if balance is None:
+                new_periods.append(period)
+            else:
+                left[balance.entry_id] -= rate
+                from_excel.append((balance, rate, period))
             continue
         remaining = rate
         for charge in open_by_period[period]:
@@ -322,14 +412,16 @@ def plan_dues_months(entries, periods, rate):
             remaining -= share
             if remaining == 0:
                 break
-    return covered, new_periods
+    return covered, new_periods, from_excel
 
 
 def record_dues_months(c, user, account, periods, receipt, *, imported_from=''):
     """Save one dues receipt that names its months (`periods`, billing months from `dues_range`); returns its id."""
     rate = dues_rate(c)
-    covered, new_periods = plan_dues_months(account_entries(c, account['id']), periods, rate)
-    return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
+    covered, new_periods, from_excel = plan_dues_months(account_entries(c, account['id']), periods, rate,
+                                                        prepaid_through(c, account['id']))
+    total = dues_amount(covered, new_periods, rate) + sum(cents for _, cents, _ in from_excel)
+    return _save_dues(c, user, account, covered, new_periods, total, rate, receipt, imported_from, from_excel=from_excel)
 
 
 def dues_months_of(c, payment):
@@ -348,6 +440,11 @@ def change_dues_months(c, user, payment, periods, reason):
     (oldest first), so that is refused: the office settles them before moving the months."""
     if payment['status'] != 'posted':
         raise UserError('This payment is voided. Only a posted dues receipt can have its months changed.')
+    entries = account_entries(c, payment['account_id'])
+    reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
+    if any(e['payment_id'] == payment['id'] and is_excel_dues_month(e) and e['id'] not in reversed_ids for e in entries):
+        raise UserError('Part of this receipt paid dues brought from Excel, so its months cannot be moved here. '
+                        'Void the receipt and record it again with the right months.')
     made = dues_months_of(c, payment)
     if not made:
         raise UserError('This receipt did not charge any months of dues, so there are no months to change.')
@@ -357,9 +454,8 @@ def change_dues_months(c, user, payment, periods, reason):
     if len(periods) != len(old):
         raise UserError(f'This receipt paid {len(old)} month{"s" if len(old) != 1 else ""} of dues. Choose {len(old)} months '
                         '(the months in From and To both count).')
-    entries = account_entries(c, payment['account_id'])
     unpaid_before = [ch for ch in ledger.fifo_open_charges(entries).open_charges if ch.purpose == 'dues']
-    charged = charged_dues_periods(entries) - set(old)
+    charged = charged_dues_periods(entries, prepaid_through(c, payment['account_id'])) - set(old)
     for period in periods:
         if period in charged:
             raise UserError(f'The dues of {statements.month_label(statements.dues_month(period))} already have a charge (a water statement '
@@ -390,6 +486,12 @@ def _dues_open_by_period(entries):
         if charge.purpose == 'dues' and charge.kind == 'dues' and charge.period:
             open_by_period.setdefault(charge.period, []).append(charge)
     return open_by_period
+
+
+def _excel_dues_balances(entries):
+    """Unpaid dues balances brought from Excel as one line, oldest first (the import tags them 'dues', kind 'opening')."""
+    return [charge for charge in ledger.fifo_open_charges(entries).open_charges
+            if charge.purpose == 'dues' and charge.kind == 'opening' and charge.open_cents > 0]
 
 
 def _dues_month_cost(open_by_period, charged, period, rate):
@@ -425,7 +527,7 @@ def _plan_dues_amount(c, account, amount_cents, rate, allow_years, start):
                                'charged now and the rest stays as dues credit.', 'years')
         ahead = MAX_DUES_AHEAD
     covered = [(ch, cents) for ch, cents in receipts.spread([ch for ch in aging.open_charges if ch.purpose == 'dues'], amount_cents) if ch]
-    charged, new_periods, cursor = charged_dues_periods(entries), [], start
+    charged, new_periods, cursor = charged_dues_periods(entries, prepaid_through(c, account['id'])), [], start
     while len(new_periods) < ahead:
         if cursor not in charged:
             new_periods.append(cursor)
@@ -433,27 +535,30 @@ def _plan_dues_amount(c, account, amount_cents, rate, allow_years, start):
     return covered, new_periods
 
 
-def _save_dues(c, user, account, covered, new_periods, total, rate, receipt, imported_from):
+def _save_dues(c, user, account, covered, new_periods, total, rate, receipt, imported_from, *, from_excel=()):
     payment_id = _insert_payment(c, user, account, total, receipt)
-    label = _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate)
+    label = _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate, from_excel)
     _log(c, user, account, payment_id, receipt, total, 'dues', label, imported_from,
-         dues_months=sorted({ch.period for ch, _ in covered} | set(new_periods)))
+         dues_months=sorted({ch.period for ch, _ in covered} | set(new_periods) | {month for *_, month in from_excel}))
     return payment_id
 
 
-def _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate):
+def _post_dues(c, user, account, payment_id, receipt, covered, new_periods, total, rate, from_excel=()):
     current = statement_period(c)
-    label = dues_label(covered, new_periods)
+    label = dues_label(covered, new_periods, from_excel)
     for charge, cents in covered:
         for part, share in _dues_parts(charge, cents, current, rate):
             _post_line(c, user, account, payment_id, receipt, share, 'dues', part, charge.entry_id, label)
+    for balance, cents, month in from_excel:   # the month goes on the line, so no later receipt charges it again
+        _post_line(c, user, account, payment_id, receipt, cents, 'dues', ledger.month_part(month, current), balance.entry_id, label,
+                   period=month)
     # Charges this payment creates carry its payment_id, so voiding the payment takes them back too.
     for month in new_periods:
         charge_id = ledger.post(c, account['id'], 'dues', rate, period=month, memo='Monthly dues (paid at the cashier)', user=user,
                                 payment_id=payment_id, posted_on=receipt.paid_on)
         part = ledger.month_part(month, current) if month <= current else ledger.ADVANCE
         _post_line(c, user, account, payment_id, receipt, rate, 'dues', part, charge_id, label)
-    credit = total - dues_amount(covered, new_periods, rate)
+    credit = total - dues_amount(covered, new_periods, rate) - sum(cents for _, cents, _ in from_excel)
     if credit:
         _post_line(c, user, account, payment_id, receipt, credit, 'dues', ledger.ADVANCE, None, label)
     return label
@@ -467,9 +572,9 @@ def _dues_parts(charge, cents, current, rate):
     return [(part, share) for part, share in (('old', older), (newest, cents - older)) if share]
 
 
-def dues_label(covered, new_periods):
+def dues_label(covered, new_periods, from_excel=()):
     """'Monthly dues Oct 2026', 'Monthly dues Oct 2026 to Dec 2026', 'Monthly dues, earlier months and Oct 2026'."""
-    months = sorted({ch.period for ch, _ in covered if ch.kind == 'dues'} | set(new_periods))
+    months = sorted({ch.period for ch, _ in covered if ch.kind == 'dues'} | set(new_periods) | {month for *_, month in from_excel})
     has_old = any(ch.kind == 'opening' for ch, _ in covered)
     words = [statements.short_month(statements.dues_month(month)) for month in months]
     span = words[0] if len(words) == 1 else f'{words[0]} to {words[-1]}' if words else ''
@@ -627,7 +732,7 @@ def _insert_payment(c, user, account, amount_cents, receipt):
     return c.insert('payments', {
         'account_id': account['id'], 'receipt_type': receipt.type, 'receipt_no': receipt.number, 'amount_cents': amount_cents,
         'paid_on': receipt.paid_on, 'method': receipt.method, 'status': 'posted', 'payer_name': receipt.payer_name,
-        'created_by': user['id'], 'created_at': db.now()})
+        **receipt.details.as_row(), 'created_by': user['id'], 'created_at': db.now()})
 
 
 def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label, *, period=None):

@@ -233,13 +233,15 @@ def receipt_printing_page(req):
         form = receipts.FORMS[key]
         fields = ui.join([ui.field(label, name, value=f'{values[key][name]:g}', attrs='inputmode="decimal"')
                           for name, label, _, _ in receipts.CALIBRATION_FIELDS] + [ui.reason('Why is it being adjusted?')])
-        test = ui.button_link(f'/admin/receipts/{key}/test', 'Print a test page', kind='secondary')
+        test = ui.join([ui.button_link(f'/admin/receipts/{key}/test', 'Print a test page', kind='secondary'),
+                        ui.button_link(f'/admin/receipts/{key}/test?on=receipt', 'Test on a real receipt', kind='secondary')])
         sections.append(ui.raw(f'<section class="section" id="{key}">') + ui.section(
             form.name, ui.form(f'/admin/receipts/{key}', req.user['csrf'], fields, 'Save', secondary=test),
-            lead='1. Print a test page on plain paper. 2. Hold it over a real receipt against the light. '
+            lead='1. Print a test page on plain paper (it shows the gray form too). 2. Hold it over a real receipt against the light. '
                  '3. If the details sit too far left, put a positive number in "Move everything right"; too high, a positive '
                  'number in "Move everything down". Save and test again. Leave the page at 215.9 × 279.4 (Letter), also for the '
-                 'small receipt paper: that is how the printer sees it.') + ui.raw('</section>'))
+                 'small receipt paper: that is how the printer sees it. 4. When it lines up, "Test on a real receipt" prints only '
+                 'the details on a spare receipt, as a payment prints.') + ui.raw('</section>'))
     lead = ('Only the details are printed onto the pre-printed receipts. Each kind of receipt has its own adjustment, '
             'set once per printer: the Acknowledgement Receipt starts from the Official Receipt\'s.')
     return _page(req, 'Receipt printing', ui.join(sections), 'receipts', lead)
@@ -274,8 +276,10 @@ def receipt_test_page(req):
         raise NotFound('No such receipt form.')
     with db.connect() as c:
         values = receipts.calibration(c, form_key)
-    crumbs = [('Admin', '/admin'), ('Receipt printing', '/admin/receipts'), 'Test page']
-    page = receipt_document(req, 'Receipt test page', crumbs, receipts.sample_model(), values, '', form_key=form_key, test=True)
+    on_receipt = req.query.get('on') == 'receipt'
+    crumbs = [('Admin', '/admin'), ('Receipt printing', '/admin/receipts'), 'Test on a real receipt' if on_receipt else 'Test page']
+    page = receipt_document(req, 'Receipt test page', crumbs, receipts.sample_model(), values, '', form_key=form_key, test=True,
+                            test_on_receipt=on_receipt)
     return Response(200, page.encode('utf-8'))
 
 

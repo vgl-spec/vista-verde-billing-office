@@ -325,7 +325,7 @@ def _record(c, user, row):
         raise UserError('Choose the homeowner: only a miscellaneous receipt with a name on it can be of somebody who is not one.')
     if row['fund'] == 'water':
         parts = {part: amounts.get(part, 0) for part in ledger.WATER_PARTS}
-        return cashier.record_water(c, user, account, parts, receipt, allow_over=True, imported_from=origin)
+        return cashier.record_water(c, user, account, parts, receipt, allow_over=True, settle_excel_days=True, imported_from=origin)
     if row['fund'] == 'dues':
         return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, imported_from=origin)
     kind, details = _fee(row, amounts)

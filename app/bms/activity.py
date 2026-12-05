@@ -52,6 +52,7 @@ ACTIONS = {
     'account.delete': ('Homeowner deleted from the archive', 'homeowners'),
     'account.adjust': ('Balance corrected', 'homeowners'),
     'account.adjust_undo': ('Balance correction taken back', 'homeowners'),
+    'account.dues_prepaid': ('Dues paid before the system set', 'homeowners'),
     'account.import_create': ('Homeowner added from Excel', 'import'),
     'account.import_update': ('Homeowner changed from Excel', 'import'),
     'cash_drawer.open': ('Cash drawer opened', 'drawer'),

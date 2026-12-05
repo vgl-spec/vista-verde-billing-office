@@ -4,7 +4,7 @@ import math
 from datetime import date
 from urllib.parse import urlencode
 
-from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, receipts, spoiled, statements, ui
+from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, payment_details, receipts, spoiled, statements, ui
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, parse_pesos
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
@@ -33,7 +33,7 @@ HANDWRITTEN = 'SI'
 # What a person can confirm at the window (NeedsConfirm.code) -> the note the office finds on To settle, '' when the
 # payment needs nothing more done.
 CONFIRMABLE = {
-    'over': '', 'years': '', 'twin': 'The same number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
+    'over': '', 'years': '', 'excel_days': '', 'twin': 'The same number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
     'dues_twin': 'The same dues receipt number is also recorded on another kind of receipt. Check that it is not one receipt typed twice.',
     'number': 'The receipt number was already used, so a letter was added. Check which payment really has the number.',
     'dues_number': 'The dues receipt number was already used, so a letter was added. Check which payment really has the number.',
@@ -127,7 +127,8 @@ def _account_card(req, c, account, tab):
         last_text = (f"{statements.month_label(last['period'])} · "
                      f"{ui.money(last['prior_balance_cents'] + last['total_cents'])} due {statements.long_date(last['due_on'])}")
     balance_note = 'Amount owed' if balance > 0 else 'Paid ahead (credit)' if balance < 0 else 'Nothing owed'
-    paid_through = dues_paid_through(entries, aging)
+    prepaid = cashier.prepaid_through(c, account['id'])  # dues paid before the system, in the Excel days
+    paid_through = max(dues_paid_through(entries, aging), prepaid)
     owed = {purpose: sum(ch.open_cents for ch in aging.open_charges if ch.purpose == purpose) for purpose in PAY_PURPOSES}
     water = cashier.water_owed(aging, current)
     tabs = ui.tabs([{'label': label, 'href': '/payments/cashier?' + urlencode({'account': account['id'], 'tab': key}),
@@ -136,10 +137,10 @@ def _account_card(req, c, account, tab):
                      f'<input type="hidden" name="purpose" value="{ui.esc(tab)}">')]
     start = cashier.dues_start(c, account['id'])
     if tab == 'bill':
-        dues = _dues_select(entries, aging, rate, start, paid_through)
+        dues = _dues_select(entries, aging, rate, start, paid_through, prepaid)
         fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
     elif tab == 'dues':
-        fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through), _dues_amount_field(), _receipt_fields(c, tab)]
+        fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid), _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
@@ -220,13 +221,13 @@ def _dues_with_water(c, dues_select, owed_dues):
         ui.raw('</div>')])
 
 
-def _dues_range_fields(c, entries, aging, rate, start, paid_through):
+def _dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid=''):
     """From and To: the months the dues receipt names, both counted (Jorell, 2026-12-04), in one year (2026-12-05). They
     are month calendars of dues months, as the office names them (the statement of November collects October's dues). The
     summary follows the choice in the browser; the server works the months and the amount out again on save."""
     offered = cashier.dues_periods_offered(c)
-    first, last = (min(max(period, offered[0]), offered[-1]) for period in cashier.default_dues_range(entries, start))
-    costs = cashier.dues_month_costs(entries, offered, rate) if rate > 0 else dict.fromkeys(offered)
+    first, last = (min(max(period, offered[0]), offered[-1]) for period in cashier.default_dues_range(entries, start, prepaid))
+    costs = cashier.dues_month_costs(entries, offered, rate, prepaid) if rate > 0 else dict.fromkeys(offered)
     costs_by_month = {statements.dues_month(period): cost for period, cost in costs.items()}
     with_months = sum(ch.open_cents for ch in aging.open_charges if ch.purpose == 'dues' and ch.kind == 'dues' and ch.period)
     without_months = cashier.dues_owed(aging) - with_months
@@ -262,7 +263,33 @@ def _total_line():
 
 def _paid_fields():
     return ui.join([ui.field('Date paid', 'paid_on', type='date', value=db.today()),
-                    ui.select('How was it paid?', 'method', list(OFFERED_METHODS.items()), value='cash'), ui.remarks()])
+                    ui.select('How was it paid?', 'method', list(OFFERED_METHODS.items()), value='cash'),
+                    _method_detail_fields(), ui.remarks()])
+
+
+def _method_detail_fields():
+    """Shown only for the methods that need them (app.js `data-if="method=..."`); the server checks them again."""
+    text = f'maxlength="{payment_details.MAX_TEXT}" autocomplete="off"'
+    return ui.join([
+        ui.raw('<div data-if="method=check,bank">'),
+        ui.field('Bank', 'bank', hint='The bank of the check, or the bank the money was sent to.', attrs=text + ' placeholder="e.g. BDO, BPI"'),
+        ui.raw('</div><div data-if="method=check">'),
+        ui.field('Account number on the check', 'bank_account_no', attrs=text),
+        ui.raw('</div><div data-if="method=check,bank,gcash">'),
+        ui.field('Check number or reference number', 'reference_no', attrs=text,
+                 hint='Check: the number printed on the check. GCash or bank transfer: the reference number of the transfer.'),
+        ui.raw('</div><div data-if="method=check">'),
+        ui.field('Date on the check', 'check_date', type='date', required=False,
+                 hint='Only when it is not the date paid, for example a post-dated check.'),
+        ui.raw('</div>')])
+
+
+def _typed_payment_details(req, method):
+    typed_day = req.form.get('check_date', '').strip()
+    check_date = req.date('check_date', 'Date on the check') if method == 'check' and typed_day else ''
+    return payment_details.clean(method, bank=req.form.get('bank', ''), bank_account_no=req.form.get('bank_account_no', ''),
+                                 reference_no=req.form.get('reference_no', ''), check_date=check_date,
+                                 remarks=req.form.get('reason', ''))
 
 
 def _last_used(c, receipt_type, purpose):
@@ -285,11 +312,11 @@ def _receipt_fields(c, tab):
                     ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give. {last}'.strip(), attrs=number_attrs)])
 
 
-def _dues_select(entries, aging, rate, period, paid_through):
+def _dues_select(entries, aging, rate, period, paid_through, prepaid=''):
     unpaid = cashier.unpaid_dues_months(aging, rate)
     options, amounts = [], {}
     for months in range(1, unpaid + cashier.MAX_DUES_AHEAD + 1):
-        amount = cashier.dues_amount(*cashier.plan_dues(entries, months, period, rate), rate) if rate > 0 else 0
+        amount = cashier.dues_amount(*cashier.plan_dues(entries, months, period, rate, prepaid), rate) if rate > 0 else 0
         amounts[str(months)] = amount
         options.append((str(months), f"{months} month{'s' if months != 1 else ''} · {format_pesos(amount)}"))
     hint = (f"{format_pesos(rate)} a month · {unpaid} unpaid month{'s' if unpaid != 1 else ''} · "
@@ -318,7 +345,7 @@ def _walk_in_card(req, c):
         ui.heading('Payer is not a homeowner', 'Court, pool and hall rentals and other fees. Nothing is added to any homeowner’s account.',
                    actions=ui.button_link('/payments/cashier', 'Payer is a homeowner', kind='secondary'),
                    crumbs=[CASHIER_CRUMB, 'Not a homeowner']),
-        ui.well(ui.form('/payments/cashier', req.user['csrf'], fields, 'Save miscellaneous payment'))])
+        ui.well(ui.form('/payments/cashier', req.user['csrf'], fields, 'Save miscellaneous payment', attrs='data-sum'))])
 
 
 def _name_later_card(req, c, tab):
@@ -353,6 +380,7 @@ def dues_paid_through(entries, aging):
     open_ids = {ch.entry_id for ch in aging.open_charges}
     paid = [e['period'] for e in entries if e['kind'] == 'dues' and e['period'] and e['id'] not in reversed_ids
             and e['id'] not in open_ids]
+    paid += [e['period'] for e in entries if cashier.is_excel_dues_month(e) and e['id'] not in reversed_ids]
     return max(paid, default='')
 
 
@@ -380,6 +408,12 @@ def _ask(req, question):
     return ShowPage('Check this first', body, active='payments', status=200)
 
 
+def method_detail_facts(payment):
+    """(label, value) of the bank, check or reference number and remarks the payment has."""
+    return [(payment_details.label(payment['method'], name), statements.long_date(payment[name]) if name == 'check_date' else payment[name])
+            for name in payment_details.COLUMNS if payment[name]]
+
+
 def hidden(name, value):
     return ui.raw(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">')
 
@@ -398,6 +432,7 @@ def _record_payment(req, c):
     receipt_no = req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH)
     paid_on = req.date('paid_on', 'Date paid')
     method = req.choice('method', OFFERED_METHODS, 'payment method')
+    details = _typed_payment_details(req, method)
     who = req.form.get('walkin', '')
     if who not in ('', 'yes', 'later'):
         raise UserError('That kind of payer is not known. Reload the page and try again.')
@@ -428,11 +463,12 @@ def _record_payment(req, c):
     if with_dues:
         _check_twin(c, HANDWRITTEN, dues_receipt_no, 'dues_twin', confirmed)
 
-    receipt = cashier.Receipt(receipt_type, number, paid_on, method, payer_name, bool(confirmed & {'late', 'unopened'}))
+    receipt = cashier.Receipt(receipt_type, number, paid_on, method, payer_name, bool(confirmed & {'late', 'unopened'}), details)
     if who == 'later':
         payment_id = _record_name_later(req, c, purpose, receipt)
     elif purpose == 'bill':
-        payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt, allow_over='over' in confirmed)
+        payment_id = cashier.record_water(c, req.user, account, _typed_water_amounts(req, c, account), receipt, allow_over='over' in confirmed,
+                                         settle_excel_days='excel_days' in confirmed)
     elif purpose == 'dues':
         payment_id = _record_dues_tab(req, c, account, receipt, confirmed)
     else:
@@ -446,7 +482,7 @@ def _record_payment(req, c):
     target = f'/payments/{payment_id}/done'
     message = f"Payment of {ui.money(saved)} saved for {payer_name or account['name']}."
     if with_dues:
-        dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled), confirmed)
+        dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled, details), confirmed)
         _leave_notes(req, c, dues_id, confirmed & {'dues_twin', 'dues_number'})
         dues_cents = c.scalar('SELECT amount_cents FROM payments WHERE id = ?', (dues_id,))
         target += f'?with={dues_id}'
@@ -598,7 +634,7 @@ def payment_done(req):
     facts = [('Received from', payment['name'] if payment['is_hidden'] else f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[receipt_type]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])), ('Paid by', METHODS[payment['method']]),
-             ('For', model['paid_for']), ('Still owed for this', ui.money(model['still_owed_cents'])),
+             *method_detail_facts(payment), ('For', model['paid_for']), ('Still owed for this', ui.money(model['still_owed_cents'])),
              ('Whole account balance now', ui.money(model['balance_after_cents']))]
     body = ui.join([
         ui.heading('Payment saved', actions=ui.join(actions), crumbs=[CASHIER_CRUMB, 'Payment saved']),
@@ -637,9 +673,14 @@ def print_receipt(req):
     return Response(200, receipt_document(req, f'Receipt {label}', crumbs, model, values, image, form_key=form_key).encode('utf-8'))
 
 
-def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR', test=False):
-    """A pre-printed receipt's page: instructions on screen, then the details on a page the size of the form."""
-    if test:
+def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR', test=False, test_on_receipt=False):
+    """A pre-printed receipt's page: instructions on screen, then the details on a page the size of the form. A test
+    page prints the gray form too (plain paper, held over a real receipt); `test_on_receipt` prints only the sample's
+    details, as a real payment prints, for a spare receipt in the printer."""
+    if test and test_on_receipt:
+        what = ('Test on a real receipt: put a spare receipt in the printer. Only the black details print, exactly as for a '
+                'payment; the gray form is on screen only.')
+    elif test:
         what = ('Test page: the gray guides print too. Print it on plain paper and hold it over a real receipt against '
                 'the light to see how far off the details are.')
     else:
@@ -654,7 +695,8 @@ def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR',
                      f'The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
     sheet = receipts.render_official(model, form_key=form_key, signature_url=image)
     href = f'/receipts/{form_key}/layout.css?v={receipts.layout_version(values)}'
-    return ui.document(title, toolbar + sheet, body_class='doc-body rp-body' + (' rp-test' if test else ''), layout_href=href)
+    guides_print = test and not test_on_receipt
+    return ui.document(title, toolbar + sheet, body_class='doc-body rp-body' + (' rp-test' if guides_print else ''), layout_href=href)
 
 
 @route('GET', '/receipts/{type}/layout.css', roles=CASHIER_ROLES)
@@ -783,7 +825,7 @@ def _payment_body(req, months_refused=None):
              else ('Homeowner', f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])),
-             ('Method', METHODS[payment['method']]), ('Status', status)]
+             ('Method', METHODS[payment['method']]), *method_detail_facts(payment), ('Status', status)]
     if payment['status'] == 'voided':
         facts += [('Void reason', payment['void_reason']), ('Voided on', db.office_day(payment['voided_at']))]
     label = receipts.receipt_label(payment)
@@ -925,18 +967,23 @@ def restore_voided(c, user, payment_id, reason, *, reverts_id=None):
         except NeedsConfirm:
             raise UserError('The cash drawer of that day is closed or not open, and this payment changes its cash. Void its closing (or open the '
                             'day) first, then bring the payment back.') from None
+    taken = cashier.charged_dues_periods(cashier.account_entries(c, payment['account_id']))
     for line in lines:
         # Dues months this receipt paid ahead may have been charged by another receipt since.
+        if cashier.is_excel_dues_month(line) and line['period'] in taken:
+            raise UserError(f"The dues of {statements.month_label(statements.dues_month(line['period']))} were paid by another receipt "
+                            'after the void, so this payment cannot be brought back as it was. Record it again at the cashier instead.')
         if line['kind'] == 'dues' and c.scalar(
                 "SELECT 1 FROM ledger_entries l WHERE l.account_id = ? AND l.kind = 'dues' AND l.period = ? AND NOT EXISTS "
                 '(SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', (payment['account_id'], line['period'])):
-            raise UserError(f"The dues of {statements.month_label(line['period'])} were charged again after the void, so this payment cannot "
+            raise UserError(f"The dues of {statements.month_label(statements.dues_month(line['period']))} were charged again after the void, so this payment cannot "
                             'be brought back as it was. Record it again at the cashier instead.')
     receipt_no = _unused_number(c, payment, '-R')
     new_id = c.insert('payments', {
         'account_id': payment['account_id'], 'receipt_type': payment['receipt_type'], 'receipt_no': receipt_no,
         'amount_cents': payment['amount_cents'], 'paid_on': payment['paid_on'], 'method': payment['method'], 'status': 'posted',
-        'payer_name': payment['payer_name'], 'created_by': user['id'], 'created_at': db.now()})
+        'payer_name': payment['payer_name'], **{name: payment[name] for name in payment_details.COLUMNS},
+        'created_by': user['id'], 'created_at': db.now()})
     new_ids = {}  # the dues months and fees this receipt made are made again, and its money pays the new ones
     for line in sorted(lines, key=lambda line: line['kind'] == 'payment'):
         new_ids[line['id']] = ledger.post(

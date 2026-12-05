@@ -122,7 +122,8 @@ ADMIN_ONLY = ("admin",)
 _NAV = (
     ("home", "/", "Home", EVERYONE, True, ()),
     ("accounts", "/accounts", "Homeowners", EVERYONE, True, (
-        ("/accounts", "All homeowners", EVERYONE), ("/accounts/new", "Add a homeowner", OFFICE))),
+        ("/accounts", "All homeowners", EVERYONE), ("/accounts/new", "Add a homeowner", OFFICE),
+        ("/accounts/dues-paid-before", "Dues paid before the system", OFFICE))),
     ("cycle", "/cycle", "Reading & SOA", EVERYONE, True, (
         ("/cycle", "Monthly steps", EVERYONE), ("/cycle/routes", "Reading sheets", OFFICE),
         ("/cycle/readings", "Enter readings", OFFICE),
@@ -136,6 +137,7 @@ _NAV = (
         ("/account/signature", "My signature", EVERYONE))),
     ("reports", "/reports", "Reports", OFFICE, False, (
         ("/reports", "All reports", OFFICE), ("/reports/collections", "Collections", OFFICE),
+        ("/reports/payment-methods", "Payments by method", OFFICE), ("/reports/receipt-numbers", "Receipt numbers", OFFICE),
         ("/reports/aging", "Unpaid balances", OFFICE), ("/reports/disconnections", "Disconnection list", OFFICE),
         ("/reports/consumption", "Water use and system loss", OFFICE), ("/reports/usage", "3-month comparison", OFFICE))),
     ("activity", "/activity", "Activity log", ADMIN_ONLY, False, ()),

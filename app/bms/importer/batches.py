@@ -91,7 +91,7 @@ def stage(c, parsed, *, sha256, filename, user):
              CODE_STATUS.get(row.type_code, 'active'), row.route, row.meter_no, row.present, row.present_on,
              row.previous, row.previous_on, proof['charged'], proof['proven'], proof['type_check']))
         issues += _row_issues(row, row_id, seen, existing, proof['sheet'])
-    blocks = _link_blocks(parsed.rows, parsed.blocks)
+    blocks = link_blocks(parsed.rows, parsed.blocks)
     rows_by_sheet_row = {row.sheet_row: row for row in parsed.rows}
     for block, sheet_row, method in blocks:
         block_id = db.new_id()
@@ -215,7 +215,7 @@ def type_evidence(c, parsed):
     plan = billing.plan_config(plan_row) if plan_row else None
     by_row = {row.sheet_row: row for row in parsed.rows}
     statement = {}  # sheet_row -> (hint, charged) of the first current statement that shows anything
-    for block, sheet_row, _ in _link_blocks(parsed.rows, parsed.blocks):
+    for block, sheet_row, _ in link_blocks(parsed.rows, parsed.blocks):
         row = by_row.get(sheet_row)
         if row is None or not block.is_current or sheet_row in statement:
             continue
@@ -274,7 +274,7 @@ def _row_issues(row, row_id, seen, existing, sheet):
     return issues
 
 
-def _link_blocks(rows, blocks):
+def link_blocks(rows, blocks):
     """[(block, linked MRPH sheet row or 0, method)]: the present-reading formula first (if the
     surname agrees, since old sheets point at rows that have since moved), then name + meter."""
     by_row = {row.sheet_row: row for row in rows}

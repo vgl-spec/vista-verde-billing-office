@@ -386,6 +386,7 @@ NOT_UNDOABLE = {
     'account.unarchive': 'Open the homeowner and archive it again.',
     'account.delete': 'A deleted homeowner cannot come back. Add the homeowner again.',
     'account.adjust_undo': 'Correct the balance again on the homeowner’s page.',
+    'account.dues_prepaid': 'Set the month again on Homeowners > Dues paid before the system. Dues it took back are charged again with Correct the balance.',
     'cash_drawer.open': 'A day stays open once opened. If the count was wrong, use “Correct the opening” on that day’s page.',
     'cash_drawer.void_closing': 'Count the drawer and close the day again. The voided closing stays in the day’s history.',
     'cash_drawer.take_out': 'Void it on that day’s page in Cashier > Cash drawer.',

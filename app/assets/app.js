@@ -329,8 +329,15 @@
     const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const refresh = (form) => {
       form.querySelectorAll('[data-if]').forEach((block) => {
-        const box = form.querySelector(`input[type="checkbox"][name="${block.dataset.if}"]`);
-        block.hidden = box !== null && !box.checked;
+        // data-if="with_dues": shown while that box is ticked. data-if="method=check,bank": shown while that list holds one of the values.
+        const [name, values] = block.dataset.if.split('=');
+        if (values !== undefined) {
+          const list = form.querySelector(`select[name="${name}"]`);
+          block.hidden = list === null || !values.split(',').includes(list.value);
+        } else {
+          const box = form.querySelector(`input[type="checkbox"][name="${name}"]`);
+          block.hidden = box !== null && !box.checked;
+        }
         // A hidden required box would stop the save without a word; a disabled one is not checked and not sent.
         block.querySelectorAll('input').forEach((input) => { input.disabled = block.hidden; });
       });
