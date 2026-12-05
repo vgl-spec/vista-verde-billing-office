@@ -10,13 +10,15 @@ One business day = one row in `cash_drawers` (opened with a counted opening bala
 A day has one opening and one closing however often cash is carried to the bank; each trip is a row of
 `cash_drawer_takeouts`, so a deposit made at noon is not missing money at closing.
 
-Only cash goes into the drawer; check, GCash and bank payments are reported beside it, never in the tally.
+Only cash goes into the drawer tally; check, GCash and bank payments are reported beside it. The checks sitting in the
+drawer, and the GCash and bank transfers received, are counted at closing too, one by one, each method compared
+with the payments of that method recorded that day.
 """
 import json
 from dataclasses import dataclass
 from datetime import date
 
-from . import NeedsConfirm, UserError, db
+from . import NeedsConfirm, UserError, db, payment_details
 from .money import format_pesos, parse_pesos
 
 # Philippine notes and coins counted by pieces, largest first, in centavos (the P20 coin and note count together).
@@ -113,6 +115,72 @@ def count_form_values(counts):
     """Counts -> the form's own field values (for prefilling a count form or carrying it to the review page)."""
     values = {field_name(d): str(counts[str(d)]) if counts.get(str(d)) else '' for d in DENOMINATIONS}
     values[LOOSE_COINS] = format_pesos(counts[LOOSE_COINS]).lstrip('₱') if counts.get(LOOSE_COINS) else ''
+    return values
+
+
+# --- checks, GCash and transfers counted at closing ----------------------------------------------------------
+
+# What the cashier counts at closing besides cash, each method compared on its own with what was recorded that day.
+NON_CASH_METHODS = ('check', 'gcash', 'bank')
+MAX_NON_CASH_ROWS = 10
+NON_CASH_PARTS = ('method', 'amount', 'bank', 'bank_account_no', 'reference_no')
+
+
+def non_cash_field(part, index):
+    """Numbered names, not a repeated field: the review page carries every box back as a hidden field."""
+    return f'noncash_{part}_{index}'
+
+
+def parse_non_cash(form):
+    """The checks, GCash and transfers typed on the closing form -> [{method, amount_cents, bank, bank_account_no,
+    reference_no}]. A row with no amount and no detail is empty (its method choice alone does not count). A typed row
+    needs what a payment of that method needs (payment_details.REQUIRED). Raises UserError naming the row."""
+    items = []
+    for index in range(MAX_NON_CASH_ROWS):
+        typed = {part: ' '.join(str(form.get(non_cash_field(part, index), '')).split()) for part in NON_CASH_PARTS}
+        if not any(typed[part] for part in NON_CASH_PARTS[1:]):
+            continue
+        where = f'Row {index + 1}'
+        if typed['method'] not in NON_CASH_METHODS:
+            raise UserError(f'{where}: choose Check, GCash or Bank transfer.')
+        if not typed['amount']:
+            raise UserError(f'{where}: type the amount.')
+        try:
+            amount = parse_pesos(typed['amount'])
+            details = payment_details.clean(typed['method'], bank=typed['bank'], bank_account_no=typed['bank_account_no'],
+                                            reference_no=typed['reference_no'])
+        except UserError as error:
+            raise UserError(f'{where}: {error}') from None
+        if amount <= 0:
+            raise UserError(f'{where}: the amount must be more than zero.')
+        items.append({'method': typed['method'], 'amount_cents': amount, 'bank': details.bank,
+                      'bank_account_no': details.bank_account_no, 'reference_no': details.reference_no})
+    return items
+
+
+def non_cash_by_method(items):
+    """{method: centavos} of the counted items, every non-cash method present (0 when none was counted)."""
+    totals = dict.fromkeys(NON_CASH_METHODS, 0)
+    for item in items:
+        totals[item['method']] += item['amount_cents']
+    return totals
+
+
+def dump_non_cash(items):
+    return json.dumps(items, sort_keys=True)
+
+
+def load_non_cash(text):
+    return json.loads(text or '[]')
+
+
+def non_cash_form_values(items):
+    """Counted items -> the closing form's own field values, row by row (to the review page and back)."""
+    values = {}
+    for index, item in enumerate(items):
+        values[non_cash_field('amount', index)] = format_pesos(item['amount_cents']).lstrip('₱')
+        for part in ('method', 'bank', 'bank_account_no', 'reference_no'):
+            values[non_cash_field(part, index)] = item[part]
     return values
 
 

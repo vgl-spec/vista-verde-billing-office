@@ -9,11 +9,11 @@ them once more on Confirm and never trusts a total sent by the browser.
 import math
 from urllib.parse import urlencode
 
-from .. import UserError, audit, cash_drawer, db, exports, statements, ui
+from .. import UserError, audit, cash_drawer, db, exports, payment_details, statements, ui
 from ..cash_drawer import DENOMINATIONS, LOOSE_COINS
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import parse_pesos
-from ..receipts import receipt_label
+from ..receipts import METHOD_LABELS, receipt_label
 from .reports import method_section
 
 DRAWER_ROLES = ('admin', 'staff', 'cashier')
@@ -241,19 +241,21 @@ def close_form(req):
         drawer = _drawer_or_404(c, req.params['id'])
     if drawer['status'] == 'closed':
         return Response.redirect(f"{HOME}/{drawer['id']}")
-    values = {name: req.query.get(name, '') for name in _count_fields() + [REMOVED_FIELD]}
+    values = {name: req.query.get(name, '') for name in _count_fields() + [REMOVED_FIELD] + _non_cash_fields()}
     # Blind count: the expected amount is shown only after counting, so the ending is what is really in the drawer.
     form = ui.form(f"{HOME}/{drawer['id']}/close", req.user['csrf'], ui.join([
         count_grid(values),
         ui.field('Cash taken out after counting', REMOVED_FIELD, value=values[REMOVED_FIELD], required=False,
                  hint='For the bank or the treasurer. Leave empty if everything stays in the drawer for tomorrow.',
                  attrs='inputmode="decimal" autocomplete="off"'),
+        non_cash_grid(values),
     ]), 'Check the total', secondary=ui.button_link(HOME, 'Cancel', kind='secondary'), attrs=COUNT_FORM)
     body = ui.join([
-        ui.heading('Count the ending cash', 'Count every note and coin in the drawer now, before looking at the totals.',
+        ui.heading('Count the ending cash', 'Count every note, coin and check in the drawer, and list the GCash and bank transfers, before looking at the totals.',
                    crumbs=[CASHIER_CRUMB, DRAWER_CRUMB, 'Closing']),
         ui.raw(f"<p class=\"muted\">Closing {ui.esc(_day_text(drawer['business_date']))}</p>"),
-        ui.well(form),
+        # Wide: the rows for checks and transfers have six columns, more than an ordinary form's width.
+        ui.well(ui.join([ui.raw('<div class="wide">'), form, ui.raw('</div>')])),
     ])
     return req.page('Ending cash', body, active='payments', live=False)
 
@@ -273,12 +275,14 @@ def close_day(req, c):
         raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
     collected, other = cash_drawer.day_collections(c, drawer['business_date'])
     not_in_drawer = _not_in_drawer(c, drawer['business_date'])
+    non_cash = cash_drawer.parse_non_cash(req.form)
+    non_cash_differences = _non_cash_differences(non_cash, not_in_drawer)
     summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None,
                                      cash_drawer.taken_out(c, drawer['id']))
     note = req.text('note', 'Note', limit=MAX_NOTE, required=False)
-    needs_note = summary.difference_cents != 0
+    needs_note = summary.difference_cents != 0 or any(non_cash_differences.values())
     if req.form.get('confirmed') != 'yes' or (needs_note and not note):
-        raise ShowPage('Check the ending', _close_review(req, drawer, counts, removed, summary, note, not_in_drawer,
+        raise ShowPage('Check the ending', _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, non_cash,
                                                          missing_note=req.form.get('confirmed') == 'yes'),
                        active='payments', status=200)
     # The conditional flip is the guard: a second person closing the same day at the same moment matches nothing here.
@@ -287,33 +291,36 @@ def close_day(req, c):
     closing_id = c.insert('cash_drawer_closings', {
         'drawer_id': drawer['id'], 'status': 'posted', 'closing_cents': closing, 'closing_counts': cash_drawer.dump_counts(counts),
         'cash_collected_cents': collected, 'removed_cents': removed, 'note': note, 'closed_by': req.user['id'],
-        'closed_at': db.now()})
+        'closed_at': db.now(), 'non_cash_counts': cash_drawer.dump_non_cash(non_cash)})
     audit.log(c, req.user, 'cash_drawer.close', 'cash_drawer', drawer['id'], None,
               {'closing_id': closing_id, 'business_date': drawer['business_date'], 'opening_cents': drawer['opening_cents'],
                'closing_cents': closing, 'earned_cents': summary.earned_cents, 'cash_collected_cents': collected,
                'difference_cents': summary.difference_cents, 'removed_cents': removed, 'taken_out_cents': summary.taken_out_cents,
-               'counts': counts, 'not_in_drawer_cents': {method: sum(r['amount_cents'] for r in rows) for method, rows in not_in_drawer}},
+               'counts': counts, 'not_in_drawer_cents': {method: sum(r['amount_cents'] for r in rows) for method, rows in not_in_drawer},
+               'non_cash_counted': non_cash, 'non_cash_difference_cents': non_cash_differences},
               reason=note)
     return Redirect(report, ('success', f"{_day_text(drawer['business_date'])} closed with {ui.money(closing)}: "
                                         f"{_result_words(summary.difference_cents)}."))
 
 
-def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, *, missing_note):
-    needs_note = summary.difference_cents != 0
+def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, non_cash, *, missing_note):
+    needs_note = summary.difference_cents != 0 or any(_non_cash_differences(non_cash, not_in_drawer).values())
     parts = [ui.heading('Check the ending cash', 'Nothing is saved until you press Confirm.',
                         crumbs=[CASHIER_CRUMB, DRAWER_CRUMB, 'Closing']),
              ui.raw(f"<p class=\"muted\">Closing {ui.esc(_day_text(drawer['business_date']))}</p>")]
     if missing_note:
-        parts.append(ui.notice('Earned today does not match the cash collected. Write what happened in the note, then confirm.',
-                               'danger'))
-    hint = ('Required: the drawer is short or over. Say why; an administrator reviews every day that does not tally.'
+        parts.append(ui.notice('The cash, checks or transfers counted do not match what was recorded. Write what happened in the note, '
+                               'then confirm.', 'danger'))
+    hint = ('Required: the cash, checks or transfers are short or over. Say why; an administrator reviews every day that does not tally.'
             if needs_note else 'Optional.')
     form = ui.form(f"{HOME}/{drawer['id']}/close", req.user['csrf'], ui.join([
-        _hidden({'confirmed': 'yes', REMOVED_FIELD: _pesos_value(removed), **cash_drawer.count_form_values(counts)}),
+        _hidden({'confirmed': 'yes', REMOVED_FIELD: _pesos_value(removed), **cash_drawer.count_form_values(counts),
+                 **cash_drawer.non_cash_form_values(non_cash)}),
         ui.field('Note', 'note', value=note, required=needs_note, hint=hint, attrs=f'maxlength="{MAX_NOTE}" autocomplete="off"'),
     ]), 'Confirm and close the day',
         secondary=ui.button_link(f"{HOME}/{drawer['id']}/close?" + urlencode({**_count_query(counts),
-                                                                              REMOVED_FIELD: _pesos_value(removed)}),
+                                                                              REMOVED_FIELD: _pesos_value(removed),
+                                                                              **cash_drawer.non_cash_form_values(non_cash)}),
                                  'Count again', kind='secondary'))
     parts += [ui.figures(closed_figures(summary)),
               ui.facts([('Check, GCash, bank today (not in the drawer)', ui.money(summary.other_collected_cents)),
@@ -321,7 +328,8 @@ def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, *,
                          ui.money(summary.cash_collected_cents + summary.other_collected_cents)),
                         ('Taken out for the bank', ui.money(removed)),
                         ('Left in the drawer for tomorrow', ui.money(summary.left_in_drawer_cents))]),
-              counts_table(counts), *_not_in_drawer_sections(not_in_drawer), ui.well(form)]
+              counts_table(counts), non_cash_section(non_cash, _recorded_non_cash(not_in_drawer), 'Checks, GCash and bank transfers counted'),
+              *_not_in_drawer_sections(not_in_drawer), ui.well(form)]
     return ui.join(parts)
 
 
@@ -473,6 +481,10 @@ def day_report(req):
             ('Taken out for the bank after counting', ui.money(standing['removed_cents'])),
             ('Left in the drawer for the next day', ui.money(summary.left_in_drawer_cents)),
             ('Closing note', standing['note'] or '—')])))
+        counted = cash_drawer.load_non_cash(standing['non_cash_counts'])
+        recorded = _recorded_non_cash(not_in_drawer)
+        if counted or any(recorded.values()):
+            parts.append(non_cash_section(counted, recorded, 'Checks, GCash and bank transfers counted at closing'))
         if _may_void(req, day):
             parts.append(ui.section('Void this closing', ui.form(
                 f"{HOME}/closings/{standing['id']}/void", req.user['csrf'],
@@ -689,6 +701,61 @@ def _result_kind(difference, *, figure=False):
     return 'warn'
 
 
+def non_cash_grid(values):
+    """The closing form's rows for what came in without cash: each check in the drawer, each GCash and bank transfer,
+    typed like a payment of that method."""
+    text = f'maxlength="{payment_details.MAX_TEXT}" autocomplete="off"'
+    rows = []
+    for index in range(cash_drawer.MAX_NON_CASH_ROWS):
+        def box(part, label, attrs, css='grid-text'):
+            name = cash_drawer.non_cash_field(part, index)
+            return ui.raw(f'<input class="{css}" type="text" name="{name}" value="{ui.esc(values.get(name, ""))}" {attrs} '
+                          f'aria-label="Row {index + 1} {label}">')
+        method_name = cash_drawer.non_cash_field('method', index)
+        chosen = values.get(method_name) or 'check'
+        options = ''.join(f'<option value="{m}"{" selected" if m == chosen else ""}>{ui.esc(METHOD_LABELS[m])}</option>'
+                          for m in cash_drawer.NON_CASH_METHODS)
+        rows.append([str(index + 1),
+                     ui.raw(f'<select name="{method_name}" aria-label="Row {index + 1} paid by">{options}</select>'),
+                     box('amount', 'amount', 'inputmode="decimal" maxlength="14" autocomplete="off"', 'grid-input'),
+                     box('bank', 'bank', text), box('bank_account_no', 'account number', text),
+                     box('reference_no', 'check or reference number', text)])
+    return ui.join([
+        ui.raw('<h2 class="grid-title">Checks, GCash and bank transfers</h2><p class="hint">One row for each check in the drawer '
+               'and each GCash or bank transfer received today. Leave the rows empty when there is none. Each is compared with '
+               'the payments of that kind recorded today.</p>'),
+        ui.table(['Row', 'Paid by', 'Amount', 'Bank', 'Account no. (check)', 'Check or reference no.'], rows,
+                 numeric_cols=(2,), fixed_order=True)])
+
+
+def non_cash_section(items, recorded, title):
+    """What was counted at closing besides cash, beside what was recorded that day, method by method."""
+    counted = cash_drawer.non_cash_by_method(items)
+    table = ui.table(['Paid by', 'Amount', 'Bank', 'Account no.', 'Check or reference no.'],
+                     [[METHOD_LABELS[k['method']], ui.money(k['amount_cents']), k['bank'], k['bank_account_no'], k['reference_no']]
+                      for k in items], numeric_cols=(1,), empty='Nothing was counted besides cash.', fixed_order=True)
+    results = ui.table(['Paid by', 'Counted', 'Recorded today', 'Result'],
+                       [[METHOD_LABELS[m], ui.money(counted[m]), ui.money(recorded[m]), _result_words(counted[m] - recorded[m])]
+                        for m in cash_drawer.NON_CASH_METHODS if counted[m] or recorded[m]],
+                       numeric_cols=(1, 2), empty='No check, GCash or bank transfer today.', fixed_order=True)
+    return ui.section(title, ui.join([table, results]))
+
+
+def _recorded_non_cash(not_in_drawer):
+    """{method: centavos} recorded that day, every non-cash method present."""
+    totals = dict.fromkeys(cash_drawer.NON_CASH_METHODS, 0)
+    for method, rows in not_in_drawer:
+        if method in totals:
+            totals[method] += sum(row['amount_cents'] for row in rows)
+    return totals
+
+
+def _non_cash_differences(items, not_in_drawer):
+    """{method: counted - recorded}; any non-zero needs a note at closing, as a cash difference does."""
+    counted, recorded = cash_drawer.non_cash_by_method(items), _recorded_non_cash(not_in_drawer)
+    return {method: counted[method] - recorded[method] for method in cash_drawer.NON_CASH_METHODS}
+
+
 def _not_in_drawer(c, day):
     """[(method, payment rows)] of the day's checks, GCash and bank transfers, with the details the bank needs."""
     return [(method, rows) for method, rows in exports.payments_by_method(c, day, day) if method != 'cash']
@@ -699,8 +766,8 @@ def _not_in_drawer_sections(groups):
     with its bank, account and check or reference number, so the checks handed over can be matched one by one."""
     if not groups:
         return []
-    lead = ui.raw('<p class="muted">Not in the drawer: check, GCash and bank payments are collections too, but they never '
-                  'enter the drawer. Hand the checks over with the cash.</p>')
+    lead = ui.raw('<p class="muted">Recorded today, not cash: every check, GCash and bank payment the system has for this '
+                  'day, with what the bank needs. Hand the checks over with the cash.</p>')
     return [lead, *(method_section(method, rows) for method, rows in groups)]
 
 
@@ -721,6 +788,11 @@ def _user_names(c, user_ids):
 
 def _hidden(values):
     return ui.raw(''.join(f'<input type="hidden" name="{ui.esc(k)}" value="{ui.esc(v)}">' for k, v in values.items()))
+
+
+def _non_cash_fields():
+    return [cash_drawer.non_cash_field(part, index) for index in range(cash_drawer.MAX_NON_CASH_ROWS)
+            for part in cash_drawer.NON_CASH_PARTS]
 
 
 def _count_fields():
