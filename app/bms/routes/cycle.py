@@ -205,7 +205,7 @@ def load_reading_context(c, account_ids, period):
     for row in c.all(f'SELECT * FROM readings WHERE period = ? AND account_id IN ({marks})', (period,) + ids):
         ctx['taken_back' if row['flag'] == TAKEN_BACK else 'current'][row['account_id']] = row
     ctx['last'] = {r['account_id']: r for r in c.all(
-        'SELECT r.account_id, r.present, r.meter_id, r.period FROM readings r JOIN ('
+        'SELECT r.account_id, r.present, r.meter_id, r.period, r.flag FROM readings r JOIN ('
         f'SELECT r.account_id, MAX(r.period) AS period FROM readings r WHERE r.period < ? AND {READ} AND r.account_id IN ({marks}) '
         'GROUP BY r.account_id'
         ') m ON m.account_id = r.account_id AND m.period = r.period', (period,) + ids)}
@@ -657,7 +657,7 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
         raise UserError('already has an issued bill; cancel that bill first to change the reading.')
     usage = Decimal(present) - Decimal(previous)
     if usage < 0:
-        raise UserError(f'is lower than last month ({previous}); if the meter was replaced use “Meter replaced”.')
+        raise UserError(_lower_than_last_month(ctx, account_id, previous))
     existing = ctx['current'].get(account_id)
     if existing and existing['present'] == present and existing['previous'] == previous and existing['read_on'] == read_on:
         return None
@@ -665,6 +665,8 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
     taken_back = ctx['taken_back'].get(account_id)
     if existing and existing['flag'] == 'meter replaced':
         flag = 'meter replaced'
+    if existing and existing['flag'] == AVERAGE_FLAG and (existing['previous'], existing['present']) == (previous, present):
+        flag = AVERAGE_FLAG  # only the date was corrected: the reading is still the billed average
     meter = ctx['meters'].get(account_id)
     values = {'previous': previous, 'present': present, 'read_on': read_on, 'flag': flag,
               'entered_by': req.user['id'], 'entered_at': db.now()}
@@ -686,6 +688,18 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
                   {'previous': previous, 'present': present, 'read_on': read_on, 'flag': flag})
     _sync_flag_alert(c, account, period, flag, usage)
     return reading_id
+
+
+def _lower_than_last_month(ctx, account_id, previous):
+    """Why a present reading below the previous one is refused, worded to follow the account number.
+
+    After a month billed by average the previous reading is an estimate, so a lower number on the meter is normal and
+    "Meter replaced" would be wrong advice."""
+    last = ctx['last'].get(account_id)
+    if last and last['flag'] == AVERAGE_FLAG and last['present'] == previous:
+        return (f"is lower than {previous}, where {statements.month_label(last['period'])} ended when it was billed by average. "
+                f'Type {previous} to bill 0 m³ this month, or correct the average of {statements.month_label(last["period"])} first.')
+    return f'is lower than last month ({previous}); if the meter was replaced use “Meter replaced”.'
 
 
 def _sync_flag_alert(c, account, period, flag, usage):
@@ -1312,6 +1326,8 @@ def bill_page(req):
         # Cancelling an issued bill is the administrator's, so only an administrator may average an issued one.
         can_average = bill['status'] == 'draft' or (bill['status'] == 'issued' and req.user['role'] == 'admin')
         suggestion = average_suggestion(c, bill) if can_average else ('', '')
+        can_redo = bill['status'] == 'cancelled' and req.user['role'] in EDIT_ROLES and not c.scalar(
+            "SELECT 1 FROM bills WHERE account_id = ? AND period = ? AND status <> 'cancelled'", (bill['account_id'], bill['period']))
     detail = json.loads(bill['detail'])
     is_draft = bill['status'] == 'draft'
     rows = [[line['label'], line['qty'] or '', ui.money(line['rate_cents']) if line['rate_cents'] is not None else 'flat',
@@ -1348,7 +1364,12 @@ def bill_page(req):
         extra = ' An administrator issues zero-use bills.' if detail['flag'] == ADMIN_ONLY_FLAG else ''
         parts.insert(1, ui.notice(f"This reading was flagged: {detail['flag']}. Check the meter reading before issuing.{extra}", 'warn'))
     if bill['status'] == 'cancelled':
-        parts.insert(1, ui.notice(f"This bill was cancelled: {bill['cancel_reason']}", 'warn'))
+        # The next two steps after cancelling a bill whose reading was typed wrong.
+        redo = ui.join([
+            ui.button_link(f"/accounts/{bill['account_id']}/readings", '1. Correct the reading', kind='secondary'),
+            ui.button_link('/cycle/bills?' + urlencode({'period': bill['period'], 'account': bill['account_id']}), '2. Make the bill again',
+                           kind='secondary')]) if can_redo else ''
+        parts.insert(1, ui.notice(f"This bill was cancelled: {bill['cancel_reason']}", 'warn', action=redo))
     if can_average:
         parts.append(_average_section(req, bill, detail, suggestion))
     if is_draft:
@@ -1358,7 +1379,8 @@ def bill_page(req):
             f"/cycle/bills/{bill['id']}/cancel", req.user['csrf'],
             ui.reason('Why is it being cancelled?', hint='Required. The charges are reversed on the account; the bill stays on record. '
                                                           'The activity log can make it a draft again.'),
-            'Cancel bill', danger=True, confirm='Cancel this issued bill and reverse its charges?')))
+            'Cancel bill', danger=True, confirm='Cancel this issued bill and reverse its charges?'),
+            lead='For a meter that was read but typed wrong: cancel the bill here, correct the reading, then make the bill again.'))
     return req.page('Bill', ui.join(parts), active='cycle')
 
 

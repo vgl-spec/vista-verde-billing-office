@@ -619,7 +619,7 @@ html.sheet-open { overflow: hidden; }
 .notice-success { border-left-color: var(--success); background: var(--success-soft); }
 .notice-warn { border-left-color: var(--warn); background: var(--warn-soft); }
 .notice-danger { border-left-color: var(--danger); background: var(--danger-soft); }
-.notice-action { display: block; margin-top: 0.5rem; }
+.notice-action { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
 
 .status { display: inline-flex; align-items: center; gap: 0.45rem; font-weight: 700; white-space: nowrap; }
 
