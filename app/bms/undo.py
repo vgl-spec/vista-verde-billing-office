@@ -375,6 +375,7 @@ _NOTHING = 'Nothing was changed by this, so there is nothing to undo.'
 _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
+    'reading.average': 'Correct the reading on the readings page, or bill the average again from the bill’s page.',
     'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
     'receipt.unspoil': 'Record the receipt as spoiled again (Payments > Spoiled receipts).',
     'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',

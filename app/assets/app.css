@@ -1084,6 +1084,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
    pushes every captioned table onto a new page. */
 .soa-cap { margin-top: 0.75rem; padding: 0.2rem 0; font-weight: 700; }
 .soa-cap + .soa-table { margin-top: 0; }
+.soa-average { margin-top: 0.25rem; font-size: 0.85rem; font-weight: 700; }
 .soa-table th { font-size: 0.85rem; color: var(--muted); }
 .soa-sub td { font-weight: 700; border-top: 1px solid var(--ink); }
 .soa-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 0.9rem; padding: 0.5rem 0; border-top: 2px solid var(--ink); border-bottom: 2px solid var(--ink); font-size: 1.15rem; }

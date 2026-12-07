@@ -317,9 +317,15 @@ def _statement_copy(model, settings, copy_label):
     note_texts = [f'{title} {text}' for title, text in shown_notes]
     note_rows = ''.join(f'<p><strong>{e(title)}</strong> {e(text)}</p>' for title, text in shown_notes)
 
+    average = detail.get('average')
+    average_text = average_note(average) if average else ''
+    average_line = f'<p class="soa-average">{e(average_text)}</p>' if average else ''
+    usage_label = f"{detail['usage']} m³ (average)" if average else f"{detail['usage']} m³"
+
     lines = (len(detail['lines']) + bool(loss) + bool(detail['dues_months']) + len(detail.get('other_lines', []))
              + max(1, len(model['prior_items'])) + len(model['payments']) + 2 * model['is_draft']
-             + sum(1 + len(text) // NOTE_CHARACTERS_PER_LINE for text in note_texts))
+             + sum(1 + len(text) // NOTE_CHARACTERS_PER_LINE for text in note_texts)
+             + (1 + len(average_text) // NOTE_CHARACTERS_PER_LINE if average else 0))
     size = next((css for most, css in SHEET_SIZES if lines <= most), SMALLEST_SHEET)
     return f"""<section class="soa soa-copy {size}" aria-label="{e(copy_label)}">
 <p class="soa-copy-label">{e(copy_label)}</p>
@@ -340,8 +346,9 @@ def _statement_copy(model, settings, copy_label):
 </section>
 <table class="soa-table soa-reading">
   <thead><tr><th class="num">Previous reading</th><th class="num">Present reading</th><th class="num">Consumption</th></tr></thead>
-  <tbody><tr><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(detail['usage'])} m³</td></tr></tbody>
+  <tbody><tr><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(usage_label)}</td></tr></tbody>
 </table>
+{average_line}
 <p class="soa-cap">Current charges</p>
 <table class="soa-table">
   <thead><tr><th>Water ({e(detail['category'])} rate)</th><th class="num">m³</th><th class="num">Rate per m³</th><th class="num">Amount</th></tr></thead>
@@ -388,6 +395,11 @@ def subsidy_note(loss, period):
             f"of {ui.money(loss['full_rate_cents'])} per m³ for {month_label(period)}.")
 
 
+def average_note(average):
+    """The line under the reading table when the meter was not read and the month is billed by average."""
+    return f"Average use, meter not read: {average['m3']} m³. {average['basis']}"
+
+
 def other_line_label(line):
     return f"{line['label']} – {line['memo']}" if line.get('memo') else line['label']
 
@@ -422,7 +434,8 @@ def render_docx(model, settings):
         'meter_service': f"Water, meter {detail.get('meter_no') or '—'}",
         'previous_reading': detail['previous'],
         'current_reading': detail['present'],
-        'usage_and_unit': f"{detail['usage']} m³",
+        'usage_and_unit': (f"{detail['usage']} m³ (average: {detail['average']['basis']})"
+                           if detail.get('average') else f"{detail['usage']} m³"),
         'previous_balance': ui.money(model['prior_cents']),
         'payments_and_credits': ui.money(sum(p['amount_cents'] for p in model['payments'])) + ' (already deducted)',
         'current_charges': ui.money(bill['total_cents']),

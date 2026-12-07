@@ -402,7 +402,12 @@ def method_note(payment):
     if words is None:
         return ''
     number = 'NO.' if payment['method'] == 'check' else 'REF. NO.'
-    parts = [f"{number} {payment['reference_no']}" if payment['reference_no'] else '', payment['bank'],
+    # One check can pay several receipts: say what the whole check was for, so the receipt is not read as a short check.
+    check_cents = payment.get('check_amount_cents') or 0
+    reference = f"{number} {payment['reference_no']}" if payment['reference_no'] else ''
+    if check_cents > payment.get('amount_cents', 0):
+        reference = f"{reference} (P{_figure(check_cents)})".strip()
+    parts = [reference, payment['bank'],
              f"ACCT. {payment['bank_account_no']}" if payment['bank_account_no'] else '',
              f"DATED {date.fromisoformat(payment['check_date']):%m-%d-%y}" if payment['check_date'] else '']
     details = ', '.join(part for part in parts if part)

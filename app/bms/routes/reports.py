@@ -165,7 +165,48 @@ def method_section(method, rows):
     cents = sum(r['amount_cents'] for r in rows)
     foot = ['Total', _payments(len(rows)), '', '', ui.money(cents), *([''] * len(names))]
     label = receipts.METHOD_LABELS[method]
-    return ui.section(f'{label}: {ui.money(cents)}', ui.table(headers, lines, numeric_cols=(4,), foot=foot, fixed_order=True))
+    section = ui.section(f'{label}: {ui.money(cents)}', ui.table(headers, lines, numeric_cols=(4,), foot=foot, fixed_order=True))
+    return ui.join([section, _checks_section(rows)]) if method == 'check' else section
+
+
+def group_checks(rows):
+    """One entry per check of a method's payment rows: a check can pay several receipts, and the bank deposit is per
+    check. Rows with no account or check number (old receipts, Excel receipts) cannot be told apart, so each is its own."""
+    grouped = {}
+    for row in rows:
+        key = payment_details.check_key(row['bank_account_no'], row['reference_no'])
+        grouped.setdefault(key if any(key) else ('', row['id']), []).append(row)
+    checks = []
+    for found in grouped.values():
+        recorded = sum(r['amount_cents'] for r in found)
+        # 0 = the amount of the check was never given (every check saved before 2026-12-07): it is what its receipts paid.
+        written = max(max(r['check_amount_cents'] for r in found), recorded)
+        checks.append({'check_no': next((r['reference_no'] for r in found if r['reference_no']), ''),
+                       'bank': next((r['bank'] for r in found if r['bank']), ''),
+                       'account_no': next((r['bank_account_no'] for r in found if r['bank_account_no']), ''),
+                       'amount_cents': written, 'recorded_cents': recorded, 'unrecorded_cents': written - recorded,
+                       'receipts': ', '.join(receipts.receipt_label(r) for r in found)})
+    return checks
+
+
+def _checks_section(rows):
+    """The checks as the bank sees them (office, 2026-12-07): the receipts table above lists receipts, and one check
+    that paid two receipts is one deposit. Seven columns at most, or 1366px cuts the table off."""
+    checks = group_checks(rows)
+    has_unrecorded = any(check['unrecorded_cents'] for check in checks)
+    headers = ['Check no.', 'Bank', 'Account no.', 'Amount of the check', 'Receipts it pays', 'Recorded',
+               *(['Not yet recorded'] if has_unrecorded else [])]
+    lines = [[check['check_no'], check['bank'], check['account_no'], ui.money(check['amount_cents']), check['receipts'],
+              ui.money(check['recorded_cents']),
+              *([ui.money(check['unrecorded_cents']) if check['unrecorded_cents'] else ''] if has_unrecorded else [])]
+             for check in checks]
+    total = sum(check['amount_cents'] for check in checks)
+    foot = ['Total', f"{len(checks):,} check{'' if len(checks) == 1 else 's'}", '', ui.money(total), '',
+            ui.money(sum(check['recorded_cents'] for check in checks)),
+            *([ui.money(sum(check['unrecorded_cents'] for check in checks))] if has_unrecorded else [])]
+    return ui.section(f'Checks to deposit: {ui.money(total)}',
+                      ui.table(headers, lines, numeric_cols=(3, 5, *((6,) if has_unrecorded else ())), foot=foot, fixed_order=True),
+                      lead='One line per check, however many receipts it paid. Deposit the amount of the check.')
 
 
 def _payments(count):

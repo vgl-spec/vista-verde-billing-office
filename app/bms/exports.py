@@ -206,7 +206,7 @@ def payments_by_method(c, start, end):
     flags = ', '.join(f"MAX(CASE WHEN {funds.FUND_SQL} = '{fund}' THEN 1 ELSE 0 END) AS {fund}" for fund in funds.FUNDS)
     rows = c.all(
         'SELECT p.id, p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.bank, p.bank_account_no, p.reference_no, '
-        "p.check_date, p.remarks, CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, "
+        "p.check_date, p.check_amount_cents, p.remarks, CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, "
         "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
         + ', '.join(f'COALESCE(s.{fund}, 0) AS {fund}' for fund in funds.FUNDS) +
         ' FROM payments p JOIN accounts a ON a.id = p.account_id '
@@ -230,13 +230,14 @@ def load_payment_methods(c, query):
     """Every posted payment of the range under its method, a total line per method and the total received."""
     start, end = date_range(query)
     headers = ['Method', 'Date paid', 'Receipt', 'Account no.', 'Name', 'For', 'Amount (PHP)', 'Bank', 'Account no. on the check',
-               'Check or reference no.', 'Date on the check', 'Remarks']
-    blank = [''] * 5
+               'Check or reference no.', 'Date on the check', 'Amount of the check (PHP)', 'Remarks']
+    blank = [''] * 6
     rows, count, total = [], 0, 0
     for method, found in payments_by_method(c, start, end):
         label = receipts.METHOD_LABELS[method]
         rows += [[label, r['paid_on'], receipts.receipt_label(r), r['account_no'], r['name'], paid_for_words(r), _pesos(r['amount_cents']),
-                  r['bank'], r['bank_account_no'], r['reference_no'], r['check_date'], r['remarks']] for r in found]
+                  r['bank'], r['bank_account_no'], r['reference_no'], r['check_date'],
+                  _pesos(r['check_amount_cents']) if r['check_amount_cents'] else '', r['remarks']] for r in found]
         cents = sum(r['amount_cents'] for r in found)
         rows.append([f'Total {label}', '', f'{len(found)} payments', '', '', '', _pesos(cents), *blank])
         count, total = count + len(found), total + cents

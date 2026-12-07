@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from .. import UserError, alerts, audit, billing, db, editing, ledger, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
+from ..importer.batches import PREVIOUS_ONLY_FLAG
 from ..money import format_reading, parse_reading, round_half_up
 from . import accounts as account_routes, home
 
@@ -58,6 +59,11 @@ MAX_CLASHES_SHOWN = 50   # rows that two people typed differently, shown on one 
 STATEMENT_NOTE_KEYS = ('show_penalty', 'show_disconnection', 'note')
 # A zero-use bill is still owed (monthly dues), but the office wants an administrator to accept it.
 ADMIN_ONLY_FLAG = 'zero use'
+# A reading whose meter was not read and whose usage the office billed as the average of earlier months.
+AVERAGE_FLAG = 'average'
+MAX_AVERAGE_M3 = Decimal(500)
+MAX_AVERAGE_BASIS = 200
+AVERAGE_MONTHS = 3
 SPIKE_HIGH, SPIKE_LOW = Decimal(2), Decimal('0.5')
 # (label shown on the bill, ledger kind it posts as)
 OTHER_KINDS = {
@@ -935,8 +941,10 @@ def system_loss_line(usage, bulk):
             'amount_cents': round_half_up(usage * bulk.charged_loss_rate * 100)}
 
 
-def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None):
-    """All money columns + detail for a draft. The server's numbers are the only numbers."""
+def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None, average=None):
+    """All money columns + detail for a draft. The server's numbers are the only numbers.
+
+    `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it."""
     calc = billing.calculate(reading['previous'], reading['present'], billing.plan_config(plan), account['category'])
     dues_rate = int(settings['dues_cents'])
     dues = dues_rate * dues_months
@@ -950,6 +958,8 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
         'dues_months': dues_months, 'dues_rate_cents': dues_rate, 'other_lines': other_lines,
         'system_loss': loss,
     }
+    if average:
+        detail['average'] = {'m3': average['m3'], 'basis': average['basis']}
     return {
         'reading_id': reading['id'], 'rate_plan_id': plan['id'], 'water_cents': calc.water_cents, 'dues_cents': dues,
         'other_cents': other, 'total_cents': calc.water_cents + dues + other, 'prior_balance_cents': prior_cents,
@@ -957,7 +967,18 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
     }
 
 
-def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=None):
+def carried_average(detail, reading):
+    """The average line of an earlier bill detail, kept only while the reading is still that average: a normal
+    correction of the reading (flag and numbers change) must make the line disappear."""
+    average = detail.get('average')
+    if not average or reading['flag'] != AVERAGE_FLAG:
+        return None
+    if Decimal(reading['present']) - Decimal(reading['previous']) != Decimal(average['m3']):
+        return None
+    return average
+
+
+def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=None, average=None):
     """Recalculate a draft from its reading (and optionally new dues/other lines). Draft-only."""
     bill = c.one("SELECT * FROM bills WHERE id = ? AND status = 'draft'", (bill_id,))
     if bill is None:
@@ -970,7 +991,7 @@ def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=N
         dues_months=detail['dues_months'] if dues_months is None else dues_months,
         other_lines=detail['other_lines'] if other_lines is None else other_lines,
         prior_cents=ledger.balance(c, bill['account_id']), meter_no=detail.get('meter_no', ''),
-        bulk=billing.period_bulk_rates(c, bill['period']))
+        bulk=billing.period_bulk_rates(c, bill['period']), average=average or carried_average(detail, reading))
     # bill_values rebuilds detail from scratch; the office's per-statement note choices must survive it.
     kept = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}
     if kept:
@@ -1265,7 +1286,8 @@ def issue_one(c, user, bill, today, settings):
         return False
     detail = json.loads(bill['detail'])
     post = dict(period=bill['period'], user=user, bill_id=bill['id'], posted_on=today)
-    ledger.post(c, bill['account_id'], 'water', bill['water_cents'], memo=f"{detail['usage']} m³", **post)
+    ledger.post(c, bill['account_id'], 'water', bill['water_cents'],
+                memo=f"{detail['usage']} m³" + (' (average)' if detail.get('average') else ''), **post)
     if bill['dues_cents']:
         ledger.post(c, bill['account_id'], 'dues', bill['dues_cents'], memo=f"{detail['dues_months']} month(s)", **post)
     for line in detail['other_lines']:
@@ -1287,6 +1309,9 @@ def bill_page(req):
         bill = load_bill(c, req.params['id'])
         live_prior = ledger.balance(c, bill['account_id']) if bill['status'] == 'draft' else bill['prior_balance_cents']
         settings = statements.office_settings(c)
+        # Cancelling an issued bill is the administrator's, so only an administrator may average an issued one.
+        can_average = bill['status'] == 'draft' or (bill['status'] == 'issued' and req.user['role'] == 'admin')
+        suggestion = average_suggestion(c, bill) if can_average else ('', '')
     detail = json.loads(bill['detail'])
     is_draft = bill['status'] == 'draft'
     rows = [[line['label'], line['qty'] or '', ui.money(line['rate_cents']) if line['rate_cents'] is not None else 'flat',
@@ -1317,11 +1342,15 @@ def bill_page(req):
                   ('Flag', detail.get('flag') or '—'), ('Due date', statements.long_date(bill['due_on']))]),
         ui.section('How the amount adds up', ui.table(['Item', 'm³', 'Rate', 'Amount'], rows, numeric_cols=(1, 2, 3))),
     ]
-    if detail.get('flag') and is_draft:
+    if detail.get('average'):
+        parts.insert(1, ui.notice(f"Billed as an average of {detail['average']['m3']} m³ (meter not read): {detail['average']['basis']}", 'info'))
+    elif detail.get('flag') and is_draft:
         extra = ' An administrator issues zero-use bills.' if detail['flag'] == ADMIN_ONLY_FLAG else ''
         parts.insert(1, ui.notice(f"This reading was flagged: {detail['flag']}. Check the meter reading before issuing.{extra}", 'warn'))
     if bill['status'] == 'cancelled':
         parts.insert(1, ui.notice(f"This bill was cancelled: {bill['cancel_reason']}", 'warn'))
+    if can_average:
+        parts.append(_average_section(req, bill, detail, suggestion))
     if is_draft:
         parts.append(_draft_tools(req, bill, detail, settings))
     elif bill['status'] == 'issued' and req.user['role'] == 'admin':
@@ -1331,6 +1360,49 @@ def bill_page(req):
                                                           'The activity log can make it a draft again.'),
             'Cancel bill', danger=True, confirm='Cancel this issued bill and reverse its charges?')))
     return req.page('Bill', ui.join(parts), active='cycle')
+
+
+def average_suggestion(c, bill):
+    """(m3, basis) worked out from the homeowner's own last readings before this bill's month; ('', '') when there are none.
+
+    The office's Excel may have averaged more months, so the form says the typed number is what counts."""
+    rows = c.all(
+        f'SELECT r.period, r.previous, r.present FROM readings r WHERE r.account_id = ? AND r.period < ? AND {READ} '
+        'AND r.flag NOT IN (?, ?) ORDER BY r.period DESC LIMIT ?',
+        (bill['account_id'], bill['period'], AVERAGE_FLAG, PREVIOUS_ONLY_FLAG, AVERAGE_MONTHS))
+    used = [(r['period'], Decimal(r['present']) - Decimal(r['previous'])) for r in reversed(rows)]
+    used = [(period, m3) for period, m3 in used if m3 >= 0]
+    if not used:
+        return '', ''
+    total = sum(m3 for _, m3 in used)
+    mean = total / len(used)
+    billed = round_half_up(mean)
+
+    def plain(value):
+        return f'{value.normalize():f}'
+    months = ', '.join(f'{statements.day_in(period, 1).strftime("%b").upper()} {plain(m3)}' for period, m3 in used)
+    shown = f'{plain(mean)}' if mean == billed else f'{plain(mean)}, rounded {billed}'
+    return str(billed), f'{months}: {plain(total)} / {len(used)} = {shown}'
+
+
+def _average_section(req, bill, detail, suggestion):
+    """Form that bills a meter that was not read as an average of earlier months."""
+    average = detail.get('average')
+    m3, basis = (average['m3'], average['basis']) if average else suggestion
+    body = ui.join([
+        ui.field('Average m³ to bill', 'average_m3', value=m3, attrs='inputmode="decimal"',
+                 hint='The office’s Excel may have used more months; type the number the office billed.'),
+        ui.field('How it was worked out', 'average_basis', value=basis, attrs=f'maxlength="{MAX_AVERAGE_BASIS}" autocomplete="off"',
+                 hint='Printed on the statement, for example “SEP 18, OCT 13: 31 / 2 = 15.5, rounded 16”.'),
+        ui.reason('Why is the average billed?')])
+    issued = bill['status'] == 'issued'
+    lead = ('The meter was not read, so the usage is billed as an average of earlier months. The reading of this month is set to the '
+            'previous reading plus the average, so next month starts from it.')
+    if issued:
+        lead += ' The issued statement is cancelled and a new one with a new number is issued.'
+    return ui.section('Bill by average (meter not read)', ui.form(
+        f"/cycle/bills/{bill['id']}/average", req.user['csrf'], body, 'Bill this average',
+        confirm='Cancel the issued statement and issue a new one with this average?' if issued else ''), lead=lead)
 
 
 def _draft_tools(req, bill, detail, settings):
@@ -1485,7 +1557,7 @@ def discard_one(c, user, bill, reason, *, reverts_id=None):
     return True
 
 
-def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None):
+def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None, average=None):
     """A cancelled or discarded bill stays cancelled on record; this makes the same bill again as a new draft, with the
     same dues months, other charges and statement notes. Returns the new draft's id."""
     old = load_bill(c, cancelled_id)
@@ -1504,7 +1576,8 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None):
         raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
     values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
                          other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
-                         meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']))
+                         meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']),
+                         average=average or carried_average(detail, reading))
     notes = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}
     values['detail'] = json.dumps({**json.loads(values['detail']), **notes}, sort_keys=True)
     bill_id = db.new_id()

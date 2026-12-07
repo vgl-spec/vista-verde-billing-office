@@ -51,6 +51,9 @@ class Receipt:
     payer_name: str = ''
     is_drawer_settled: bool = False   # the day's drawer was asked about, or the money was counted in Excel already
     details: payment_details.Details = payment_details.NONE   # bank, check or reference number, remarks
+    # The payment id of the receipt this one is saved together with by the same press, when both are paid by one check and
+    # no amount of the check was typed: `join_check` then gives both the check's amount (their sum).
+    shares_check_with: str = ''
 
 
 def statement_period(c):
@@ -729,10 +732,73 @@ def _insert_payment(c, user, account, amount_cents, receipt):
         raise UserError('The date paid cannot be in the future.')
     if receipt.method == 'cash' and not receipt.is_drawer_settled:
         cash_drawer.check_cash_payment(c, receipt.paid_on)
+    details = receipt.details.as_row()
+    if receipt.method == 'check' and receipt.details.reference_no:   # a check from an Excel receipt has no details
+        details['check_amount_cents'] = (amount_cents if receipt.shares_check_with
+                                         else check_room(c, receipt.details, amount_cents))
     return c.insert('payments', {
         'account_id': account['id'], 'receipt_type': receipt.type, 'receipt_no': receipt.number, 'amount_cents': amount_cents,
         'paid_on': receipt.paid_on, 'method': receipt.method, 'status': 'posted', 'payer_name': receipt.payer_name,
-        **receipt.details.as_row(), 'created_by': user['id'], 'created_at': db.now()})
+        **details, 'created_by': user['id'], 'created_at': db.now()})
+
+
+def check_room(c, details, amount_cents, *, exclude=()):
+    """The amount of the check to store for a payment of `amount_cents` made with it, or UserError.
+
+    One check may pay several receipts (water and dues, 2026-12-07), so what the check is worth must agree on every
+    payment it pays and the receipts together must not take more than the check. An amount not typed is the payment's own.
+    Old checks with no amount of the check count what their payment took."""
+    face = details.check_amount_cents or amount_cents
+    if face < amount_cents:
+        raise UserError(f'The check is {format_pesos(face)} but this receipt is {format_pesos(amount_cents)}.')
+    others = [p for p in same_check_payments(c, details.bank_account_no, details.reference_no) if p['id'] not in exclude]
+    number = details.reference_no
+    for other in others:
+        if other['check_amount_cents'] and other['check_amount_cents'] != face:
+            raise UserError(f"Check no. {number} was recorded on {receipts.receipt_label(other)} as a "
+                            f"{format_pesos(other['check_amount_cents'])} check. Type the same amount of the check.")
+    recorded = sum(p['amount_cents'] for p in others)
+    if recorded + amount_cents > face:
+        where = ' and '.join(receipts.receipt_label(p) for p in others)
+        raise UserError(f'Check no. {number} is {format_pesos(face)}. {format_pesos(recorded)} is already recorded on {where}, '
+                        f'so at most {format_pesos(max(face - recorded, 0))} is left for this receipt.')
+    return face
+
+
+def same_check_payments(c, bank_account_no, reference_no):
+    """Posted payments made with the same check (same account number and check number, ignoring spaces, dashes and case).
+    The SQL narrows by the check number on the partial index of posted checks; Python decides what "the same" means."""
+    key = payment_details.check_key(bank_account_no, reference_no)
+    if not key[1]:
+        return []
+    squeezed = ''.join(ch for ch in str(reference_no).upper() if ch not in ' -./_')
+    candidates = c.all(
+        'SELECT id, receipt_type, receipt_no, amount_cents, check_amount_cents, bank_account_no, reference_no FROM payments '
+        "WHERE method = 'check' AND status = 'posted' AND "
+        "UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(reference_no, ' ', ''), '-', ''), '.', ''), '/', ''), '_', '')) = ? "
+        'ORDER BY created_at, id', (squeezed,))
+    return [p for p in candidates if payment_details.check_key(p['bank_account_no'], p['reference_no']) == key]
+
+
+def check_status(c, payment):
+    """(amount of the check, the other payments made with it, what is not recorded yet) for a posted check payment, or
+    None. The amount is 0 for checks saved before it was asked."""
+    if payment['method'] != 'check' or payment['status'] != 'posted' or not payment['reference_no']:
+        return None
+    group = same_check_payments(c, payment['bank_account_no'], payment['reference_no'])
+    face = max([p['check_amount_cents'] for p in group], default=0)
+    others = [p for p in group if p['id'] != payment['id']]
+    unrecorded = max(face - sum(p['amount_cents'] for p in group), 0)
+    return face, others, unrecorded
+
+
+def join_check(c, payment_ids, details):
+    """Two receipts saved by one press with one check and no amount of the check typed: the check pays both, so its
+    amount is their sum on each."""
+    rows = [c.one('SELECT id, amount_cents FROM payments WHERE id = ?', (payment_id,)) for payment_id in payment_ids]
+    face = check_room(c, details, sum(row['amount_cents'] for row in rows), exclude=set(payment_ids))
+    for payment_id in payment_ids:
+        c.update('payments', payment_id, {'check_amount_cents': face})
 
 
 def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label, *, period=None):

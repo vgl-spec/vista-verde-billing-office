@@ -2,11 +2,12 @@
 import json
 import math
 from datetime import date
+from decimal import Decimal
 from urllib.parse import urlencode
 
 from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, payment_details, receipts, spoiled, statements, ui
-from ..http import DATE_PATTERN, NotFound, Redirect, Response, ShowPage, route
-from ..money import format_pesos, parse_pesos
+from ..http import DATE_PATTERN, HttpError, NotFound, Redirect, Response, ShowPage, route
+from ..money import format_pesos, format_reading, parse_pesos, parse_reading
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
 from .accounts import LISTED, load_phases, office_notes, phase_field, search_clause
 from . import cycle, drawer
@@ -143,7 +144,8 @@ def _account_card(req, c, account, tab):
         fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid), _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
-    fields += [_paid_fields(), _total_line() if tab == 'bill' else '']
+    prefill = _check_prefill(req)
+    fields += [_check_left_notice(c, prefill), _paid_fields(prefill), _total_line() if tab == 'bill' else '']
     open_charges = [ch for ch in aging.open_charges if ch.purpose == tab]
     open_rows = [[ledger.WATER_PARTS[ledger.water_part(ch, current)] if tab == 'bill' else PAY_PURPOSES[tab],
                   statements.describe_open_charge(ch), ui.money(ch.open_cents)] for ch in open_charges]
@@ -261,27 +263,81 @@ def _total_line():
     return ui.raw('<p class="pay-total">Total to receive: <output data-sum-total>—</output></p>')
 
 
-def _paid_fields():
+def _paid_fields(prefill=None):
+    """`prefill` is the check the cashier is recording the rest of (`_check_prefill`); empty for a new payment."""
+    prefill = prefill or {}
     return ui.join([ui.field('Date paid', 'paid_on', type='date', value=db.today()),
-                    ui.select('How was it paid?', 'method', list(OFFERED_METHODS.items()), value='cash'),
-                    _method_detail_fields(), ui.remarks()])
+                    ui.select('How was it paid?', 'method', list(OFFERED_METHODS.items()), value=prefill.get('method', 'cash')),
+                    _method_detail_fields(prefill), ui.remarks()])
 
 
-def _method_detail_fields():
+def _method_detail_fields(prefill):
     """Shown only for the methods that need them (app.js `data-if="method=..."`); the server checks them again."""
     text = f'maxlength="{payment_details.MAX_TEXT}" autocomplete="off"'
     return ui.join([
         ui.raw('<div data-if="method=check,bank">'),
-        ui.field('Bank', 'bank', hint='The bank of the check, or the bank the money was sent to.', attrs=text + ' placeholder="e.g. BDO, BPI"'),
+        ui.field('Bank', 'bank', value=prefill.get('bank', ''), hint='The bank of the check, or the bank the money was sent to.',
+                 attrs=text + ' placeholder="e.g. BDO, BPI"'),
         ui.raw('</div><div data-if="method=check">'),
-        ui.field('Account number on the check', 'bank_account_no', attrs=text),
+        ui.field('Account number on the check', 'bank_account_no', value=prefill.get('bank_account_no', ''), attrs=text),
         ui.raw('</div><div data-if="method=check,bank,gcash">'),
-        ui.field('Check number or reference number', 'reference_no', attrs=text,
+        ui.field('Check number or reference number', 'reference_no', value=prefill.get('reference_no', ''), attrs=text,
                  hint='Check: the number printed on the check. GCash or bank transfer: the reference number of the transfer.'),
         ui.raw('</div><div data-if="method=check">'),
-        ui.field('Date on the check', 'check_date', type='date', required=False,
+        ui.field('Date on the check', 'check_date', type='date', required=False, value=prefill.get('check_date', ''),
                  hint='Only when it is not the date paid, for example a post-dated check.'),
+        ui.field('Amount of the check', 'check_amount', required=False, value=prefill.get('check_amount', ''),
+                 attrs='inputmode="decimal" autocomplete="off"',
+                 hint='Leave empty when the check pays only this receipt. Type the whole check when it also pays another receipt '
+                      '(for example water and dues).'),
         ui.raw('</div>')])
+
+
+CHECK_PREFILL_FIELDS = ('bank', 'bank_account_no', 'reference_no', 'check_date', 'check_amount')
+
+
+def _check_prefill(req):
+    """The check of "Record the rest of this check", read from the query (method=check plus CHECK_PREFILL_FIELDS). Only
+    fills the boxes: every value is shown in the form, and the save checks it all again. Anything that does not read
+    as a value of its box is left out."""
+    if req.query.get('method') != 'check':
+        return {}
+    prefill = {'method': 'check'}
+    for name in CHECK_PREFILL_FIELDS:
+        value = ' '.join(req.query.get(name, '').split())
+        if not value:
+            continue
+        if name == 'check_date' and not (DATE_PATTERN.fullmatch(value) and _is_real_date(value)):
+            continue
+        if name == 'check_amount':
+            try:
+                cents = parse_pesos(value)
+            except UserError:
+                continue
+            value = f'{cents // 100}.{cents % 100:02d}'
+        if len(value) <= payment_details.MAX_TEXT:
+            prefill[name] = value
+    return prefill
+
+
+def _is_real_date(text):
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_left_notice(c, prefill):
+    """Above the form of "Record the rest of this check": how much of the check is still to record."""
+    if not prefill.get('reference_no') or not prefill.get('check_amount'):
+        return ''
+    recorded = sum(p['amount_cents'] for p in cashier.same_check_payments(c, prefill.get('bank_account_no', ''), prefill['reference_no']))
+    left = parse_pesos(prefill['check_amount']) - recorded
+    if left <= 0:
+        return ui.notice(f"Check no. {prefill['reference_no']} is fully recorded.", 'warn')
+    return ui.notice(f"Check no. {prefill['reference_no']}: {format_pesos(left)} of {format_pesos(parse_pesos(prefill['check_amount']))} "
+                     'is still to record. The check details are filled in.')
 
 
 def _typed_payment_details(req, method):
@@ -289,7 +345,21 @@ def _typed_payment_details(req, method):
     check_date = req.date('check_date', 'Date on the check') if method == 'check' and typed_day else ''
     return payment_details.clean(method, bank=req.form.get('bank', ''), bank_account_no=req.form.get('bank_account_no', ''),
                                  reference_no=req.form.get('reference_no', ''), check_date=check_date,
-                                 remarks=req.form.get('reason', ''))
+                                 remarks=req.form.get('reason', ''), check_amount_cents=_typed_check_amount(req, method))
+
+
+def _typed_check_amount(req, method):
+    """The amount written on the check, 0 when not typed (the payment's own amount is then used on save)."""
+    typed = req.form.get('check_amount', '').strip()
+    if method != 'check' or not typed:
+        return 0
+    try:
+        cents = parse_pesos(typed)
+    except UserError as problem:
+        raise UserError(f'Amount of the check: {problem}') from None
+    if cents <= 0:
+        raise UserError('Amount of the check: type an amount above zero, or leave the box empty.')
+    return cents
 
 
 def _last_used(c, receipt_type, purpose):
@@ -410,8 +480,40 @@ def _ask(req, question):
 
 def method_detail_facts(payment):
     """(label, value) of the bank, check or reference number and remarks the payment has."""
-    return [(payment_details.label(payment['method'], name), statements.long_date(payment[name]) if name == 'check_date' else payment[name])
-            for name in payment_details.COLUMNS if payment[name]]
+    def shown(name):
+        if name == 'check_date':
+            return statements.long_date(payment[name])
+        return ui.money(payment[name]) if name == 'check_amount_cents' else payment[name]
+    return [(payment_details.label(payment['method'], name), shown(name)) for name in payment_details.COLUMNS if payment[name]]
+
+
+def check_facts(c, payment):
+    """Facts about the other receipts the same check paid, and what of it is not recorded yet (checks only)."""
+    status = cashier.check_status(c, payment)
+    if status is None:
+        return []
+    _, others, unrecorded = status
+    facts = []
+    if others:
+        links = '; '.join(f'<a href="/payments/{ui.esc(p["id"])}">{ui.esc(receipts.receipt_label(p))}</a>, {ui.esc(str(ui.money(p["amount_cents"])))}'
+                          for p in others)
+        facts.append(('Also paid by this check', ui.raw(links)))
+    if unrecorded:
+        facts.append(('Not yet recorded from this check', ui.money(unrecorded)))
+    return facts
+
+
+def record_rest_link(c, payment):
+    """The button that opens the cashier for the same homeowner with this check filled in, or None when all of the check is
+    recorded (or it is not a check)."""
+    status = cashier.check_status(c, payment)
+    if status is None or not status[2] or payment['is_hidden']:
+        return None
+    query = {'account': payment['account_id'], 'method': 'check', 'bank': payment['bank'], 'bank_account_no': payment['bank_account_no'],
+             'reference_no': payment['reference_no'], 'check_date': payment['check_date'],
+             'check_amount': f'{status[0] // 100}.{status[0] % 100:02d}'}
+    return ui.button_link('/payments/cashier?' + urlencode({k: v for k, v in query.items() if v}),
+                          f'Record the rest of this check ({format_pesos(status[2])})')
 
 
 def hidden(name, value):
@@ -482,7 +584,12 @@ def _record_payment(req, c):
     target = f'/payments/{payment_id}/done'
     message = f"Payment of {ui.money(saved)} saved for {payer_name or account['name']}."
     if with_dues:
-        dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled, details), confirmed)
+        # One press, one check: with no amount of the check typed, the check is what both receipts took together.
+        shares = payment_id if method == 'check' and details.reference_no and not details.check_amount_cents else ''
+        dues_id = _record_dues(req, c, account, cashier.Receipt(HANDWRITTEN, dues_number, paid_on, method, '', receipt.is_drawer_settled, details,
+                                                                shares_check_with=shares), confirmed)
+        if shares:
+            cashier.join_check(c, [payment_id, dues_id], details)
         _leave_notes(req, c, dues_id, confirmed & {'dues_twin', 'dues_number'})
         dues_cents = c.scalar('SELECT amount_cents FROM payments WHERE id = ?', (dues_id,))
         target += f'?with={dues_id}'
@@ -618,10 +725,14 @@ def payment_done(req):
             raise NotFound('That payment was not found.')
         # The other receipts saved with it: the handwritten dues receipt of a water payment, or the dues of later years.
         others = [receipts.load_receipt(c, other_id) for other_id in req.query.get('with', '').split(',')[:MAX_TOGETHER] if other_id]
-    payment = model['payment']
-    if any(other is None or other['payment']['account_id'] != payment['account_id'] for other in others):
-        raise NotFound('That payment was not found.')
+        payment = model['payment']
+        if any(other is None or other['payment']['account_id'] != payment['account_id'] for other in others):
+            raise NotFound('That payment was not found.')
+        rest = record_rest_link(c, [model, *others][-1]['payment'])
+        also = check_facts(c, payment)
     actions = [ui.button_link('/payments/cashier', 'Next payer')]
+    if rest:
+        actions.insert(0, rest)
     for saved in [model, *others]:
         if saved['payment']['receipt_type'] in receipts.PRINTABLE_TYPES:
             words = 'Print on the receipt' + (f" {receipts.receipt_label(saved['payment'])}" if others else '')
@@ -634,7 +745,7 @@ def payment_done(req):
     facts = [('Received from', payment['name'] if payment['is_hidden'] else f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[receipt_type]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])), ('Paid by', METHODS[payment['method']]),
-             *method_detail_facts(payment), ('For', model['paid_for']), ('Still owed for this', ui.money(model['still_owed_cents'])),
+             *method_detail_facts(payment), *also, ('For', model['paid_for']), ('Still owed for this', ui.money(model['still_owed_cents'])),
              ('Whole account balance now', ui.money(model['balance_after_cents']))]
     body = ui.join([
         ui.heading('Payment saved', actions=ui.join(actions), crumbs=[CASHIER_CRUMB, 'Payment saved']),
@@ -809,6 +920,7 @@ def _payment_body(req, months_refused=None):
     the POST's transaction is never shown."""
     with db.connect() as c:
         payment = load_payment(c, req.params['id'])
+        check_lines = check_facts(c, payment)
         dues_months = cashier.dues_months_of(c, payment) if payment['status'] == 'posted' and req.user['role'] == 'admin' else []
         offered = cashier.dues_periods_offered(c) if dues_months else []
         typed_months = None
@@ -825,7 +937,7 @@ def _payment_body(req, months_refused=None):
              else ('Homeowner', f"{payment['name']} (account {payment['account_no']})"), ('Amount', ui.money(payment['amount_cents'])),
              ('Receipt', f"{receipts.RECEIPT_TYPES[payment['receipt_type']]} no. {payment['receipt_no']}"),
              ('Date paid', statements.long_date(payment['paid_on'])),
-             ('Method', METHODS[payment['method']]), *method_detail_facts(payment), ('Status', status)]
+             ('Method', METHODS[payment['method']]), *method_detail_facts(payment), *check_lines, ('Status', status)]
     if payment['status'] == 'voided':
         facts += [('Void reason', payment['void_reason']), ('Voided on', db.office_day(payment['voided_at']))]
     label = receipts.receipt_label(payment)
@@ -1034,6 +1146,71 @@ def cancel_issued(c, user, bill, reason, *, reverts_id=None):
     audit.log(c, user, 'bill.cancel', 'bill', bill['id'], {'status': 'issued'},
               {'status': 'cancelled', 'total_cents': bill['total_cents'], 'reason': reason}, reason=reason, reverts_id=reverts_id)
     return True
+
+
+def _average_m3(text):
+    """The typed average, fail closed: a plain number above 0 and at most MAX_AVERAGE_M3."""
+    try:
+        value = parse_reading(text)
+    except UserError:
+        raise UserError('Average m³ must be a number such as 15 or 15.5.') from None
+    if not 0 < value <= cycle.MAX_AVERAGE_M3:
+        raise UserError(f'Average m³ must be more than 0 and at most {cycle.MAX_AVERAGE_M3:f}.')
+    return value
+
+
+@route('POST', '/cycle/bills/{id}/average', roles=cycle.EDIT_ROLES, reason=True)
+def bill_by_average(req, c):
+    """Bill a meter that was not read as the average of earlier months.
+
+    The month's reading becomes previous + average (flag 'average'), so next month starts from it. A draft is worked out
+    again; an issued bill (administrator only) is cancelled and its replacement is issued in the same transaction."""
+    bill = cycle.load_bill(c, req.params['id'])
+    if bill['status'] == 'cancelled':
+        raise UserError('This bill was cancelled, so it cannot be changed. Open the homeowner’s bills again.')
+    if bill['status'] == 'issued' and req.user['role'] != 'admin':
+        raise HttpError(403, 'Only an administrator can change an issued bill.')
+    m3 = _average_m3(req.form.get('average_m3', ''))
+    basis = req.text('average_basis', 'How it was worked out', limit=cycle.MAX_AVERAGE_BASIS)
+    reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
+    later = c.scalar(f'SELECT MIN(r.period) FROM readings r WHERE r.account_id = ? AND r.period > ? AND {billing.READ}',
+                     (bill['account_id'], bill['period']))
+    if later:
+        raise UserError(f'Correct the months in order: the {statements.month_label(later)} reading is already typed.')
+    reading = c.one(f'SELECT r.* FROM readings r WHERE r.account_id = ? AND r.period = ? AND {billing.READ}',
+                    (bill['account_id'], bill['period']))
+    if reading is None:
+        raise UserError('The reading of this bill was taken back. Enter the reading again first.')
+    average = {'m3': format_reading(m3), 'basis': basis}
+    present = format_reading(Decimal(reading['previous']) + m3)
+    target = f"/cycle/bills/{bill['id']}"
+    if reading['flag'] == cycle.AVERAGE_FLAG and reading['present'] == present and json.loads(bill['detail']).get('average') == average:
+        return Redirect(target, ('info', 'This bill is already billed by that average.'))
+    settings, today = statements.office_settings(c), db.today()
+    if bill['status'] == 'issued' and not cancel_issued(c, req.user, bill, f'Billed by average ({average["m3"]} m³): {reason}'):
+        raise UserError('This bill was already changed by someone else. Open it again to see what it is now.')
+    changes = {'present': present, 'flag': cycle.AVERAGE_FLAG, 'entered_by': req.user['id'], 'entered_at': db.now()}
+    if not c.update('readings', reading['id'], changes, expected_version=reading['version']):
+        raise UserError('The reading was changed on another computer at the same moment. Reload the page and check it.')
+    audit.log(c, req.user, 'reading.average', 'reading', reading['id'],
+              {k: reading[k] for k in ('present', 'flag')}, {'present': present, 'flag': cycle.AVERAGE_FLAG, **average})
+    account = c.one('SELECT id, name, account_no FROM accounts WHERE id = ?', (bill['account_id'],))
+    cycle._sync_flag_alert(c, account, bill['period'], cycle.AVERAGE_FLAG, m3)
+    if bill['status'] == 'draft':
+        cycle.refresh_draft(c, bill['id'], cycle.plan_for(c, bill['period']), settings, average=average)
+        new_bill = cycle.load_bill(c, bill['id'])
+        owed = ledger.balance(c, bill['account_id']) + new_bill['total_cents']
+        message = f"Billed as an average of {average['m3']} m³. Total amount due {ui.money(owed)}."
+    else:
+        new_id = cycle.remake_draft(c, req.user, bill['id'], reason, average=average)
+        if not cycle.issue_one(c, req.user, cycle.load_bill(c, new_id), today, settings):
+            raise UserError('The new statement could not be issued. Nothing was changed.')
+        new_bill = cycle.load_bill(c, new_id)
+        owed = new_bill['prior_balance_cents'] + new_bill['total_cents']
+        message = (f"Statement {bill['statement_no']} was cancelled. Statement {new_bill['statement_no']} bills an average of "
+                   f"{average['m3']} m³. Total amount due {ui.money(owed)}.")
+    cycle.sync_drafts_alert(c, bill['period'])
+    return Redirect(f"/cycle/bills/{new_bill['id']}", ('success', message))
 
 
 # --- finding the homeowner of a payment ----------------------------------------------------------------
