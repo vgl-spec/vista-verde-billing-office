@@ -26,7 +26,7 @@ DAYS_CRUMB = ('Drawer days', DAYS)
 MAX_NOTE = 300
 DAYS_PAGE_SIZE = 50
 RECENT_DAYS = 7
-REMOVED_FIELD = 'removed'
+LEFT_FIELD = 'left'   # cash that stays in the drawer after closing; the rest goes to the bank
 COUNT_FORM = 'data-cash-count'   # app.js setupCashCount totals these forms as the cashier types
 
 
@@ -108,8 +108,8 @@ def _start_card(today, previous_drawer, previous_closing):
         when = _day_text(previous_drawer['business_date'])
         left = previous_closing['closing_cents'] - previous_closing['removed_cents']
         figures = [(f'Ending on {when}', str(ui.money(previous_closing['closing_cents'])), '', 'closing'),
-                   ('Taken out for the bank', str(ui.money(previous_closing['removed_cents']))),
-                   ('Should be in the drawer now', str(ui.money(left)), 'Becomes today’s opening', 'opening')]
+                   ('To the bank', str(ui.money(previous_closing['removed_cents']))),
+                   ('Left in the drawer', str(ui.money(left)), 'Today’s opening is typed on the next page', 'opening')]
     return ui.well(ui.join([
         ui.raw('<p class="muted">Step 1 of 3: check today’s date</p>'),
         ui.raw(f'<p class="drawer-date">{ui.esc(_day_text(today))}</p>'),
@@ -158,14 +158,12 @@ def open_form(req):
         _, previous_closing = cash_drawer.last_closed_before(c, today)
     if any(name in req.query for name in _count_fields()):
         values = {name: req.query.get(name, '') for name in _count_fields()}   # "Count again" from the review page
-    elif previous_closing and not previous_closing['removed_cents']:
-        # Nothing was taken out, so yesterday's notes and coins are still in the drawer: show them to be checked.
-        values = cash_drawer.count_form_values(cash_drawer.load_counts(previous_closing['closing_counts']))
     else:
-        values = {}
+        values = {}   # typed fresh every day, never copied from the last closing: the office deposits that money
     expected = (previous_closing['closing_cents'] - previous_closing['removed_cents']) if previous_closing else None
-    lead = ('Count every note and coin in the drawer now. ' +
-            (f'Yesterday left {ui.money(expected)} in the drawer.' if expected is not None else 'This is the first day.'))
+    lead = ('Type the notes and coins in the drawer for today. Do not count cash that goes to the bank. If the drawer is empty, '
+            'leave every box empty. ' +
+            (f'The last closing left {ui.money(expected)} in the drawer.' if expected is not None else 'This is the first day.'))
     form = ui.form(f'{HOME}/open', req.user['csrf'], ui.join([
         _hidden({'business_date': today}),
         count_grid(values),
@@ -222,7 +220,7 @@ def _open_review(req, day, counts, opening, expected, previous_drawer, note, *, 
         parts.append(ui.notice('The count is not what was left in the drawer. Write what happened in the note, then confirm.',
                                'danger'))
     needs_note = expected is not None and opening != expected
-    hint = ('Required: the count differs from what was left in the drawer. Say why (for example: change fund added).'
+    hint = ('Required: the count differs from what was left in the drawer. Say why (for example: deposited to the bank, or change fund added).'
             if needs_note else 'Optional.')
     form = ui.form(f'{HOME}/open', req.user['csrf'], ui.join([
         _hidden({'business_date': day, 'confirmed': 'yes', **cash_drawer.count_form_values(counts)}),
@@ -241,7 +239,7 @@ def close_form(req):
         drawer = _drawer_or_404(c, req.params['id'])
     if drawer['status'] == 'closed':
         return Response.redirect(f"{HOME}/{drawer['id']}")
-    values = {name: req.query.get(name, '') for name in _count_fields() + [REMOVED_FIELD] + _non_cash_fields()}
+    values = {name: req.query.get(name, '') for name in _count_fields() + [LEFT_FIELD] + _non_cash_fields()}
     return req.page('Ending cash', _close_form_body(req, drawer, values), active='payments', live=False)
 
 
@@ -250,8 +248,8 @@ def _close_form_body(req, drawer, values, problem=''):
     # Blind count: the expected amount is shown only after counting, so the ending is what is really in the drawer.
     form = ui.form(f"{HOME}/{drawer['id']}/close", req.user['csrf'], ui.join([
         count_grid(values),
-        ui.field('Cash taken out after counting', REMOVED_FIELD, value=values[REMOVED_FIELD], required=False,
-                 hint='For the bank or the treasurer. Leave empty if everything stays in the drawer for tomorrow.',
+        ui.field('Cash that stays in the drawer for tomorrow', LEFT_FIELD, value=values[LEFT_FIELD], required=False,
+                 hint='Leave empty when all of it goes to the bank. Type an amount only for change that stays in the drawer.',
                  attrs='inputmode="decimal" autocomplete="off"'),
         non_cash_grid(values),
     ]), 'Check the total', secondary=ui.button_link(HOME, 'Cancel', kind='secondary'), attrs=COUNT_FORM)
@@ -277,7 +275,7 @@ def close_day(req, c):
         counts, removed, non_cash = _typed_closing(req)
     except UserError as error:
         # Never a dead end: the count page comes back with the problem and every box as typed (rolled back, key unused).
-        typed = {name: req.form.get(name, '') for name in _count_fields() + [REMOVED_FIELD] + _non_cash_fields()}
+        typed = {name: req.form.get(name, '') for name in _count_fields() + [LEFT_FIELD] + _non_cash_fields()}
         raise ShowPage('Ending cash', _close_form_body(req, drawer, typed, str(error)), active='payments', status=400) from None
     closing = cash_drawer.count_total(counts)
     collected, other = cash_drawer.day_collections(c, drawer['business_date'])
@@ -310,17 +308,17 @@ def close_day(req, c):
 
 
 def _typed_closing(req):
-    """(counts, cash taken out, checks and transfers) from the closing form; UserError names the box that is wrong."""
+    """(counts, cash that goes to the bank, checks and transfers) from the closing form; UserError names the box that is wrong."""
     counts = cash_drawer.parse_counts(req.form)
     closing = cash_drawer.count_total(counts)
-    removed_text = req.form.get(REMOVED_FIELD, '').strip()
+    left_text = req.form.get(LEFT_FIELD, '').strip()
     try:
-        removed = parse_pesos(removed_text) if removed_text else 0
+        left = parse_pesos(left_text) if left_text else 0
     except UserError as error:
-        raise UserError(f'Cash taken out after counting: {error}') from None
-    if removed > closing:
-        raise UserError(f'Cash taken out ({ui.money(removed)}) cannot be more than the ending count ({ui.money(closing)}).')
-    return counts, removed, cash_drawer.parse_non_cash(req.form)
+        raise UserError(f'Cash that stays in the drawer: {error}') from None
+    if left > closing:
+        raise UserError(f'Cash that stays in the drawer ({ui.money(left)}) cannot be more than the ending count ({ui.money(closing)}).')
+    return counts, closing - left, cash_drawer.parse_non_cash(req.form)
 
 
 def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, non_cash, *, missing_note):
@@ -334,19 +332,19 @@ def _close_review(req, drawer, counts, removed, summary, note, not_in_drawer, no
     hint = ('Required: the cash, checks or transfers are short or over. Say why; an administrator reviews every day that does not tally.'
             if needs_note else 'Optional.')
     form = ui.form(f"{HOME}/{drawer['id']}/close", req.user['csrf'], ui.join([
-        _hidden({'confirmed': 'yes', REMOVED_FIELD: _pesos_value(removed), **cash_drawer.count_form_values(counts),
+        _hidden({'confirmed': 'yes', LEFT_FIELD: _pesos_value(summary.left_in_drawer_cents), **cash_drawer.count_form_values(counts),
                  **cash_drawer.non_cash_form_values(non_cash)}),
         ui.field('Note', 'note', value=note, required=needs_note, hint=hint, attrs=f'maxlength="{MAX_NOTE}" autocomplete="off"'),
     ]), 'Confirm and close the day',
         secondary=ui.button_link(f"{HOME}/{drawer['id']}/close?" + urlencode({**_count_query(counts),
-                                                                              REMOVED_FIELD: _pesos_value(removed),
+                                                                              LEFT_FIELD: _pesos_value(summary.left_in_drawer_cents),
                                                                               **cash_drawer.non_cash_form_values(non_cash)}),
                                  'Count again', kind='secondary'))
     parts += [ui.figures(closed_figures(summary)),
               ui.facts([('Check, GCash, bank today (not in the drawer)', ui.money(summary.other_collected_cents)),
                         ('All collections today, cash and not cash',
                          ui.money(summary.cash_collected_cents + summary.other_collected_cents)),
-                        ('Taken out for the bank', ui.money(removed)),
+                        ('Goes to the bank', ui.money(removed)),
                         ('Left in the drawer for tomorrow', ui.money(summary.left_in_drawer_cents))]),
               counts_table(counts), non_cash_section(non_cash, _recorded_non_cash(not_in_drawer), 'Checks, GCash and bank transfers counted'),
               *_not_in_drawer_sections(not_in_drawer), ui.well(form)]
