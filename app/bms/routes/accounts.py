@@ -293,8 +293,8 @@ def account_detail(req):
     with db.connect() as c:
         account = _load_account(c, account_id)
         entries = c.all(
-            'SELECT posted_on, kind, amount_cents, period, memo FROM ledger_entries WHERE account_id = ? '
-            'ORDER BY posted_on, created_at, id', (account_id,))
+            'SELECT l.posted_on, l.kind, l.amount_cents, l.period, l.memo, p.receipt_type FROM ledger_entries l '
+            'LEFT JOIN payments p ON p.id = l.payment_id WHERE l.account_id = ? ORDER BY l.posted_on, l.created_at, l.id', (account_id,))
         meters = c.all('SELECT meter_no, installed_on, removed_on, start_reading FROM meters WHERE account_id = ? ORDER BY meter_no', (account_id,))
         readings = c.all(
             'SELECT period, previous, present, flag FROM readings WHERE account_id = ? ORDER BY period DESC LIMIT ?',
@@ -509,7 +509,11 @@ def _describe(entry):
         month = statements.dues_month(entry['period']) if entry['kind'] == 'dues' else entry['period']
         parts.append(f"for {_month_label(month)}")
     text = ' '.join(parts)
-    return f"{text} — {entry['memo']}" if entry['memo'] else text
+    memo = entry['memo']
+    # A posted line is never rewritten, but the paper of its payment can be put right afterwards (cashbook.fees_to_ar).
+    if entry['kind'] == 'payment' and memo[:3] == 'SI ' and entry['receipt_type'] == 'AR':
+        memo = f'AR {memo[3:]}'
+    return f'{text} — {memo}' if memo else text
 
 
 def _used(previous, present):

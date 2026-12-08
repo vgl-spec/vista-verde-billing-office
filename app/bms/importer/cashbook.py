@@ -23,7 +23,9 @@ SHEET_NAME = re.compile(r'\s*([WM])\s*(\d{1,2})\s*')
 MAX_ROWS, MAX_COLUMNS, HEADER_ROWS = 400, 24, 10
 MAX_RECEIPT_DIGITS = 12
 LOAD_LIMIT = 400    # receipts per press: one press never holds the write lock for long
-RECEIPT_TYPE = {'W': 'OR', 'M': 'SI'}
+# The pad each kind of money is written on. Dues and fees share the M sheets but not a pad (office, 2026-12-08).
+RECEIPT_TYPE = {'water': 'OR', 'dues': 'SI', 'misc': 'AR'}
+NUMBER_HEADINGS = ('SI#', 'R#', 'OR#', 'AR#')   # the office heads the receipt number differently on some days
 SAVING = 'saving'   # the claim on a row inside the transaction that records it
 # What each column heading means. Longest words first is not needed: no heading holds two of them.
 WATER_HEADINGS = (('CURRENT', 'current'), ('PREVIOUS', 'previous'), ('OLD ACCOUNT', 'old'), ('SYS LOSS', 'system_loss'),
@@ -98,16 +100,17 @@ def parse(data, from_date):
 
 
 def _read_sheet(name, kind, grid):
-    header = next((index for index, row in enumerate(grid[:HEADER_ROWS]) if 'SI#' in [_heading(cell) for cell in row]), None)
-    if header is None:
-        return [], 0
-    headings = [_heading(cell) for cell in grid[header]]
+    header = next((index for index, row in enumerate(grid[:HEADER_ROWS]) if _is_header([_heading(cell) for cell in row])), None)
+    if header is None and not any(_is_number(cell) and cell for row in grid for cell in row):
+        return [], 0   # a day not used yet
+    headings = [_heading(cell) for cell in grid[header]] if header is not None else []
     try:
-        number, payer, phase, particulars, amount = (headings.index(word) for word in ('SI#', 'NAME', 'PHASE', 'PARTICULARS', 'AMOUNT'))
-        remarks = headings.index('REMARKS')
-    except ValueError:
-        raise UserError(f'Sheet {name} does not have the usual columns (SI#, NAME, PHASE, PARTICULARS, AMOUNT, Remarks). '
-                        'Nothing was read.') from None
+        number = next(index for index, heading in enumerate(headings) if heading in NUMBER_HEADINGS)
+        payer, phase, particulars, amount, remarks = (headings.index(word) for word in ('NAME', 'PHASE', 'PARTICULARS', 'AMOUNT', 'REMARKS'))
+    except (StopIteration, ValueError):
+        # Never skipped: the December sheets headed R# were, and 350 payments stayed unpaid without a word.
+        raise UserError(f'Sheet {name} does not have the usual columns (SI#, NAME, PHASE, PARTICULARS, AMOUNT, Remarks). Correct its '
+                        'headings in Excel, save it and upload it again. Nothing was read.') from None
     rows, without_amount = [], 0
     for index, cells in enumerate(grid[header + 1:], header + 2):
         receipt_no = _receipt_no(cells[number])
@@ -117,14 +120,19 @@ def _read_sheet(name, kind, grid):
         if not values and not (_is_number(cells[amount]) and cells[amount]):
             without_amount += 1
             continue
-        row = Row(RECEIPT_TYPE[kind], receipt_no, '', 'water' if kind == 'W' else 'dues', f'{name} row {index}', _words(cells[payer]),
+        row = Row('', receipt_no, '', 'water' if kind == 'W' else 'dues', f'{name} row {index}', _words(cells[payer]),
                   _words(cells[phase]), _words(cells[particulars]), _method(_words(cells[particulars]), _words(cells[remarks])),
                   _cents(cells[amount]) if _is_number(cells[amount]) else 0)
         _split(row, kind, {headings[col]: value for col, value in values.items()})
+        row.receipt_type = RECEIPT_TYPE[row.fund]
         if kind == 'M' and row.fund == 'misc' and not row.particulars:
             row.particulars = _words(cells[remarks])
         rows.append(row)
     return rows, without_amount
+
+
+def _is_header(headings):
+    return sum(word in headings for word in ('NAME', 'PARTICULARS', 'AMOUNT')) > 1
 
 
 _EACH_KIND_ALONE = 'Record each kind by itself: the first with this number, the next with a letter after it (1394, 1394A).'
@@ -162,7 +170,7 @@ def _part(heading, known):
 
 
 def _heading(cell):
-    return ' '.join(str(cell).split()).upper().replace('’', "'") if isinstance(cell, str) else ''
+    return ' '.join(str(cell).split()).upper().replace('’', "'").replace(' #', '#') if isinstance(cell, str) else ''
 
 
 def _words(cell):
@@ -221,14 +229,15 @@ class Matcher:
 def stage(c, rows, filename, user):
     """Keep the receipts for checking. Returns {'new', 'updated', 'recorded'}: a payment already recorded is never changed."""
     recorded = {(p['receipt_type'], p['receipt_no']): p['id'] for p in c.all(
-        "SELECT id, receipt_type, receipt_no FROM payments WHERE receipt_type IN ('OR', 'SI')")}
+        'SELECT id, receipt_type, receipt_no FROM payments')}
     known = {(r['receipt_type'], r['receipt_no']): r for r in c.all('SELECT * FROM cashbook_rows')}
     twins = _twins(c)
     matcher, now, counts = Matcher(c), db.now(), Counter(new=0, updated=0, recorded=0)
     for row in rows:
         key = (row.receipt_type, row.receipt_no)
         old = known.get(key) or {'id': None, 'payment_id': '', 'is_picked': 0, 'is_not_twin': 0, 'account_id': None}
-        twin = twins.get(row.receipt_no) if row.receipt_type == 'SI' and not old['is_not_twin'] else None
+        is_asked = row.fund != 'water' and not old['is_not_twin']
+        twin = next((p for p in twins.get(row.receipt_no, ()) if p['receipt_type'] != row.receipt_type), None) if is_asked else None
         payment_id = old['payment_id'] or recorded.get(key, '') or (twin['id'] if _is_same(twin, row) else '')
         values = {**{name: getattr(row, name) for name in ('paid_on', 'fund', 'source', 'payer_name', 'phase', 'particulars', 'method',
                                                            'amount_cents', 'problem')},
@@ -249,17 +258,31 @@ def stage(c, rows, filename, user):
 
 
 def _twins(c):
-    """{number: the dues or miscellaneous payment recorded with it on an AR or OR}; the workbook calls them all SI."""
-    return {row['receipt_no']: row for row in c.all(
-        "SELECT p.id, p.receipt_no, p.amount_cents, p.paid_on FROM payments p WHERE p.receipt_type IN ('AR', 'OR') AND p.status = 'posted' "
-        "AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.kind = 'payment' AND l.applies_to IN ('dues', 'misc')) "
-        'ORDER BY p.created_at DESC')}
+    """{number: [the dues and miscellaneous payments recorded with it, oldest first]}: cashier.find_twin for a whole workbook."""
+    found = {}
+    for payment in c.all(
+            "SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on FROM payments p WHERE p.status = 'posted' "
+            "AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.kind = 'payment' AND l.applies_to IN ('dues', 'misc')) "
+            'ORDER BY p.created_at'):
+        found.setdefault(payment['receipt_no'], []).append(payment)
+    return found
 
 
 def _is_same(twin, row):
     """Same number, amount and day: the same receipt, typed at the cashier with another kind of paper."""
     amount, day = (row['amount_cents'], row['paid_on']) if isinstance(row, dict) else (row.amount_cents, row.paid_on)
     return twin is not None and twin['amount_cents'] == amount and twin['paid_on'] == day
+
+
+def _typed_with_another_number(c, row):
+    """A payment of this homeowner, day, kind and amount that was typed at the cashier (no workbook receipt is linked to it).
+    The office wrote both records side by side from December 4: one mistyped number would count the money twice."""
+    return c.one(
+        "SELECT p.id FROM payments p JOIN accounts a ON a.id = p.account_id WHERE p.account_id = ? AND p.paid_on = ? AND p.amount_cents = ? "
+        "AND p.status = 'posted' AND a.is_hidden = 0 AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id "
+        "AND l.kind = 'payment' AND l.applies_to = ?) AND NOT EXISTS (SELECT 1 FROM cashbook_rows r WHERE r.payment_id = p.id "
+        'OR (r.receipt_type = p.receipt_type AND r.receipt_no = p.receipt_no)) ORDER BY p.created_at LIMIT 1',
+        (row['account_id'], row['paid_on'], row['amount_cents'], {'water': 'bill', 'dues': 'dues', 'misc': 'misc'}[row['fund']]))
 
 
 # --- recording --------------------------------------------------------------------------------------------
@@ -293,10 +316,11 @@ def _load(c, user, where, action, record):
         # The claim and the payment are one transaction: a second press finds the row taken and records nothing.
         if not c.update('cashbook_rows', row['id'], {'payment_id': SAVING}, only_if={'payment_id': ''}):
             continue
-        twin = cashier.find_twin(c, 'SI', row['receipt_no']) if row['receipt_type'] == 'SI' and not row['is_not_twin'] else None
+        twin = cashier.find_twin(c, row['receipt_type'], row['receipt_no']) if row['fund'] != 'water' and not row['is_not_twin'] else None
         if twin and _is_same(twin, row):  # typed at the cashier since the upload
             c.update('cashbook_rows', row['id'], {'payment_id': twin['id'], 'note': ''})
             continue
+        twin = twin or (None if row['is_not_twin'] else _typed_with_another_number(c, row))
         if twin:
             c.update('cashbook_rows', row['id'], {'payment_id': '', 'twin_id': twin['id'], 'note': ''})
             held += 1
@@ -360,3 +384,21 @@ def name_recorded(c, user):
     if named:
         audit.log(c, user, 'cashbook.name', 'cashbook', 'load', None, {'named': named})
     return named
+
+
+def fees_to_ar(c):
+    """Give the fees recorded from the workbook as SI, before 2026-12-08, the paper they were really written on; returns how
+    many. Runs at every start and finds nothing once done. Left alone: a fee typed at the cashier as SI (a person chose it),
+    a voided one (its AR number may be typed again) and a number that is an AR of its own already."""
+    payments = c.all(
+        "SELECT p.id, p.receipt_no FROM payments p JOIN cashbook_rows r ON r.payment_id = p.id WHERE r.receipt_type = 'AR' AND p.receipt_type = 'SI' "
+        "AND p.status = 'posted' AND EXISTS (SELECT 1 FROM audit_log e WHERE e.entity = 'payment' AND e.entity_id = p.id AND e.action = 'payment.record' "
+        "AND e.after LIKE '%\"imported_from\"%') "
+        "AND NOT EXISTS (SELECT 1 FROM payments o WHERE o.receipt_type = 'AR' AND o.receipt_no = p.receipt_no) "
+        "AND NOT EXISTS (SELECT 1 FROM spoiled_receipts s WHERE s.receipt_type = 'AR' AND s.receipt_no = p.receipt_no AND s.status = 'spoiled')")
+    for payment in payments:
+        c.update('payments', payment['id'], {'receipt_type': 'AR'}, only_if={'receipt_type': 'SI'})
+        audit.log(c, None, 'payment.paper', 'payment', payment['id'], {'receipt': f"SI {payment['receipt_no']}"},
+                  {'receipt': f"AR {payment['receipt_no']}"},
+                  reason='Miscellaneous payments in the cashier workbook are on the AR pad (office, December 8, 2026).')
+    return len(payments)

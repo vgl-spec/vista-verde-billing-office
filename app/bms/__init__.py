@@ -47,6 +47,7 @@ def bootstrap(env=None):
     with db.transaction() as c:
         db.ensure_node(c)
         _run_startup_maintenance(c)
+    _fees_to_ar()
     _add_sealed_member_list()
     return settings
 
@@ -101,6 +102,21 @@ def _run_startup_maintenance(c):
     if restored:
         print(f'{restored} water rate version(s) put back: the minimum covers 0 to 10 m³ again.', flush=True)
     _drafts_follow_rates(c)
+
+
+def _fees_to_ar():
+    """Fees that came in from the cashier workbook as SI become AR (importer/cashbook.py). Its own transaction, and it
+    never stops the server from starting: only the name of the paper is wrong until it succeeds."""
+    from . import db
+    from .importer import cashbook
+    try:
+        with db.transaction() as c:
+            changed = cashbook.fees_to_ar(c)
+    except Exception as error:  # noqa: BLE001 - reported on the console and tried again at the next start
+        print(f'Miscellaneous receipts from Excel were not changed from SI to AR: {error}', flush=True)
+        return
+    if changed:
+        print(f'{changed:,} miscellaneous receipts from Excel changed from SI to AR.', flush=True)
 
 
 def _add_sealed_member_list():

@@ -20,7 +20,7 @@ _OPEN = f'NOT {cashbook.RECORDED_SQL} AND r.is_left_out = 0'
 VIEWS = {
     'ready': ('Ready to record', cashbook.READY_SQL),
     'choose': ('No homeowner yet', cashbook.UNNAMED_SQL),
-    'same': ('Same number found', f"{_OPEN} AND r.problem = '' AND {cashbook.TWIN_SQL}"),
+    'same': ('Maybe recorded already', f"{_OPEN} AND r.problem = '' AND {cashbook.TWIN_SQL}"),
     'by_hand': ('Type at the cashier', f"{_OPEN} AND r.problem <> ''"),
     'named': ('Name now known', cashbook.NAMED_SQL),
     'recorded': ('Recorded', cashbook.RECORDED_SQL),
@@ -76,8 +76,8 @@ def _page(req, problem='', status=200):
             parts.append(ui.form(f'{HOME}/name', req.user['csrf'], ui.remarks(), f'Give these {most:,} payments to their homeowners',
                                  confirm=f'Give {most:,} recorded payments to the homeowners below? Check the names first.'))
         if show == 'same' and counts['same']:
-            parts.append(ui.notice('The number of these receipts is already recorded on another kind of paper, with another amount or day. Open '
-                                   'each one and say whether it is the same receipt.', 'warn'))
+            parts.append(ui.notice('These may be payments already typed at the cashier: the same number on another kind of paper, or the same '
+                                   'homeowner, day and amount under another number. Open each one and say whether it is the same receipt.', 'warn'))
         if show == 'by_hand' and counts['by_hand']:
             parts.append(ui.notice('These cannot be recorded from Excel. Type each one at the cashier with its receipt number; it then '
                                    'leaves this list by itself.', 'warn'))
@@ -131,7 +131,7 @@ def load(req, c):
     recorded, held = cashbook.load_ready(c, req.user)
     if not recorded and not held:
         return Redirect(HOME, ('info', 'There is nothing left to record.'))
-    more = f' {held:,} could not be recorded yet: the reason is in the Note column.' if held else ''
+    more = f' {held:,} not recorded yet: see the Note column, and the tab Maybe recorded already.' if held else ''
     return Redirect(HOME, ('warn' if held else 'success', f'{recorded:,} payments recorded.{more}'))
 
 
@@ -214,7 +214,7 @@ def _twin_section(req, row, twin):
     action = f"{HOME}/{row['id']}"
     return ui.section('Is it the same receipt?', ui.join([
         ui.notice(f"{receipts.receipt_label(twin)} is already recorded for {twin['name']}: {statements.long_date(twin['paid_on'])}, "
-                  f"{str(ui.money(twin['amount_cents']))}. In Excel this receipt is {statements.long_date(row['paid_on'])}, "
+                  f"{str(ui.money(twin['amount_cents']))}. In Excel it is {row['receipt_type']} {row['receipt_no']}, {statements.long_date(row['paid_on'])}, "
                   f"{str(ui.money(row['amount_cents']))}.", 'warn', action=ui.button_link(f"/payments/{twin['id']}", 'Open it', kind='secondary')),
         ui.form(action, req.user['csrf'], ui.join([hidden('action', 'same'), ui.remarks()]), 'Same receipt, do not record it again'),
         ui.form(action, req.user['csrf'], ui.join([hidden('action', 'not_same'), ui.remarks()]), 'Another receipt, record it too')]))
