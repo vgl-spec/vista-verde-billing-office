@@ -5,12 +5,14 @@ from urllib.parse import urlencode
 
 from .. import UserError, audit, cashier, db, ledger, receipts, statements, ui
 from ..http import DATE_PATTERN, MAX_BODY_UPLOAD, NotFound, Redirect, Response, route
-from ..importer import cashbook
+from ..importer import cashbook, likely
 from .importer import workbook_problem
 from .payments import CASHIER_CRUMB, CASHIER_ROLES, OFFERED_METHODS, hidden, find_homeowners, owing_exactly
 
 HOME = '/payments/excel'
 CRUMB = ('Excel receipts', HOME)
+LIKELY = f'{HOME}/likely'
+LIKELY_TITLE = 'Likely homeowners'
 PAGE_SIZE = 50
 # The balances brought in from the November statements count the payments up to November 20, 2026. Checked on the records:
 # homeowners who paid their October bill up to the 20th owe no October here; those who paid it on the 21st still do.
@@ -43,6 +45,7 @@ def _page(req, problem='', status=200):
         page = min(max(_int(req.query.get('page')), 1), pages)
         rows = c.all(f'SELECT r.*, a.name, a.account_no, a.is_hidden FROM cashbook_rows r LEFT JOIN accounts a ON a.id = r.account_id '
                      f'WHERE {VIEWS[show][1]} ORDER BY {ORDER} LIMIT ? OFFSET ?', (PAGE_SIZE, (page - 1) * PAGE_SIZE))
+        waiting = c.scalar(f'SELECT 1 FROM cashbook_rows r WHERE {cashbook.WAITING_SQL} LIMIT 1')
     upload = ui.form(HOME, req.user['csrf'], ui.join([
         ui.field('Cashier’s collection workbook (.xlsx)', 'workbook', type='file', attrs='accept=".xlsx"',
                  hint='The month’s workbook with the sheets W1, M1, W2, M2 and so on.'),
@@ -64,6 +67,9 @@ def _page(req, problem='', status=200):
             most = min(counts['ready'], cashbook.LOAD_LIMIT)
             parts.append(ui.form(f'{HOME}/load', req.user['csrf'], ui.remarks(), f'Record these {most:,} payments',
                                  confirm=f'Record {most:,} payments on the homeowners’ accounts? Check the names below first.'))
+        if show in ('choose', 'named') and waiting:
+            parts.append(ui.notice('Many names are only written differently in Excel. The system can look for them by the name and the amount; '
+                                   'you check each one.', action=ui.button_link(LIKELY, 'Find the likely homeowners')))
         if show == 'choose' and counts['choose']:
             most = min(counts['choose'], cashbook.LOAD_LIMIT)
             parts += [ui.notice('These can be recorded now under Name to follow, so each day’s collections are complete. Choose their homeowners '
@@ -149,6 +155,59 @@ def name_recorded(req, c):
     named = cashbook.name_recorded(c, req.user)
     return Redirect(f'{HOME}?show=named', ('success', f'{named:,} payments given to their homeowners.') if named
                     else ('info', 'There is nothing left to name.'))
+
+
+@route('GET', LIKELY, roles=CASHIER_ROLES)
+def likely_homeowners(req):
+    with db.connect() as c:
+        found = likely.suggestions(c)
+    shown = found[:cashbook.LOAD_LIMIT]
+    sure = sum(suggestion.is_sure for suggestion in shown)
+    heading = ui.heading(LIKELY_TITLE, 'Receipts whose name is written differently in Excel, with the homeowner they fit by name and amount.',
+                         crumbs=[CASHIER_CRUMB, CRUMB, LIKELY_TITLE])
+    if not shown:
+        return req.page(LIKELY_TITLE, ui.join([heading, ui.notice('No more receipts fit a homeowner by themselves. Choose the rest one by one.',
+                                                                  action=ui.button_link(f'{HOME}?show=choose', 'Back to No homeowner yet'))]),
+                        active='payments')
+    table = ui.table(['Correct', 'Date', 'Receipt', 'Name in Excel', 'Homeowner in the system', 'For', 'Amount'],
+                     [_likely_row(suggestion) for suggestion in shown], numeric_cols=(6,), keys=[suggestion.row['id'] for suggestion in shown])
+    body = ui.join([
+        heading,
+        ui.notice(f'Compare the two names on each line. {sure:,} very close ones are ticked; tick or untick as you see fit. '
+                  'Saving only names the homeowner: the payments are recorded on the next page.', 'warn'),
+        ui.raw('<div class="wide">'),
+        ui.form(LIKELY, req.user['csrf'], ui.join([ui.raw('<div class="dense-table">'), table, ui.raw('</div>'), ui.remarks()]),
+                'Save the ticked homeowners', confirm='Save the ticked homeowners? Check that both names on each line are the same person.'),
+        ui.raw('</div>')])
+    return req.page(LIKELY_TITLE, body, active='payments', live=False)   # a live update would undo the ticks
+
+
+def _likely_row(suggestion):
+    row, account = suggestion.row, suggestion.account
+    label = f"{row['receipt_type']} {row['receipt_no']}"
+    tick = (f'<input class="tick" type="checkbox" name="pick[]" value="{ui.esc(row["id"])}:{ui.esc(account["id"])}"'
+            f'{" checked" if suggestion.is_sure else ""} aria-label="{ui.esc(label)} is of {ui.esc(account["name"])}">')
+    return [ui.raw(tick), statements.long_date(row['paid_on']), ui.raw(f'<a href="{HOME}/{ui.esc(row["id"])}">{ui.esc(label)}</a>'),
+            _two_lines(row['payer_name'], f"Phase {row['phase']}" if row['phase'] else ''),
+            _two_lines(account['name'], f"{account['account_no']}, {account['address']}"), FUND_LABELS[row['fund']], ui.money(row['amount_cents'])]
+
+
+def _two_lines(first, second):
+    return ui.raw(f'{ui.esc(first)}<span class="trace-step">{ui.esc(second)}</span>')
+
+
+@route('POST', LIKELY, roles=CASHIER_ROLES)
+def save_likely(req, c):
+    picks = req.form_lists.get('pick[]', [])
+    if not picks:
+        return Redirect(LIKELY, ('info', 'No line was ticked.'))
+    if len(picks) > cashbook.LOAD_LIMIT:
+        raise UserError(f'At most {cashbook.LOAD_LIMIT:,} receipts can be saved at once.')
+    saved = sum(cashbook.name_row(c, req.user, *pick.partition(':')[::2]) for pick in picks)
+    waiting = c.scalar(f"SELECT 1 FROM cashbook_rows r WHERE {VIEWS['ready'][1]} LIMIT 1")
+    return Redirect(HOME if waiting else f'{HOME}?show=named',
+                    ('success', f'{saved:,} homeowners saved. Now record the payments below.') if saved
+                    else ('info', 'Those receipts already have a homeowner.'))
 
 
 @route('GET', f'{HOME}/{{id}}', roles=CASHIER_ROLES)

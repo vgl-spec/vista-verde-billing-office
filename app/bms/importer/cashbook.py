@@ -293,9 +293,12 @@ TWIN_SQL = "(r.twin_id <> '' AND r.is_not_twin = 0)"   # perhaps recorded alread
 OPEN_SQL = f"NOT {RECORDED_SQL} AND r.is_left_out = 0 AND r.problem = '' AND NOT {TWIN_SQL}"
 READY_SQL = f'{OPEN_SQL} AND r.account_id IS NOT NULL'
 UNNAMED_SQL = f'{OPEN_SQL} AND r.account_id IS NULL'
+NAME_LATER_SQL = ("EXISTS (SELECT 1 FROM payments p WHERE p.id = r.payment_id AND p.status = 'posted' "
+                  f"AND p.account_id = '{cashier.NAME_LATER_ID}')")
 # Recorded without a name, and the homeowner is known by now (the name was typed in Excel and uploaded again, or chosen).
-NAMED_SQL = ("r.account_id IS NOT NULL AND EXISTS (SELECT 1 FROM payments p WHERE p.id = r.payment_id AND p.status = 'posted' "
-             f"AND p.account_id = '{cashier.NAME_LATER_ID}')")
+NAMED_SQL = f'r.account_id IS NOT NULL AND {NAME_LATER_SQL}'
+# No homeowner yet, whether still open or already recorded under Name to follow.
+WAITING_SQL = f'(({UNNAMED_SQL}) OR (r.account_id IS NULL AND r.is_left_out = 0 AND {NAME_LATER_SQL}))'
 
 
 def load_ready(c, user):
@@ -372,6 +375,18 @@ def _origin(row):
 def _fee(row, amounts):
     kind = next(iter(amounts))
     return kind, row['particulars'] or ('Others' if kind == 'others' else '')
+
+
+def name_row(c, user, row_id, account_id):
+    """Give one receipt without a homeowner to the one a person confirmed; False when it has one by now or was left out."""
+    if c.one("SELECT id FROM accounts WHERE id = ? AND is_hidden = 0 AND archived_status = ''", (account_id,)) is None:
+        raise UserError('One of the homeowners is no longer on the list. Open the page again.')
+    named = c.execute("UPDATE cashbook_rows SET account_id = ?, is_picked = 1, note = '' WHERE id IN "
+                      f'(SELECT r.id FROM cashbook_rows r WHERE r.id = ? AND {WAITING_SQL})', (account_id, row_id)).rowcount
+    if not named:
+        return False
+    audit.log(c, user, 'cashbook.pick', 'cashbook', row_id, {'account_id': None}, {'account_id': account_id})
+    return True
 
 
 def name_recorded(c, user):
