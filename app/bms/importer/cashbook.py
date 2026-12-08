@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
-from .. import UserError, audit, cashier, db, ledger
+from .. import UserError, audit, cashier, db, ledger, prepaid
 from ..money import format_pesos
 from .workbook import period_words
 
@@ -354,7 +354,8 @@ def _record(c, user, row):
         parts = {part: amounts.get(part, 0) for part in ledger.WATER_PARTS}
         return cashier.record_water(c, user, account, parts, receipt, allow_over=True, settle_excel_days=True, imported_from=origin)
     if row['fund'] == 'dues':
-        return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, settle_excel_days=True, imported_from=origin)
+        return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, settle_excel_days=True,
+                                          named_until=last_month_named(row['particulars']), imported_from=origin)
     kind, details = _fee(row, amounts)
     return cashier.record_misc(c, user, account, kind, details, row['amount_cents'], receipt, imported_from=origin)
 
@@ -394,8 +395,10 @@ def name_recorded(c, user):
     rows = c.all('SELECT p.* FROM cashbook_rows r JOIN payments p ON p.id = r.payment_id '
                  f'JOIN accounts a ON a.id = r.account_id WHERE {NAMED_SQL} AND a.is_hidden = 0 ORDER BY r.paid_on, r.receipt_no LIMIT {LOAD_LIMIT}')
     homeowners = {row['payment']: row for row in c.all(
-        f'SELECT r.payment_id AS payment, a.id, a.name, a.account_no FROM cashbook_rows r JOIN accounts a ON a.id = r.account_id WHERE {NAMED_SQL}')}
-    named = sum(cashier.assign(c, user, row, homeowners[row['id']], reason='Name in the cashier workbook') for row in rows)
+        f'SELECT r.payment_id AS payment, r.particulars, a.id, a.name, a.account_no FROM cashbook_rows r JOIN accounts a ON a.id = r.account_id '
+        f'WHERE {NAMED_SQL}')}
+    named = sum(cashier.assign(c, user, row, homeowners[row['id']], reason='Name in the cashier workbook',
+                               named_until=last_month_named(homeowners[row['id']]['particulars'])) for row in rows)
     if named:
         audit.log(c, user, 'cashbook.name', 'cashbook', 'load', None, {'named': named})
     return named
@@ -419,52 +422,86 @@ def fees_to_ar(c):
     return len(payments)
 
 
+
+def last_month_named(particulars):
+    """The last dues month a receipt names ("NOV 2026 - OCT 2027 MD" -> 2027-10), '' when none can be read."""
+    return prepaid.covered_until(particulars or '')[0]
+
+
 def settle_excel_days(c):
-    """Put right the workbook receipts dated before the balances were brought in (cashier.BALANCES_FROM) that were recorded
-    before 2026-12-08 as if paid that day: a dues receipt charged and paid a month ahead (December's dues given for free,
-    since Excel had already counted the money), and money left over became credit for the next bill. Those month charges are
-    taken back and the money pays a "settled in Excel" charge instead, as the receipt is recorded today. The payment lines and
-    the cash stay as they are (day totals sum them). Returns (put right, left for a person); runs at every start and finds
-    nothing once done."""
+    """Put the workbook dues receipts dated before the balances were brought in (cashier.BALANCES_FROM) on what they paid:
+    the old dues balances, the months after the Excel statements that the receipt names, and the rest settled in Excel.
+    Builds before 2026-12-08 charged the months from the billing month on whatever the receipt said (December given for
+    free), and the first build of 2026-12-08 settled everything, also the months a receipt paid ahead. Only the charges
+    the receipt made move; its payment lines and the cash stay (day totals sum them). Returns (put right, left for a
+    person); runs at every start and finds nothing once done."""
     payments = c.all(
-        "SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.paid_on FROM payments p JOIN accounts a ON a.id = p.account_id "
+        "SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.paid_on, p.amount_cents, COALESCE(r.particulars, '') AS particulars "
+        "FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN cashbook_rows r ON r.payment_id = p.id "
         "WHERE p.status = 'posted' AND p.paid_on < ? AND a.is_hidden = 0 "
+        "AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.account_id = p.account_id AND l.kind = 'payment' "
+        "AND l.applies_to = 'dues') "
         "AND EXISTS (SELECT 1 FROM audit_log e WHERE e.entity = 'payment' AND e.entity_id = p.id AND e.action = 'payment.record' "
-        "AND e.after LIKE '%\"imported_from\"%') "
-        "AND NOT EXISTS (SELECT 1 FROM ledger_entries s WHERE s.payment_id = p.id AND s.kind = 'opening')", (cashier.BALANCES_FROM,))
-    fixed = left = 0
+        "AND e.after LIKE '%\"imported_from\"%')", (cashier.BALANCES_FROM,))
+    if not payments:
+        return 0, 0
+    rate, fixed, left = cashier.dues_rate(c), 0, 0
     for payment in payments:
-        entries = cashier.account_entries(c, payment['account_id'])
-        reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
-        mine = [e for e in entries if e['payment_id'] == payment['id'] and e['id'] not in reversed_ids and e['kind'] != 'reversal']
-        ahead = [e for e in mine if e['kind'] == 'dues']
-        credit = [e for e in mine if e['kind'] == 'payment' and not e['pays_id']]
-        purposes = {e['applies_to'] for e in mine if e['kind'] == 'payment'}
-        settled = sum(e['amount_cents'] for e in ahead) - sum(e['amount_cents'] for e in credit)
-        if settled <= 0 or len(purposes) != 1 or purposes - {'bill', 'dues'}:
+        change = _excel_days_change(c, payment, rate)
+        if change is None:
             continue
-        purpose = purposes.pop()
-        if not _settles_fully(entries, ahead, payment, purpose, settled):
+        c.execute('SAVEPOINT excel_days')
+        if _apply_excel_days(c, payment, *change):
+            c.execute('RELEASE SAVEPOINT excel_days')
+            fixed += 1
+        else:   # older unpaid dues would take the money, and the wrong line would show as owed
+            c.execute('ROLLBACK TO SAVEPOINT excel_days')
+            c.execute('RELEASE SAVEPOINT excel_days')
             left += 1
-            continue
-        receipt = cashier.Receipt(payment['receipt_type'], payment['receipt_no'], payment['paid_on'], '')
-        for charge in ahead:
-            ledger.reverse(c, charge['id'], 'Receipt of the Excel days: Excel had already counted it', None)
-        cashier._settled_in_excel_charge(c, None, {'id': payment['account_id']}, payment['id'], receipt, settled, purpose)
-        audit.log(c, None, 'payment.excel_days', 'payment', payment['id'], {'months_charged': sorted(e['period'] for e in ahead)},
-                  {'settled_in_excel': settled},
-                  reason=f'Dated before {cashier.BALANCES_FROM}: the November statements had already counted this receipt.')
-        fixed += 1
     return fixed, left
 
 
-def _settles_fully(entries, ahead, payment, purpose, settled):
-    """Whether the freed money pays the "settled in Excel" charge and nothing else: older unpaid charges of the same kind
-    would take it first and the wrong line would show as owed, so such a receipt is left for a person. Pure."""
-    changed = [{**charge, 'id': f"undo-{charge['id']}", 'kind': 'reversal', 'amount_cents': -charge['amount_cents'],
-                'reverses_id': charge['id'], 'payment_id': None} for charge in ahead]
-    probe = {**ahead[0], 'kind': 'opening', 'amount_cents': settled, 'bill_id': None} if ahead else None
-    probe = probe or {'account_id': payment['account_id'], 'kind': 'opening', 'amount_cents': settled, 'bill_id': None, 'reverses_id': None}
-    probe.update({'id': 'settled-in-excel', 'period': payment['paid_on'][:7], 'posted_on': payment['paid_on'], 'created_at': '',
-                  'memo': cashier.SETTLED_IN_EXCEL, 'applies_to': purpose, 'payment_id': payment['id'], 'part': '', 'pays_id': None})
-    return all(charge.entry_id != 'settled-in-excel' for charge in ledger.fifo_open_charges(entries + changed + [probe]).open_charges)
+def _excel_days_change(c, payment, rate):
+    """(charges to take back, months to charge, settled in Excel to post), or None when the receipt is already right."""
+    entries = cashier.account_entries(c, payment['account_id'])
+    reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
+    standing = [e for e in entries if e['kind'] != 'reversal' and e['id'] not in reversed_ids]
+    made = [e for e in standing if e['payment_id'] == payment['id'] and e['amount_cents'] > 0]
+    made_ids = {e['id'] for e in made}
+    ever_made = {e['id'] for e in entries if e['payment_id'] == payment['id'] and e['kind'] != 'reversal' and e['amount_cents'] > 0}
+    # What the receipt paid on charges it did not make (old balances), and what is left for the rest.
+    on_others = -sum(e['amount_cents'] for e in standing if e['payment_id'] == payment['id'] and e['kind'] == 'payment'
+                     and e['pays_id'] and e['pays_id'] not in ever_made)
+    others = [e for e in entries if e['id'] not in made_ids and not (e['reverses_id'] in made_ids)]
+    ahead = cashier.excel_days_months_ahead(others, last_month_named(payment['particulars']), payment['amount_cents'] - on_others,
+                                            rate, cashier.prepaid_through(c, payment['account_id']))
+    settled = payment['amount_cents'] - on_others - rate * len(ahead)
+    months = sorted(e['period'] for e in made if e['kind'] == 'dues')
+    settled_now = [e for e in made if e['kind'] == 'opening']
+    if months == ahead and sum(e['amount_cents'] for e in settled_now) == settled and len(settled_now) <= 1:
+        return None
+    keep = set(ahead)
+    take_back = [e for e in made if e['kind'] == 'opening' or e['kind'] != 'dues' or e['period'] not in keep or months.count(e['period']) > 1]
+    if any(e['kind'] not in ('dues', 'opening') for e in take_back):
+        return None   # a receipt that also made another kind of charge was typed by hand: never touched here
+    kept = {e['period'] for e in made if e['kind'] == 'dues' and e not in take_back}
+    return take_back, [month for month in ahead if month not in kept], settled
+
+
+def _apply_excel_days(c, payment, take_back, months, settled):
+    account = {'id': payment['account_id']}
+    receipt = cashier.Receipt(payment['receipt_type'], payment['receipt_no'], payment['paid_on'], '')
+    for charge in take_back:
+        ledger.reverse(c, charge['id'], 'Receipt of the Excel days: put on the months it paid', None)
+    new_ids = [ledger.post(c, payment['account_id'], 'dues', cashier.dues_rate(c), period=month, memo='Monthly dues (paid at the cashier)',
+                           user=None, payment_id=payment['id'], posted_on=payment['paid_on']) for month in months]
+    if settled > 0:
+        new_ids.append(cashier._settled_in_excel_charge(c, None, account, payment['id'], receipt, settled, 'dues').entry_id)
+    open_ids = {charge.entry_id for charge in ledger.fifo_open_charges(cashier.account_entries(c, payment['account_id'])).open_charges}
+    if open_ids & set(new_ids):
+        return False
+    audit.log(c, None, 'payment.excel_days', 'payment', payment['id'],
+              {'months_charged': sorted(e['period'] for e in take_back if e['kind'] == 'dues')},
+              {'months_charged': months, 'settled_in_excel': max(settled, 0)},
+              reason=f'Dated before {cashier.BALANCES_FROM}: the November statements had already counted what it paid up to October 2026.')
+    return True

@@ -319,28 +319,52 @@ def record_dues(c, user, account, months, receipt, *, first_period=None, importe
 
 
 def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=None, allow_years=False, settle_excel_days=False,
-                       imported_from=''):
+                       named_until='', imported_from=''):
     """Save a dues receipt of any amount: unpaid dues first, then whole months ahead. What is less than a month, or more
     than a year ahead, stays as dues credit, so the payment is always exactly the amount of the receipt.
 
-    A receipt dated before BALANCES_FROM pays only the dues balances brought from Excel and the dues charged by its day;
-    the rest was settled in Excel, like record_water. NeedsConfirm('excel_days') asks first; `settle_excel_days` is the yes."""
+    A receipt dated before BALANCES_FROM pays only the dues balances brought from Excel and the dues charged by its day,
+    then the months after the Excel statements that it names (`named_until`, a dues month): those were paid ahead. The rest
+    was settled in Excel, like record_water. NeedsConfirm('excel_days') asks first; `settle_excel_days` is the yes."""
     rate = dues_rate(c)
     if amount_cents <= 0:
         raise UserError('The amount paid must be more than zero.')
     if receipt.paid_on >= BALANCES_FROM:
         covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years, _first_period(c, account, first_period))
         return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
-    covered, settled = _plan_excel_days_dues(c, account, amount_cents, receipt.paid_on)
+    covered, left = _plan_excel_days_dues(c, account, amount_cents, receipt.paid_on)
+    new_periods = excel_days_months_ahead(account_entries(c, account['id']), named_until, left, rate, prepaid_through(c, account['id']))
+    settled = left - rate * len(new_periods)
     payment_id = _insert_payment(c, user, account, amount_cents, receipt)   # the day's cash drawer is asked about first
     if settled and not settle_excel_days:
         raise NeedsConfirm(excel_days_question(receipt, amount_cents - settled, settled, 'dues'), 'excel_days')
     if settled:
         covered.append((_settled_in_excel_charge(c, user, account, payment_id, receipt, settled, 'dues'), settled))
-    label = _post_dues(c, user, account, payment_id, receipt, covered, [], amount_cents, rate)
+    label = _post_dues(c, user, account, payment_id, receipt, covered, new_periods, amount_cents, rate)
     _log(c, user, account, payment_id, receipt, amount_cents, 'dues', label, imported_from,
-         dues_months=sorted({ch.period for ch, _ in covered if ch.kind == 'dues'}), **({'settled_in_excel': settled} if settled else {}))
+         dues_months=sorted({ch.period for ch, _ in covered if ch.kind == 'dues'} | set(new_periods)),
+         **({'settled_in_excel': settled} if settled else {}))
     return payment_id
+
+
+# The last statements made in Excel: their balances came into the system, so a receipt of the Excel days paid the dues of
+# their months and older, but not those of the months after them, which a receipt may name ("NOV 2026 - OCT 2027 MD").
+EXCEL_STATEMENT_PERIOD = BALANCES_FROM[:7]
+
+
+def excel_days_months_ahead(entries, named_until, cents, rate, prepaid=''):
+    """The billing months a receipt of the Excel days paid ahead: from the first statement after the Excel ones up to the
+    one that collects `named_until` (the last dues month written on the receipt, '' when none), skipping months already
+    charged or paid before the system, as many as `cents` pays. Pure."""
+    if not named_until or rate <= 0:
+        return []
+    last, charged = statements.add_months(named_until, 1), charged_dues_periods(entries, prepaid)
+    months, period = [], statements.add_months(EXCEL_STATEMENT_PERIOD, 1)
+    while period <= last and len(months) < min(cents // rate, MAX_DUES_AHEAD):
+        if period not in charged:
+            months.append(period)
+        period = statements.add_months(period, 1)
+    return months
 
 
 def dues_periods_offered(c):
@@ -688,7 +712,7 @@ def record_name_later(c, user, purpose, parts, receipt, *, details='', imported_
     return payment_id
 
 
-def assign(c, user, payment, account, *, payer_name='', reason=''):
+def assign(c, user, payment, account, *, payer_name='', reason='', named_until=''):
     """Give a payment taken without a name to its homeowner; False when somebody already did (or it was voided). A fee may
     also turn out to be of somebody who is not a homeowner (the walk-in account, with `payer_name`).
 
@@ -723,10 +747,13 @@ def assign(c, user, payment, account, *, payer_name='', reason=''):
             amounts[line['part']] -= line['amount_cents']
         kept_for = _post_water(c, user, account, payment['id'], receipt, _plan_water(c, account, amounts, True))
     elif purpose == 'dues' and payment['paid_on'] < BALANCES_FROM:
-        covered, settled = _plan_excel_days_dues(c, account, total, payment['paid_on'])
+        rate = dues_rate(c)
+        covered, left = _plan_excel_days_dues(c, account, total, payment['paid_on'])
+        ahead = excel_days_months_ahead(account_entries(c, account['id']), named_until, left, rate, prepaid_through(c, account['id']))
+        settled = left - rate * len(ahead)
         if settled:
             covered.append((_settled_in_excel_charge(c, user, account, payment['id'], receipt, settled, 'dues'), settled))
-        _post_dues(c, user, account, payment['id'], receipt, covered, [], total, dues_rate(c))
+        _post_dues(c, user, account, payment['id'], receipt, covered, ahead, total, rate)
     elif purpose == 'dues':
         rate = dues_rate(c)
         covered, new_periods = _plan_dues_amount(c, account, total, rate, True, dues_start(c, account['id']))
