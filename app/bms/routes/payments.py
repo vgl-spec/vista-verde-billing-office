@@ -670,7 +670,7 @@ def _record_dues(req, c, account, receipt, confirmed):
     first = statements.add_months(month, 1) if cashier.is_dues_month(month) else month
     if text:
         return cashier.record_dues_amount(c, req.user, account, parse_pesos(text), receipt, first_period=first,
-                                          allow_years='years' in confirmed)
+                                          allow_years='years' in confirmed, settle_excel_days='excel_days' in confirmed)
     return cashier.record_dues(c, req.user, account, _int_or(req.form.get('dues_months'), 0), receipt, first_period=first)
 
 

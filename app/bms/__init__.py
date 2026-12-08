@@ -48,6 +48,7 @@ def bootstrap(env=None):
         db.ensure_node(c)
         _run_startup_maintenance(c)
     _fees_to_ar()
+    _settle_excel_days()
     _add_sealed_member_list()
     return settings
 
@@ -117,6 +118,23 @@ def _fees_to_ar():
         return
     if changed:
         print(f'{changed:,} miscellaneous receipts from Excel changed from SI to AR.', flush=True)
+
+
+def _settle_excel_days():
+    """Workbook receipts of the days before the balances were brought in, recorded as if paid that day, are put right
+    (importer/cashbook.py, settle_excel_days). Its own transaction; it never stops the server from starting."""
+    from . import db
+    from .importer import cashbook
+    try:
+        with db.transaction() as c:
+            fixed, left = cashbook.settle_excel_days(c)
+    except Exception as error:  # noqa: BLE001 - reported on the console and tried again at the next start
+        print(f'Receipts of the Excel days were not put right: {error}', flush=True)
+        return
+    if fixed:
+        print(f'{fixed:,} receipts dated before November 21 put right: Excel had already counted them.', flush=True)
+    if left:
+        print(f'{left:,} receipts dated before November 21 need the developer: older balances would take their money.', flush=True)
 
 
 def _add_sealed_member_list():

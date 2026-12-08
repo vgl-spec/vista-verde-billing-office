@@ -354,7 +354,7 @@ def _record(c, user, row):
         parts = {part: amounts.get(part, 0) for part in ledger.WATER_PARTS}
         return cashier.record_water(c, user, account, parts, receipt, allow_over=True, settle_excel_days=True, imported_from=origin)
     if row['fund'] == 'dues':
-        return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, imported_from=origin)
+        return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, settle_excel_days=True, imported_from=origin)
     kind, details = _fee(row, amounts)
     return cashier.record_misc(c, user, account, kind, details, row['amount_cents'], receipt, imported_from=origin)
 
@@ -417,3 +417,54 @@ def fees_to_ar(c):
                   {'receipt': f"AR {payment['receipt_no']}"},
                   reason='Miscellaneous payments in the cashier workbook are on the AR pad (office, December 8, 2026).')
     return len(payments)
+
+
+def settle_excel_days(c):
+    """Put right the workbook receipts dated before the balances were brought in (cashier.BALANCES_FROM) that were recorded
+    before 2026-12-08 as if paid that day: a dues receipt charged and paid a month ahead (December's dues given for free,
+    since Excel had already counted the money), and money left over became credit for the next bill. Those month charges are
+    taken back and the money pays a "settled in Excel" charge instead, as the receipt is recorded today. The payment lines and
+    the cash stay as they are (day totals sum them). Returns (put right, left for a person); runs at every start and finds
+    nothing once done."""
+    payments = c.all(
+        "SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.paid_on FROM payments p JOIN accounts a ON a.id = p.account_id "
+        "WHERE p.status = 'posted' AND p.paid_on < ? AND a.is_hidden = 0 "
+        "AND EXISTS (SELECT 1 FROM audit_log e WHERE e.entity = 'payment' AND e.entity_id = p.id AND e.action = 'payment.record' "
+        "AND e.after LIKE '%\"imported_from\"%') "
+        "AND NOT EXISTS (SELECT 1 FROM ledger_entries s WHERE s.payment_id = p.id AND s.kind = 'opening')", (cashier.BALANCES_FROM,))
+    fixed = left = 0
+    for payment in payments:
+        entries = cashier.account_entries(c, payment['account_id'])
+        reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
+        mine = [e for e in entries if e['payment_id'] == payment['id'] and e['id'] not in reversed_ids and e['kind'] != 'reversal']
+        ahead = [e for e in mine if e['kind'] == 'dues']
+        credit = [e for e in mine if e['kind'] == 'payment' and not e['pays_id']]
+        purposes = {e['applies_to'] for e in mine if e['kind'] == 'payment'}
+        settled = sum(e['amount_cents'] for e in ahead) - sum(e['amount_cents'] for e in credit)
+        if settled <= 0 or len(purposes) != 1 or purposes - {'bill', 'dues'}:
+            continue
+        purpose = purposes.pop()
+        if not _settles_fully(entries, ahead, payment, purpose, settled):
+            left += 1
+            continue
+        receipt = cashier.Receipt(payment['receipt_type'], payment['receipt_no'], payment['paid_on'], '')
+        for charge in ahead:
+            ledger.reverse(c, charge['id'], 'Receipt of the Excel days: Excel had already counted it', None)
+        cashier._settled_in_excel_charge(c, None, {'id': payment['account_id']}, payment['id'], receipt, settled, purpose)
+        audit.log(c, None, 'payment.excel_days', 'payment', payment['id'], {'months_charged': sorted(e['period'] for e in ahead)},
+                  {'settled_in_excel': settled},
+                  reason=f'Dated before {cashier.BALANCES_FROM}: the November statements had already counted this receipt.')
+        fixed += 1
+    return fixed, left
+
+
+def _settles_fully(entries, ahead, payment, purpose, settled):
+    """Whether the freed money pays the "settled in Excel" charge and nothing else: older unpaid charges of the same kind
+    would take it first and the wrong line would show as owed, so such a receipt is left for a person. Pure."""
+    changed = [{**charge, 'id': f"undo-{charge['id']}", 'kind': 'reversal', 'amount_cents': -charge['amount_cents'],
+                'reverses_id': charge['id'], 'payment_id': None} for charge in ahead]
+    probe = {**ahead[0], 'kind': 'opening', 'amount_cents': settled, 'bill_id': None} if ahead else None
+    probe = probe or {'account_id': payment['account_id'], 'kind': 'opening', 'amount_cents': settled, 'bill_id': None, 'reverses_id': None}
+    probe.update({'id': 'settled-in-excel', 'period': payment['paid_on'][:7], 'posted_on': payment['paid_on'], 'created_at': '',
+                  'memo': cashier.SETTLED_IN_EXCEL, 'applies_to': purpose, 'payment_id': payment['id'], 'part': '', 'pays_id': None})
+    return all(charge.entry_id != 'settled-in-excel' for charge in ledger.fifo_open_charges(entries + changed + [probe]).open_charges)

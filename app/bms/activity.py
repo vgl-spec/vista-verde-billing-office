@@ -74,6 +74,7 @@ ACTIONS = {
     'cashbook.pick': ('Homeowner chosen for a workbook receipt', 'payments'),
     'cashbook.leave_out': ('Workbook receipt left out', 'payments'),
     'cashbook.bring_back': ('Workbook receipt brought back', 'payments'),
+    'payment.excel_days': ('Receipt of the Excel days put right', 'payments'),
     'payment.paper': ('Receipt moved to the right kind of paper', 'payments'),
     'cashbook.load': ('Payments recorded from the cashier workbook', 'payments'),
     'settings.update': ('Settings changed', 'settings'),

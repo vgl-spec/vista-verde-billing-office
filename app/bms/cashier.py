@@ -39,6 +39,7 @@ MAX_NOTE = 300
 # made, all of which are from November on.
 BALANCES_FROM = '2026-11-21'
 SETTLED_IN_EXCEL = 'Bill already settled in Excel, not brought into the system'
+DUES_SETTLED_IN_EXCEL = 'Dues already settled in Excel, not brought into the system'
 
 
 @dataclass(frozen=True)
@@ -184,11 +185,11 @@ def record_water(c, user, account, amounts, receipt, *, allow_over=False, settle
     return payment_id
 
 
-def excel_days_question(receipt, on_balances, settled):
+def excel_days_question(receipt, on_balances, settled, what='a bill'):
     paid = (f'{format_pesos(on_balances)} of it pays the balance owed on that day. The other {format_pesos(settled)}'
             if on_balances else f'Nothing was owed here on that day, so all {format_pesos(settled)} of it')
     return (f'{receipt.type} {receipt.number} is dated {statements.long_date(receipt.paid_on)}, before the balances were taken '
-            f'from the November statements ({statements.long_date(BALANCES_FROM)}). {paid} paid a bill Excel had already settled, '
+            f'from the November statements ({statements.long_date(BALANCES_FROM)}). {paid} paid {what} Excel had already settled, '
             'which is not in the system: it is recorded as paid on this receipt and changes no balance. If this receipt is '
             'for this homeowner, save it.')
 
@@ -203,14 +204,24 @@ def _plan_excel_days_water(c, account, total, paid_on):
     return lines, total - sum(cents for _, cents, _, _ in lines)
 
 
-def _settled_in_excel_charge(c, user, account, payment_id, receipt, cents):
-    """The bill the receipt paid that Excel settled and never passed on. It carries the payment's id, so a void takes it
+def _plan_excel_days_dues(c, account, total, paid_on):
+    """([(open dues charge, centavos)], centavos beyond them): like _plan_excel_days_water. Without it a receipt of the
+    Excel days paid the dues of the billing month, though Excel had already counted it: a month given for free."""
+    aging = ledger.fifo_open_charges(account_entries(c, account['id']))
+    payable = [ch for ch in aging.open_charges if ch.purpose == 'dues' and (ch.kind == 'opening' or ch.posted_on <= paid_on)]
+    covered = [(charge, cents) for charge, cents in receipts.spread(payable, total) if charge]
+    return covered, total - sum(cents for _, cents in covered)
+
+
+def _settled_in_excel_charge(c, user, account, payment_id, receipt, cents, purpose='bill'):
+    """What the receipt paid that Excel settled and never passed on. It carries the payment's id, so a void takes it
     back together with the money that paid it."""
     period = receipt.paid_on[:7]
+    words = SETTLED_IN_EXCEL if purpose == 'bill' else DUES_SETTLED_IN_EXCEL
     entry_id = ledger.post(c, account['id'], 'opening', cents, period=period, user=user, payment_id=payment_id,
-                           posted_on=receipt.paid_on, applies_to='bill',
-                           memo=f'{SETTLED_IN_EXCEL}: paid with {receipt.type} {receipt.number}')
-    return ledger.OpenCharge(entry_id, 'opening', period, receipt.paid_on, SETTLED_IN_EXCEL, cents, cents, 'bill')
+                           posted_on=receipt.paid_on, applies_to=purpose,
+                           memo=f'{words}: paid with {receipt.type} {receipt.number}')
+    return ledger.OpenCharge(entry_id, 'opening', period, receipt.paid_on, words, cents, cents, purpose)
 
 
 def _plan_water(c, account, amounts, allow_over):
@@ -307,14 +318,29 @@ def record_dues(c, user, account, months, receipt, *, first_period=None, importe
     return _save_dues(c, user, account, covered, new_periods, dues_amount(covered, new_periods, rate), rate, receipt, imported_from)
 
 
-def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=None, allow_years=False, imported_from=''):
+def record_dues_amount(c, user, account, amount_cents, receipt, *, first_period=None, allow_years=False, settle_excel_days=False,
+                       imported_from=''):
     """Save a dues receipt of any amount: unpaid dues first, then whole months ahead. What is less than a month, or more
-    than a year ahead, stays as dues credit, so the payment is always exactly the amount of the receipt."""
+    than a year ahead, stays as dues credit, so the payment is always exactly the amount of the receipt.
+
+    A receipt dated before BALANCES_FROM pays only the dues balances brought from Excel and the dues charged by its day;
+    the rest was settled in Excel, like record_water. NeedsConfirm('excel_days') asks first; `settle_excel_days` is the yes."""
     rate = dues_rate(c)
     if amount_cents <= 0:
         raise UserError('The amount paid must be more than zero.')
-    covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years, _first_period(c, account, first_period))
-    return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
+    if receipt.paid_on >= BALANCES_FROM:
+        covered, new_periods = _plan_dues_amount(c, account, amount_cents, rate, allow_years, _first_period(c, account, first_period))
+        return _save_dues(c, user, account, covered, new_periods, amount_cents, rate, receipt, imported_from)
+    covered, settled = _plan_excel_days_dues(c, account, amount_cents, receipt.paid_on)
+    payment_id = _insert_payment(c, user, account, amount_cents, receipt)   # the day's cash drawer is asked about first
+    if settled and not settle_excel_days:
+        raise NeedsConfirm(excel_days_question(receipt, amount_cents - settled, settled, 'dues'), 'excel_days')
+    if settled:
+        covered.append((_settled_in_excel_charge(c, user, account, payment_id, receipt, settled, 'dues'), settled))
+    label = _post_dues(c, user, account, payment_id, receipt, covered, [], amount_cents, rate)
+    _log(c, user, account, payment_id, receipt, amount_cents, 'dues', label, imported_from,
+         dues_months=sorted({ch.period for ch, _ in covered if ch.kind == 'dues'}), **({'settled_in_excel': settled} if settled else {}))
+    return payment_id
 
 
 def dues_periods_offered(c):
@@ -683,12 +709,24 @@ def assign(c, user, payment, account, *, payer_name='', reason=''):
     if account['id'] == WALK_IN_ID and (purpose != 'misc' or not payer_name):
         raise UserError('Only a miscellaneous payment, with a name on it, can be of somebody who is not a homeowner.')
     receipt = Receipt(payment['receipt_type'], payment['receipt_no'], payment['paid_on'], payment['method'])
-    kept_for = ''
-    if purpose == 'bill':
+    kept_for, settled = '', 0
+    # A receipt of the Excel days pays only what was owed on its day, as when it is recorded with its homeowner: the
+    # homeowner was already chosen by a person, so what Excel settled is settled without asking again.
+    if purpose == 'bill' and payment['paid_on'] < BALANCES_FROM:
+        lines, settled = _plan_excel_days_water(c, account, total, payment['paid_on'])
+        if settled:
+            lines.append((_settled_in_excel_charge(c, user, account, payment['id'], receipt, settled), settled, 'old', None))
+        _post_water(c, user, account, payment['id'], receipt, lines)
+    elif purpose == 'bill':
         amounts = dict.fromkeys(ledger.WATER_PARTS, 0)
         for line in paid:
             amounts[line['part']] -= line['amount_cents']
         kept_for = _post_water(c, user, account, payment['id'], receipt, _plan_water(c, account, amounts, True))
+    elif purpose == 'dues' and payment['paid_on'] < BALANCES_FROM:
+        covered, settled = _plan_excel_days_dues(c, account, total, payment['paid_on'])
+        if settled:
+            covered.append((_settled_in_excel_charge(c, user, account, payment['id'], receipt, settled, 'dues'), settled))
+        _post_dues(c, user, account, payment['id'], receipt, covered, [], total, dues_rate(c))
     elif purpose == 'dues':
         rate = dues_rate(c)
         covered, new_periods = _plan_dues_amount(c, account, total, rate, True, dues_start(c, account['id']))
@@ -699,7 +737,8 @@ def assign(c, user, payment, account, *, payer_name='', reason=''):
     for note in c.all("SELECT id FROM cashier_notes WHERE payment_id = ? AND status = 'open'", (payment['id'],)):
         settle_note(c, user, note['id'])  # what was written to find the homeowner by
     audit.log(c, user, 'payment.assign', 'payment', payment['id'], {'account_id': NAME_LATER_ID, 'payer': payment['payer_name']},
-              {'account_id': account['id'], 'amount_cents': total, **({'kept_for': kept_for} if kept_for else {})}, reason=reason)
+              {'account_id': account['id'], 'amount_cents': total, **({'kept_for': kept_for} if kept_for else {}),
+               **({'settled_in_excel': settled} if settled else {})}, reason=reason)
     alerts.sync_to_settle(c)
     return True
 
