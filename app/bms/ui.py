@@ -132,7 +132,7 @@ _NAV = (
     ("payments", "/payments/cashier", "Cashier", EVERYONE, True, (
         ("/payments/cashier", "Take a payment", EVERYONE), ("/payments", "Payments", EVERYONE),
         ("/payments/daily", "Daily collections", EVERYONE), ("/payments/excel", "Excel receipts", EVERYONE),
-        ("/payments/to-settle", "To settle", EVERYONE),
+        ("/payments/to-settle", "To settle", EVERYONE), ("/payments/cash-out", "Cash out (vouchers, refunds)", EVERYONE),
         ("/cash-drawer", "Cash drawer", EVERYONE), ("/cash-drawer/days", "Drawer days", ADMIN_ONLY),
         ("/account/signature", "My signature", EVERYONE))),
     ("reports", "/reports", "Reports", OFFICE, False, (

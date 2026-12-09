@@ -118,6 +118,11 @@ def _cashbook(c, entity_id):
     return (f"Workbook receipt {row['receipt_type']} {row['receipt_no']}", None) if row else ('Cashier workbook', None)
 
 
+def _cash_out(c, entity_id):
+    row = c.one('SELECT kind, voucher_no, paid_to FROM cash_outs WHERE id = ?', (entity_id,))
+    return (f"{'Refund' if row['kind'] == 'refund' else 'Cash voucher'} CV {row['voucher_no']} to {row['paid_to']}", None) if row else None
+
+
 def _cashier_note(c, entity_id):
     words = c.scalar('SELECT words FROM cashier_notes WHERE id = ?', (entity_id,))
     return (f'Note: {words}', None) if words else None
@@ -167,7 +172,7 @@ def _sync_node(c, entity_id):
 
 _READERS = {
     'account': _account, 'payment': _payment, 'bill': _bill, 'reading': _reading, 'user': _user, 'cash_drawer': _cash_drawer,
-    'deposit': _deposit, 'cashbook': _cashbook, 'cashier_note': _cashier_note, 'spoiled_receipt': _spoiled_receipt,
+    'deposit': _deposit, 'cashbook': _cashbook, 'cashier_note': _cashier_note, 'cash_out': _cash_out, 'spoiled_receipt': _spoiled_receipt,
     'rate_plan': _rate_plan, 'import_batch': _import_batch, 'alert': _alert, 'period': _period, 'setting': _setting,
     'settings': _setting, 'export': _export, 'sync_node': _sync_node,
 }

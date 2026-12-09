@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cashier, db, ledger, payment_details, receipts, spoiled, statements, ui
+from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cash_out, cashier, db, ledger, payment_details, receipts, spoiled, statements, ui
 from ..http import DATE_PATTERN, HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, format_reading, parse_pesos, parse_reading
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
@@ -112,7 +112,8 @@ def cashier_page(req):
 def _other_payers():
     return ui.join([ui.button_link('/payments/cashier?walkin=later', 'Name to follow', kind='secondary'),
                     ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary'),
-                    ui.button_link('/payments/spoiled', 'Spoiled receipt', kind='secondary')])
+                    ui.button_link('/payments/spoiled', 'Spoiled receipt', kind='secondary'),
+                    ui.button_link('/payments/cash-out', 'Cash voucher or refund', kind='secondary')])
 
 
 def _account_card(req, c, account, tab):
@@ -597,7 +598,7 @@ def _record_payment(req, c):
     return Redirect(target, ('success', message))
 
 
-_NUMBER_SQL = ('SELECT p.id, p.account_id, p.status, p.amount_cents, p.paid_on, p.payer_name, '
+_NUMBER_SQL = ('SELECT p.id, p.account_id, p.status, p.receipt_no, p.amount_cents, p.paid_on, p.payer_name, '
                "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name FROM payments p JOIN accounts a ON a.id = p.account_id "
                'WHERE p.receipt_type = ? AND p.receipt_no = ?')
 
@@ -625,12 +626,12 @@ def _number_to_use(c, user, receipt_type, number, code, confirmed):
                            'really paid, save it: it is no longer counted as spoiled.', spoiled_code)
     if spoiled_entry:
         spoiled.withdraw(c, user, spoiled_entry, 'Paid after all: recorded as a payment at the cashier')
-    other = c.one(_NUMBER_SQL, (receipt_type, number))
+    other = c.one(_NUMBER_SQL, (receipt_type, number)) or cashier.find_written_otherwise(c, receipt_type, number)
     if other is None:
         return number
     if code not in confirmed:
         status = ', voided' if other['status'] == 'voided' else ''
-        raise NeedsConfirm(f"{receipt_type} {number} is already recorded for {other['name']}: {format_pesos(other['amount_cents'])} on "
+        raise NeedsConfirm(f"{receipt_type} {other['receipt_no']} is already recorded for {other['name']}: {format_pesos(other['amount_cents'])} on "
                            f"{statements.long_date(other['paid_on'])}{status}. If the number was typed wrong, go back and correct it. If the "
                            f'receipt in your hand really has this number, save it: it is recorded as {number}{DUPLICATE_MARKS[0]} and the office '
                            'is told to correct it.', code)
@@ -643,7 +644,7 @@ def _number_to_use(c, user, receipt_type, number, code, confirmed):
 def _check_twin(c, receipt_type, number, code, confirmed):
     twin = None if code in confirmed else cashier.find_twin(c, receipt_type, number)
     if twin:
-        raise NeedsConfirm(f"The number {number} is already recorded as {twin['receipt_type']} {number} for {twin['name']}: "
+        raise NeedsConfirm(f"The number {number} is already recorded as {twin['receipt_type']} {twin['receipt_no']} for {twin['name']}: "
                            f"{format_pesos(twin['amount_cents'])} on {statements.long_date(twin['paid_on'])}. If it is the same receipt, do not "
                            'save it again. If it is another receipt, save it.', code)
 
@@ -921,6 +922,8 @@ def _payment_body(req, months_refused=None):
     with db.connect() as c:
         payment = load_payment(c, req.params['id'])
         check_lines = check_facts(c, payment)
+        refunds = cash_out.of_payment(c, payment['id'])
+        refundable = cash_out.refundable_cents(c, payment) if payment['status'] == 'posted' else 0
         dues_months = cashier.dues_months_of(c, payment) if payment['status'] == 'posted' and req.user['role'] == 'admin' else []
         offered = cashier.dues_periods_offered(c) if dues_months else []
         typed_months = None
@@ -950,6 +953,7 @@ def _payment_body(req, months_refused=None):
              ui.notice('This payment has no homeowner yet.', 'warn', action=ui.button_link(f"/payments/to-settle/{payment['id']}", 'Choose the homeowner'))
              if is_unnamed and payment['status'] == 'posted' else '',
              ui.facts(facts),
+             _refunds_section(payment, refunds, refundable, is_unnamed),
              ui.section('Leave a note for the office', note_form(req, payment_id=payment['id']),
                         lead='Something wrong with this receipt? It stays on Cashier > To settle until it is done.')]
     if dues_months:
@@ -969,6 +973,20 @@ def _payment_body(req, months_refused=None):
             'Let the number be used again', confirm='The voided payment stays on record under a marked number, and the cashier can record a '
                                                     'real payment with this receipt number. Continue?')))
     return ui.join(parts)
+
+
+def _refunds_section(payment, refunds, refundable, is_unnamed):
+    """Money of this receipt given back, and the button to give some back (a court booking cancelled, say)."""
+    rows = [[ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">CV {ui.esc(r["voucher_no"])}</a>'), statements.long_date(r['paid_on']),
+             r['particulars'], ui.money(r['amount_cents']),
+             ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Paid out', 'success')] for r in refunds]
+    button = (ui.button_link(f"/payments/cash-out?kind=refund&payment={payment['id']}", 'Give money back (refund)', kind='secondary')
+              if refundable > 0 and not is_unnamed else '')
+    if not rows and not button:
+        return ''
+    table = ui.table(['Voucher', 'Date', 'Why', 'Amount', 'Status'], rows, numeric_cols=(3,), fixed_order=True) if rows else ''
+    return ui.section('Refunds', ui.join([table, button]),
+                      lead=f'{ui.money(refundable)} of this receipt can still be given back.' if rows and refundable > 0 else '')
 
 
 def _dues_months_section(req, payment, months, offered, refused=None, typed_months=None):
@@ -1045,8 +1063,11 @@ def void_payment(req, c):
 
 def void_posted(c, user, payment, reason, *, reverts_id=None):
     """Void one payment; False when it already was. Every line it posted goes back with it."""
+    if cash_out.standing_refunds(c, payment['id']):
+        # Voiding would take the money off its day while the refund already paid it out of the drawer or petty cash.
+        raise UserError(f'{receipts.receipt_label(payment)} was refunded. Void the refund first (Cashier > Cash out), then this receipt.')
     if not c.transition('payments', payment['id'], 'status', 'posted', 'voided',
-                        {'void_reason': reason, 'voided_by': user['id'], 'voided_at': db.now()}):
+                        {'void_reason': reason, 'voided_by': user['id'] if user else None, 'voided_at': db.now()}):
         return False
     # The receipt's payment lines and the dues months / miscellaneous charge it created go back together.
     reverse_lines(c, 'payment_id', payment['id'], f"Void {receipts.receipt_label(payment)}: {reason}", user)

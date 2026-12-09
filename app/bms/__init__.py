@@ -49,6 +49,7 @@ def bootstrap(env=None):
         _run_startup_maintenance(c)
     _fees_to_ar()
     _settle_excel_days()
+    _void_recorded_twice()
     _add_sealed_member_list()
     return settings
 
@@ -135,6 +136,22 @@ def _settle_excel_days():
         print(f'{fixed:,} receipts dated before November 21 put right: Excel had already counted them.', flush=True)
     if left:
         print(f'{left:,} receipts dated before November 21 need the developer: older balances would take their money.', flush=True)
+
+
+def _void_recorded_twice():
+    """A workbook receipt recorded again beside the same receipt typed at the cashier with zeros in front of its number is
+    voided (importer/cashbook.py, void_recorded_twice). Its own transaction; it never stops the server from starting."""
+    from . import db
+    from .importer import cashbook
+    from .routes.payments import void_posted
+    try:
+        with db.transaction() as c:
+            voided = cashbook.void_recorded_twice(c, void_posted)
+    except Exception as error:  # noqa: BLE001 - reported on the console and tried again at the next start
+        print(f'Receipts recorded twice were not voided: {error}', flush=True)
+        return
+    if voided:
+        print(f'{voided:,} receipts from Excel voided: the cashier had typed the same receipt with zeros in front.', flush=True)
 
 
 def _add_sealed_member_list():

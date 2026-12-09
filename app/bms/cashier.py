@@ -22,6 +22,7 @@ DUES_MONTHS_BACK = 24          # how far back a receipt that names its months ma
 PREPAID_MONTHS_BACK = 120      # dues paid before the system: every month this far back counts as paid, past any receipt's reach
 MAX_MISC_DETAILS = 120
 MAX_PAYER_NAME = 120
+MAX_PADDED_DIGITS = 12          # the longest receipt number written with zeros in front
 WATER_MEMO = 'Water bill and balance'
 # Payers who are not homeowners (court, pool and hall rentals) are kept on one hidden account, made the first time it
 # is needed. A fixed id, so every office and every copy of the records uses the same one.
@@ -90,14 +91,39 @@ def unused_number(c, receipt_type, number, marks):
     return next((number + mark for mark in marks if not find_receipt(c, receipt_type, number + mark)), None)
 
 
+def number_forms(number):
+    """Every way one receipt number is written: the pads print zeros in front ("AR 0651") that Excel drops ("651")."""
+    bare = number.lstrip('0')
+    if not (number.isascii() and number.isdigit() and bare):
+        return (number,)
+    return tuple(bare.zfill(width) for width in range(len(bare), max(MAX_PADDED_DIGITS, len(number)) + 1))
+
+
+def _in_forms(number):
+    forms = number_forms(number)
+    return f"IN ({', '.join('?' * len(forms))})", forms
+
+
+def find_written_otherwise(c, receipt_type, number):
+    """The posted payment on this paper whose number is this one with other zeros in front, or None."""
+    others = [form for form in number_forms(number) if form != number]
+    if not others:
+        return None
+    return c.one("SELECT p.id, p.account_id, p.status, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, p.payer_name, "
+                 "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name FROM payments p JOIN accounts a ON a.id = p.account_id "
+                 f"WHERE p.receipt_type = ? AND p.status = 'posted' AND p.receipt_no IN ({', '.join('?' * len(others))}) "
+                 'ORDER BY p.created_at LIMIT 1', (receipt_type, *others))
+
+
 def find_twin(c, receipt_type, number):
     """The posted dues or miscellaneous payment with this number on another kind of paper, or None. The papers of dues and
     fees have number series of their own, but the same receipt is easily typed once as SI and once as AR."""
+    same_number, forms = _in_forms(number)
     return c.one("SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name "
                  'FROM payments p JOIN accounts a ON a.id = p.account_id '
-                 "WHERE p.receipt_no = ? AND p.receipt_type IN ('SI', 'AR', 'OR') AND p.receipt_type <> ? AND p.status = 'posted' AND EXISTS "
+                 f"WHERE p.receipt_no {same_number} AND p.receipt_type IN ('SI', 'AR', 'OR') AND p.receipt_type <> ? AND p.status = 'posted' AND EXISTS "
                  "(SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.kind = 'payment' AND l.applies_to IN ('dues', 'misc')) "
-                 'ORDER BY p.created_at LIMIT 1', (number, receipt_type))
+                 'ORDER BY p.created_at LIMIT 1', (*forms, receipt_type))
 
 
 def last_receipt_no(c, receipt_type, purpose):

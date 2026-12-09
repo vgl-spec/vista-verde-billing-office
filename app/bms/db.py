@@ -33,6 +33,7 @@ STATE_ORDER = {
     ('payments', 'status'): ('posted', 'voided'),
     ('cash_drawer_closings', 'status'): ('posted', 'voided'),  # local only; registered so voids use c.transition
     ('cash_drawer_takeouts', 'status'): ('posted', 'voided'),  # local only, as above
+    ('cash_outs', 'status'): ('posted', 'voided'),  # local only, as above
     ('cashier_notes', 'status'): ('open', 'done'),  # local only, as above
     ('spoiled_receipts', 'status'): ('spoiled', 'withdrawn'),  # local only, as above
 }

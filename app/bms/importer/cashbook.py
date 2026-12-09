@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
-from .. import UserError, audit, cashier, db, ledger, prepaid
+from .. import UserError, audit, cashier, db, ledger, prepaid, statements
 from ..money import format_pesos
 from .workbook import period_words
 
@@ -228,8 +228,12 @@ class Matcher:
 
 def stage(c, rows, filename, user):
     """Keep the receipts for checking. Returns {'new', 'updated', 'recorded'}: a payment already recorded is never changed."""
-    recorded = {(p['receipt_type'], p['receipt_no']): p['id'] for p in c.all(
-        'SELECT id, receipt_type, receipt_no FROM payments')}
+    payments = c.all('SELECT id, status, receipt_type, receipt_no, amount_cents, paid_on FROM payments')
+    recorded = {(p['receipt_type'], p['receipt_no']): p['id'] for p in payments}
+    written_otherwise = {}   # (paper, number without zeros in front) -> posted payments: "651" in Excel is AR 0651 on the pad
+    for payment in payments:
+        if payment['status'] == 'posted':
+            written_otherwise.setdefault((payment['receipt_type'], payment['receipt_no'].lstrip('0')), []).append(payment)
     known = {(r['receipt_type'], r['receipt_no']): r for r in c.all('SELECT * FROM cashbook_rows')}
     twins = _twins(c)
     matcher, now, counts = Matcher(c), db.now(), Counter(new=0, updated=0, recorded=0)
@@ -237,8 +241,9 @@ def stage(c, rows, filename, user):
         key = (row.receipt_type, row.receipt_no)
         old = known.get(key) or {'id': None, 'payment_id': '', 'is_picked': 0, 'is_not_twin': 0, 'account_id': None}
         is_asked = row.fund != 'water' and not old['is_not_twin']
-        twin = next((p for p in twins.get(row.receipt_no, ()) if p['receipt_type'] != row.receipt_type), None) if is_asked else None
-        payment_id = old['payment_id'] or recorded.get(key, '') or (twin['id'] if _is_same(twin, row) else '')
+        twin = next((p for p in twins.get(row.receipt_no.lstrip('0'), ()) if p['receipt_type'] != row.receipt_type), None) if is_asked else None
+        same = next((p for p in written_otherwise.get((row.receipt_type, row.receipt_no.lstrip('0')), ()) if _is_same(p, row)), None)
+        payment_id = old['payment_id'] or recorded.get(key, '') or (same or {}).get('id', '') or (twin['id'] if _is_same(twin, row) else '')
         values = {**{name: getattr(row, name) for name in ('paid_on', 'fund', 'source', 'payer_name', 'phase', 'particulars', 'method',
                                                            'amount_cents', 'problem')},
                   'amounts': json.dumps(row.amounts, sort_keys=True), 'filename': filename[:200], 'uploaded_at': now,
@@ -258,13 +263,14 @@ def stage(c, rows, filename, user):
 
 
 def _twins(c):
-    """{number: [the dues and miscellaneous payments recorded with it, oldest first]}: cashier.find_twin for a whole workbook."""
+    """{number without zeros in front: [the dues and miscellaneous payments recorded with it, oldest first]}: cashier.find_twin
+    for a whole workbook."""
     found = {}
     for payment in c.all(
             "SELECT p.id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on FROM payments p WHERE p.status = 'posted' "
             "AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.kind = 'payment' AND l.applies_to IN ('dues', 'misc')) "
             'ORDER BY p.created_at'):
-        found.setdefault(payment['receipt_no'], []).append(payment)
+        found.setdefault(payment['receipt_no'].lstrip('0'), []).append(payment)
     return found
 
 
@@ -272,6 +278,11 @@ def _is_same(twin, row):
     """Same number, amount and day: the same receipt, typed at the cashier with another kind of paper."""
     amount, day = (row['amount_cents'], row['paid_on']) if isinstance(row, dict) else (row.amount_cents, row.paid_on)
     return twin is not None and twin['amount_cents'] == amount and twin['paid_on'] == day
+
+
+def _number_taken(payment):
+    return (f"{payment['receipt_type']} {payment['receipt_no']} is already recorded for {payment['name']}: {format_pesos(payment['amount_cents'])} on "
+            f"{statements.long_date(payment['paid_on'])}. Check the number on the paper copy.")
 
 
 def _typed_with_another_number(c, row):
@@ -318,6 +329,12 @@ def _load(c, user, where, action, record):
     for row in rows:
         # The claim and the payment are one transaction: a second press finds the row taken and records nothing.
         if not c.update('cashbook_rows', row['id'], {'payment_id': SAVING}, only_if={'payment_id': ''}):
+            continue
+        same = cashier.find_written_otherwise(c, row['receipt_type'], row['receipt_no'])
+        if same:   # typed at the cashier with the zeros the pad prints ("651" in Excel is AR 0651)
+            is_same = _is_same(same, row)
+            c.update('cashbook_rows', row['id'], {'payment_id': same['id'], 'note': ''} if is_same else {'payment_id': '', 'note': _number_taken(same)})
+            held += not is_same
             continue
         twin = cashier.find_twin(c, row['receipt_type'], row['receipt_no']) if row['fund'] != 'water' and not row['is_not_twin'] else None
         if twin and _is_same(twin, row):  # typed at the cashier since the upload
@@ -421,6 +438,32 @@ def fees_to_ar(c):
                   reason='Miscellaneous payments in the cashier workbook are on the AR pad (office, December 8, 2026).')
     return len(payments)
 
+
+
+def void_recorded_twice(c, void):
+    """Void the workbook copy of a receipt the cashier also typed with the zeros the pad prints in front of the number (Excel
+    "651", cashier AR 0651): same paper, homeowner, day and amount. Before 2026-12-09 the two numbers were not compared, so
+    both were recorded and the day's collection counted the receipt twice. The cashier's payment stays (its cash was counted
+    in the drawer) and the workbook row points to it from now on. `void` is routes.payments.void_posted. Returns how many;
+    runs at every start and finds nothing once done."""
+    payments = c.all("SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, p.status, r.id AS row_id "
+                     "FROM payments p LEFT JOIN cashbook_rows r ON r.payment_id = p.id WHERE p.status = 'posted'")
+    def same_receipt(payment):
+        return (payment['receipt_type'], payment['receipt_no'].lstrip('0'), payment['account_id'], payment['paid_on'], payment['amount_cents'])
+    typed = {}
+    for payment in payments:
+        if payment['row_id'] is None:
+            typed.setdefault(same_receipt(payment), []).append(payment)
+    voided = 0
+    for payment in payments:
+        kept = next((other for other in typed.get(same_receipt(payment), ()) if other['receipt_no'] != payment['receipt_no']), None)
+        if payment['row_id'] is None or kept is None:
+            continue
+        label = f"{kept['receipt_type']} {kept['receipt_no']}"
+        if void(c, None, payment, f'Recorded twice: the same receipt was typed at the cashier as {label} (Excel left out the zeros in front)'):
+            voided += 1
+        c.update('cashbook_rows', payment['row_id'], {'payment_id': kept['id']})
+    return voided
 
 
 def last_month_named(particulars):

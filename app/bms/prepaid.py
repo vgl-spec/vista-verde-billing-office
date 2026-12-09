@@ -133,14 +133,16 @@ def _read_statements(book, data, filename, dues_cents):
 
 def covered_until(text):
     """('YYYY-MM', year guessed) for the last month of "JAN 2026 - DEC 2026" / "JUL . 2025 - AUG. 2026"; ('', False) when
-    no month with a year can be read. A last month without a year takes the year of the month before it, or the next."""
+    no month with a year can be read. A last month without a year takes the year of the month before it, or the next. A
+    range never ends before it starts: "NOV 2026 - OCT 2026" is a slip for OCT 2027 (office, SI 102033), so that year is
+    guessed the same way."""
     months = [(_MONTH_NUMBERS[name[:3].upper()], int(year) if year else None) for name, year in _MONTH.findall(text)]
     if not months:
         return '', False
     month, year = months[-1]
-    if year:
-        return f'{year:04d}-{month:02d}', False
     earlier = [(m, y) for m, y in months[:-1] if y]
+    if year and not (earlier and (year, month) < earlier[-1][::-1]):
+        return f'{year:04d}-{month:02d}', False
     if not earlier:
         return '', False
     start_month, start_year = earlier[-1]
