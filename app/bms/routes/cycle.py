@@ -276,8 +276,21 @@ def sync_drafts_alert(c, period):
 
 # --- route sheets ---------------------------------------------------------------------------------
 
+# How the homeowners are listed on a reading sheet (office, 2026-12-10: by name, A to Z). key -> (words, ORDER BY).
+SHEET_ORDERS = {'account': ('Account number', 'a.account_no'), 'name': ('Name, A to Z', 'LOWER(a.name), a.account_no')}
+
+
+def _sheet_order_form(action, order, hidden=()):
+    """The order of the sheet, chosen before printing; a choice reloads the page (app.js, form.filters)."""
+    inputs = ''.join(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">' for name, value in hidden)
+    return ui.join([ui.raw(f'<form class="form filters no-print" method="get" action="{ui.esc(action)}">{inputs}'),
+                    ui.select('List the homeowners by', 'order', [(key, words) for key, (words, _) in SHEET_ORDERS.items()], value=order),
+                    ui.raw('<noscript><button class="btn btn-secondary" type="submit">Show</button></noscript></form>')])
+
+
 @route('GET', '/cycle/routes', roles=READ_ROLES)
 def route_sheets(req):
+    order = req.list_filter('order', SHEET_ORDERS, 'account')
     with db.connect() as c:
         period = billing.current_period(c)
         phases = load_phases(c)
@@ -285,12 +298,13 @@ def route_sheets(req):
             f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} GROUP BY a.phase_id')}
     # One sheet per phase (Phase 1D first), so each reader's pile stays within one phase.
     rows = [[phase['name'], f"{counts[phase['id']]:,}", ui.button_link(
-        '/cycle/routes/print?' + urlencode({'phase': phase['id']}), 'Open printable sheet', kind='secondary')]
+        '/cycle/routes/print?' + urlencode({'phase': phase['id'], 'order': order}), 'Open printable sheet', kind='secondary')]
         for phase in phases if counts.get(phase['id'])]
     every = [ui.raw('<strong>All phases</strong>'), f'{sum(counts.values()):,}',
-             ui.button_link('/cycle/routes/print?phase=all', 'Open printable sheet')] if len(rows) > 1 else None
+             ui.button_link('/cycle/routes/print?' + urlencode({'phase': 'all', 'order': order}), 'Open printable sheet')] if len(rows) > 1 else None
     body = ui.join([
         ui.heading('Print reading sheets', f'For the meter reader · {statements.month_label(period)}', crumbs=[CYCLE_CRUMB, 'Reading sheets']),
+        _sheet_order_form('/cycle/routes', order),
         ui.table(['Phase', 'Homeowners', ''], rows, numeric_cols=(1,), foot=every, empty='No active homeowners yet.'),
     ])
     return req.page('Reading sheets', body, active='cycle')
@@ -304,8 +318,9 @@ def route_sheet_print(req):
         phases = load_phases(c)
         phase_id = req.query.get('phase', 'all')
         phase_sql, phase_params = _phase_clause(phase_id, phases)
+        order = req.list_filter('order', SHEET_ORDERS, 'account')
         homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE {billing.ON_WATER}{phase_sql} '
-                           'ORDER BY a.account_no', phase_params)
+                           f'ORDER BY {SHEET_ORDERS[order][1]}', phase_params)
         ctx = load_reading_context(c, [a['id'] for a in homeowners], period)
     phase_name = next((p['name'] for p in phases if p['id'] == phase_id), 'All phases')
     e = ui.esc
@@ -317,7 +332,8 @@ def route_sheet_print(req):
     title = f"Meter reading sheet – {phase_name} – {statements.month_label(period)}"
     crumbs = ui.crumbs([CYCLE_CRUMB, ('Reading sheets', '/cycle/routes'), phase_name])
     page = ui.raw(f"""<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print this sheet</button>
-<a class="btn btn-secondary" href="/cycle/routes">Back</a></div>
+<a class="btn btn-secondary" href="/cycle/routes?{e(urlencode({'order': order}))}">Back</a>
+{_sheet_order_form('/cycle/routes/print', order, [('phase', phase_id)])}</div>
 <article class="doc route-sheet">
 <header class="soa-head"><div class="soa-org"><img class="soa-logo" src="/assets/vistaverde-logo.png" alt="" width="56" height="56">
 <div><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-line">{e(title)}</p></div></div>

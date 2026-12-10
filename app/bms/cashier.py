@@ -567,6 +567,51 @@ def change_dues_months(c, user, payment, periods, reason):
     return True
 
 
+def settle_off_statement(c, user, payment, reason):
+    """A receipt that paid bills the office's Excel statement had already taken off (office, 2026-12-10: a receipt of
+    November 21 for the July to September bills, while the statement printed that day still asked for all of its lines).
+    Its money goes to a "settled in Excel" charge of its own, one per purpose, older than every other line, and the lines
+    of the statement it had paid are owed again. The receipt, its payment lines and the cash stay as they are (day totals
+    sum them): the statement lines a line was tied to (pays_id) are taken back and posted again unchanged, which frees
+    that money to pay the settled charge. Refused when the receipt made charges of its own (dues months, fees, an earlier
+    settlement), or when another receipt also paid one of those lines."""
+    if payment['status'] != 'posted':
+        raise UserError('This payment is voided. Only a posted receipt can be put on bills already off the Excel statement.')
+    entries = account_entries(c, payment['account_id'])
+    reversed_ids = {e['reverses_id'] for e in entries if e['reverses_id']}
+    standing = [e for e in entries if e['kind'] != 'reversal' and e['id'] not in reversed_ids]
+    if any(e['payment_id'] == payment['id'] and e['amount_cents'] > 0 for e in standing):
+        raise UserError('This receipt already made charges of its own (dues months, fees or bills settled in Excel), so it is '
+                        'not changed here. Void it and record it again if it is wrong.')
+    lines = [e for e in standing if e['payment_id'] == payment['id'] and e['kind'] == 'payment']
+    paid = {}
+    for line in lines:
+        purpose = line['applies_to'] or 'bill'
+        if purpose not in ('bill', 'dues'):
+            raise UserError('Only water bill and monthly dues receipts can be put on bills already off the Excel statement.')
+        paid[purpose] = paid.get(purpose, 0) - line['amount_cents']
+    charges = {e['id']: e for e in standing if e['amount_cents'] > 0}
+    tied = {line['pays_id'] for line in lines if line['pays_id'] in charges}
+    if any(e['pays_id'] in tied and e['payment_id'] != payment['id'] for e in standing if e['kind'] == 'payment'):
+        raise UserError('Another receipt also paid the statement lines this receipt paid, so they cannot be freed here.')
+    # Older than every line on the account, so the freed money pays it before anything the statement asks for.
+    period = statements.add_months(min(ledger.charge_period(e) for e in charges.values()), -1)
+    words = f'paid with {payment["receipt_type"]} {payment["receipt_no"]}, already off the Excel statement'
+    for charge_id in sorted(tied):
+        charge = charges[charge_id]
+        ledger.reverse(c, charge_id, f'Owed again: {words}', user)
+        ledger.post(c, payment['account_id'], charge['kind'], charge['amount_cents'], period=charge['period'], memo=charge['memo'],
+                    user=user, bill_id=charge['bill_id'], posted_on=charge['posted_on'], applies_to=charge['applies_to'])
+    settled = {}
+    for purpose, cents in sorted(paid.items()):
+        memo = f'{SETTLED_IN_EXCEL if purpose == "bill" else DUES_SETTLED_IN_EXCEL}: {words}'
+        settled[purpose] = cents
+        ledger.post(c, payment['account_id'], 'opening', cents, period=period, memo=memo, user=user, payment_id=payment['id'],
+                    posted_on=payment['paid_on'], applies_to=purpose)
+    audit.log(c, user, 'payment.off_statement', 'payment', payment['id'], None,
+              {'settled_cents': settled, 'lines_owed_again': len(tied)}, reason=reason)
+
+
 def _dues_open_by_period(entries):
     """{billing month: [unpaid monthly dues charges of that month]}. Dues brought from Excel as one balance have no
     month of their own; they are paid with an amount."""

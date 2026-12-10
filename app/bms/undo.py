@@ -379,6 +379,7 @@ NOT_UNDOABLE = {
     'payment.excel_days': 'Done by an update: Excel had already counted this receipt. If it had not, void the payment and record it again.',
     'payment.paper': 'Done by an update: the receipt was written on that paper. If it was not, void the payment and record it again.',
     'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
+    'payment.off_statement': 'Void the payment and record it again: the statement lines it paid stay owed.',
     'receipt.unspoil': 'Record the receipt as spoiled again (Payments > Spoiled receipts).',
     'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',
     'bill.discard_drafts': 'Press “Make draft bills” on the Bills page to make them again.',

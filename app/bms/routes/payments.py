@@ -952,6 +952,15 @@ def _payment_body(req, months_refused=None):
                         lead='Something wrong with this receipt? It stays on Cashier > To settle until it is done.')]
     if dues_months:
         parts.append(_dues_months_section(req, payment, [row['period'] for row in dues_months], offered, months_refused, typed_months))
+    if payment['status'] == 'posted' and req.user['role'] == 'admin' and not is_unnamed and not payment['is_hidden']:
+        parts.append(ui.section('Paid bills already off the Excel statement', ui.form(
+            f"/payments/{payment['id']}/off-statement", req.user['csrf'],
+            ui.reason(hint='Required. For example: the receipt paid July to September; the November statement printed that day '
+                           'still asks for all of its lines.'),
+            'Put on bills already settled in Excel', confirm='Put this receipt on bills Excel had already taken off? The lines of '
+                                                              'the statement it paid are owed again. The receipt and its cash stay the same.'),
+            lead='Only when this receipt paid older bills that the office’s Excel statement no longer lists. Its money then stays on '
+                 'those bills, and the homeowner owes the statement as printed.'))
     if payment['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this payment', ui.form(
             f"/payments/{payment['id']}/void", req.user['csrf'],
@@ -1019,6 +1028,14 @@ def change_dues_months(req, c):
     if not changed:
         return Redirect(target, ('info', 'The receipt already pays these months. Nothing was changed.'))
     return Redirect(target, ('success', f'The dues months of receipt {receipts.receipt_label(payment)} were changed.'))
+
+
+@route('POST', '/payments/{id}/off-statement', roles=ADMIN_ONLY, reason=True)
+def settle_off_statement(req, c):
+    payment = load_payment(c, req.params['id'])
+    cashier.settle_off_statement(c, req.user, payment, req.text('reason', 'Reason', limit=ui.REASON_MAX))
+    return Redirect(f"/payments/{payment['id']}", ('success', f'Receipt {receipts.receipt_label(payment)} now pays bills already settled '
+                                                              'in Excel. The statement lines it had paid are owed again.'))
 
 
 FREED_MARK = '-VOID'

@@ -1136,6 +1136,21 @@
   }
 
   // Typed readings live only in the page until Save; a sort link or Next would throw them away.
+  // Add homeowner: choosing the phase puts its next account number in the box (office, 2026-12-10), unless the person
+  // typed a number of their own. The server still refuses a number already used in the phase.
+  function setupNextAccountNo() {
+    const phase = document.querySelector('select[data-next-numbers]');
+    const box = phase && phase.form ? phase.form.querySelector('input[name="account_no"]') : null;
+    if (!box) return;
+    const numbers = JSON.parse(phase.getAttribute('data-next-numbers'));
+    let suggested = '';
+    phase.addEventListener('change', () => {
+      if (box.value.trim() !== '' && box.value !== suggested) return;
+      suggested = numbers[phase.value] || '';
+      box.value = suggested;
+    });
+  }
+
   function setupUnsavedGuard() {
     let dirty = false;
     document.addEventListener('input', (event) => {
@@ -1236,6 +1251,7 @@
     setupDialogs();
     setupUnsavedGuard();
     setupSelectAll();
+    setupNextAccountNo();
     document.querySelectorAll('[data-print]').forEach((button) => {
       button.addEventListener('click', () => window.print());
     });

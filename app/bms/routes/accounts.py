@@ -134,14 +134,36 @@ def load_phases(c, *, water=False):
 
 # --- add ---------------------------------------------------------------------------------------------------------
 
+ACCOUNT_NO_DIGITS = 4   # 1D-0785: the office's numbers carry four digits
+
+
+def next_account_numbers(c, phases):
+    """{phase id: the account number after the highest one of that phase} (office, 2026-12-10: 1D-0... typed again and
+    again). Only numbers written the office's way, phase code + "-" + digits, count; archived homeowners keep theirs."""
+    taken = {}
+    for row in c.all('SELECT phase_id, account_no FROM accounts'):
+        taken.setdefault(row['phase_id'], []).append(row['account_no'])
+    numbers = {}
+    for phase in phases:
+        prefix = f"{phase['code']}-"
+        found = [no[len(prefix):] for no in taken.get(phase['id'], []) if no.startswith(prefix) and no[len(prefix):].isdigit()]
+        last = max(found, key=int, default='0')
+        numbers[phase['id']] = f'{prefix}{int(last) + 1:0{max(ACCOUNT_NO_DIGITS, len(last))}d}'
+    return numbers
+
+
 @route('GET', '/accounts/new', roles=EDIT_ROLES)
 def new_account_page(req):
     with db.connect() as c:
         phases = load_phases(c)
+        next_numbers = next_account_numbers(c, phases)
     fields = ui.join([
         # Nothing preselected: a new homeowner must never land in the first phase of the list by accident.
-        ui.select('Phase', 'phase_id', [('', 'Choose the phase'), *((p['id'], p['name']) for p in phases)]),
-        ui.field('Account number', 'account_no', hint='The number used in the Excel sheet.'),
+        # data-next-numbers: app.js puts the phase's next account number in the box when a phase is chosen.
+        ui.select('Phase', 'phase_id', [('', 'Choose the phase'), *((p['id'], p['name']) for p in phases)],
+                  attrs=f"data-next-numbers='{json.dumps(next_numbers)}'"),
+        ui.field('Account number', 'account_no', hint='Filled with the next number of the phase when you choose it. Change it when the '
+                                                      'Excel sheet uses another number.'),
         _shared_fields({}),
         ui.field('Meter number', 'meter_no', required=False),
         ui.field('Starting meter reading', 'start_reading', required=False, hint='Needed only when a meter number is entered.', attrs='inputmode="decimal"'),
