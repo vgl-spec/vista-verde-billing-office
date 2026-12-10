@@ -9,7 +9,7 @@ from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cas
 from ..http import DATE_PATTERN, HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, format_reading, parse_pesos, parse_reading
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
-from .accounts import LISTED, load_phases, office_notes, phase_field, search_clause
+from .accounts import LISTED, dues_month_fields, load_phases, office_notes, phase_field, search_clause
 from . import cycle, drawer
 from .signatures import signature_url
 
@@ -244,15 +244,6 @@ def _dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid='')
         ui.raw(f"<div class=\"pay-parts\" data-dues-range data-dues-costs='{json.dumps(costs_by_month)}'>"),
         *dues_month_fields(offered, first, last, hint),
         ui.raw('<p class="pay-total">Months paid: <output data-dues-summary>—</output></p></div>')])
-
-
-def dues_month_fields(offered, first, last, hint='', *, one_year=True):
-    """From and To as month calendars (dues months), limited to the months a receipt may name; on a new receipt To stays
-    in From's year (cashier.dues_range)."""
-    bounds = (f'min="{statements.dues_month(offered[0])}" max="{statements.dues_month(offered[-1])}"')
-    same_year = ' data-same-year' if one_year else ''
-    return [ui.field('From', 'dues_from', type='month', value=statements.dues_month(first), attrs=bounds),
-            ui.field('To', 'dues_to', type='month', value=statements.dues_month(last), hint=hint, attrs=bounds + same_year)]
 
 
 def _dues_amount_field():

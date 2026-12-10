@@ -1,10 +1,11 @@
 """Homeowner accounts: search, add, edit and the account page with its ledger."""
+import json
 import math
 from datetime import datetime
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
 
 READ_ROLES = ('admin', 'staff', 'cashier')
@@ -300,6 +301,7 @@ def account_detail(req):
             'SELECT period, previous, present, flag FROM readings WHERE account_id = ? ORDER BY period DESC LIMIT ?',
             (account_id, READING_ROWS_SHOWN))
         newest_month = statements.add_months(billing.current_period(c), -1)
+        old_dues = old_dues_months(c, account_id) if req.user['role'] == 'admin' else None
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
@@ -334,7 +336,7 @@ def account_detail(req):
         ui.section('Notes from the old records', ui.table(
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
-        _old_balance_section(req, account) if req.user['role'] == 'admin' else '',
+        _old_balance_section(req, account, old_dues) if req.user['role'] == 'admin' else '',
         _adjust_section(req, account) if req.user['role'] == 'admin' else '',
         _archive_section(req, account, balance) if can_edit else '',
     ])
@@ -368,11 +370,16 @@ def _type_warning(account, can_edit):
 
 
 ADJUST_DIRECTIONS = (('credit', 'Lower the balance (credit)'), ('charge', 'Raise the balance (charge)'))
+# The part of the balance a correction changes (office, 2026-12-10: dues raised by a correction landed on the water bill,
+# since a line with no part counts as water). value -> words; the value is the ledger purpose (applies_to).
+ADJUST_PARTS = {'bill': 'Water bill (water, system loss, penalty)', 'dues': 'Monthly dues'}
 
 
 def _adjust_section(req, account):
     fields = ui.join([
         ui.select('What to do', 'direction', ADJUST_DIRECTIONS),
+        ui.select('Which part of the balance', 'adjust_part', [('', 'Choose the part'), *ADJUST_PARTS.items()],
+                  hint='Water bill is paid on the Water Bills tab, monthly dues on the Monthly Dues tab.'),
         ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
         ui.reason(hint='Required, kept in the activity log. For example: board approved waiver of Sep penalty.'),
     ])
@@ -389,16 +396,40 @@ OLD_BALANCE_KINDS = {'system_loss': ('System loss', 'bill'), 'water': ('Water bi
                      'dues': ('Monthly dues', 'dues'), 'other': ('Other', 'bill')}
 
 
-def _old_balance_section(req, account):
+OLD_DUES_MEMO = 'Monthly dues (old balance from Excel)'
+
+
+def old_dues_months(c, account_id):
+    """(billing months an old dues balance may name, {dues month: a month's dues, or None when it cannot be added}).
+    Only months an earlier statement collected: the billing month's own dues come with its statement. A month already
+    charged or paid (cashier.charged_dues_periods) is never charged again."""
+    current = billing.current_period(c)
+    offered = [period for period in cashier.dues_periods_offered(c) if period < current]
+    taken = cashier.charged_dues_periods(cashier.account_entries(c, account_id), cashier.prepaid_through(c, account_id))
+    rate = cashier.dues_rate(c)
+    return offered, {statements.dues_month(period): None if period in taken else rate for period in offered}
+
+
+def _old_balance_section(req, account, old_dues):
+    offered, costs = old_dues
+    newest = offered[-1]
     fields = ui.join([
-        ui.select('What is it', 'old_kind', [(key, words) for key, (words, _) in OLD_BALANCE_KINDS.items()]),
+        ui.select('What is it', 'old_kind', [('', 'Choose what it is')] + [(key, words) for key, (words, _) in OLD_BALANCE_KINDS.items()]),
+        # Dues name their months like a dues receipt does, so paying those months at the cashier pays exactly these.
+        ui.raw(f"<div class=\"pay-parts\" data-if=\"old_kind=dues\" data-dues-range data-dues-costs='{json.dumps(costs)}'>"),
+        *dues_month_fields(offered, newest, newest, 'The months of dues still owed on the Excel statement, both counted. '
+                           'A month already charged or paid here cannot be added.', one_year=False),
+        ui.raw('<p class="pay-total">Months owed: <output data-dues-summary>—</output></p></div>'
+               '<div data-if="old_kind=system_loss,water,penalty,other">'),
         ui.field('Which month, as written on the Excel statement', 'old_month', attrs='autocomplete="off" maxlength="60"',
                  hint='For example: AUGUST 2026, OR # 12359. For Other, what it is: Contribution for Maynilad (2 of 18 months)'),
         ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
+        ui.raw('</div>'),
         ui.reason(hint='Required, kept in the activity log. For example: on the November Excel statement, not brought in.'),
     ])
+    # data-sum: app.js shows only the boxes of the kind chosen (data-if) and sends only those.
     form = ui.form(f"/accounts/{account['id']}/old-balance", req.user['csrf'], fields, 'Add old balance',
-                   confirm='Add this old balance? It is owed from now on and shows on the next statement.')
+                   confirm='Add this old balance? It is owed from now on and shows on the next statement.', attrs='data-sum')
     return ui.section('Add an old balance (administrator)', form, lead=(
         'For a balance on the office’s Excel statement that is missing here. One line per month, like the Excel statement. '
         'Water bill, system loss and penalty are paid on the Water Bills tab, monthly dues on the Monthly Dues tab.'))
@@ -408,7 +439,10 @@ def _old_balance_section(req, account):
 def add_old_balance(req, c):
     account = _load_account(c, req.params['id'])
     refuse_archived(account)
-    words, purpose = OLD_BALANCE_KINDS[req.choice('old_kind', OLD_BALANCE_KINDS, 'kind of balance')]
+    kind = req.choice('old_kind', OLD_BALANCE_KINDS, 'kind of balance')
+    if kind == 'dues':
+        return _add_old_dues(req, c, account)
+    words, purpose = OLD_BALANCE_KINDS[kind]
     month = req.text('old_month', 'Which month', limit=60)
     amount = req.pesos('amount', 'Amount')
     if amount <= 0:
@@ -421,6 +455,43 @@ def add_old_balance(req, c):
     audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
               {'amount_cents': amount, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': memo})
     return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}.'))
+
+
+def _add_old_dues(req, c, account):
+    """One dues charge per month named, as a statement charges them (office, 2026-12-10: an old dues balance typed as one
+    amount had no months, so a receipt for those months at the cashier charged them again and left the old balance owed).
+    One activity entry per month, so each can be taken back by itself."""
+    periods = cashier.dues_range(c, req.form.get('dues_from', '').strip(), req.form.get('dues_to', '').strip(), one_year=False)
+    reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
+    offered, costs = old_dues_months(c, account['id'])
+    if periods[-1] > offered[-1]:
+        raise UserError(f'The dues of {_dues_words(periods[-1])} come with the next statement. Choose months up to {_dues_words(offered[-1])}.')
+    taken = [period for period in periods if costs[statements.dues_month(period)] is None]
+    if taken:
+        raise UserError(f'Already charged or paid here: {", ".join(_dues_words(period) for period in taken)}. '
+                        'Choose only the months still owed.')
+    rate = cashier.dues_rate(c)
+    if rate <= 0:
+        raise UserError('The monthly dues rate is not set. Set it in Admin first.')
+    for period in periods:
+        entry_id = ledger.post(c, account['id'], 'dues', rate, period=period, memo=OLD_DUES_MEMO, user=req.user, applies_to='dues')
+        audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
+                  {'amount_cents': rate, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': f'Monthly dues, {_dues_words(period)}'})
+    months = _dues_words(periods[0]) if len(periods) == 1 else f'{_dues_words(periods[0])} to {_dues_words(periods[-1])}'
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Old dues added: {months}, {ui.money(rate * len(periods))}.'))
+
+
+def _dues_words(period):
+    return statements.month_label(statements.dues_month(period))
+
+
+def dues_month_fields(offered, first, last, hint='', *, one_year=True):
+    """From and To as month calendars (dues months), limited to the months a receipt may name; on a new receipt To stays
+    in From's year (cashier.dues_range)."""
+    bounds = (f'min="{statements.dues_month(offered[0])}" max="{statements.dues_month(offered[-1])}"')
+    same_year = ' data-same-year' if one_year else ''
+    return [ui.field('From', 'dues_from', type='month', value=statements.dues_month(first), attrs=bounds),
+            ui.field('To', 'dues_to', type='month', value=statements.dues_month(last), hint=hint, attrs=bounds + same_year)]
 
 
 def refuse_archived(account):
@@ -457,16 +528,18 @@ def adjust_balance(req, c):
     """A controlled balance correction (site visit 4.8): admin only, reason required, a new ledger line, audited."""
     account = _load_account(c, req.params['id'])
     direction = req.choice('direction', [value for value, _ in ADJUST_DIRECTIONS], 'correction')
+    part = req.choice('adjust_part', ADJUST_PARTS, 'part of the balance')
     amount = req.pesos('amount', 'Amount')
     if amount <= 0:
         raise UserError('The amount must be more than zero.')
     reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
     signed = amount if direction == 'charge' else -amount
-    entry_id = ledger.post(c, account['id'], 'adjustment', signed, period=None, memo=reason, user=req.user)
+    entry_id = ledger.post(c, account['id'], 'adjustment', signed, period=None, memo=reason, user=req.user, applies_to=part)
     audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
-              {'amount_cents': signed, 'reason': reason, 'ledger_entry': entry_id})
+              {'amount_cents': signed, 'reason': reason, 'ledger_entry': entry_id, 'part': part})
     word = 'raised' if signed > 0 else 'lowered'
-    return Redirect(f"/accounts/{account['id']}", ('success', f'Balance {word} by {ui.money(amount)}. The reason is in the activity log.'))
+    words = 'Monthly dues' if part == 'dues' else 'Water bill balance'
+    return Redirect(f"/accounts/{account['id']}", ('success', f'{words} {word} by {ui.money(amount)}. The reason is in the activity log.'))
 
 
 def running_balance(entries):

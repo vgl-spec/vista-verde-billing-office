@@ -68,8 +68,9 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
     _check_entry(kind, amount_cents, period)
     if applies_to and applies_to not in PURPOSES:
         raise ValueError(f'Unknown purpose {applies_to!r}; use one of {PURPOSES}.')
-    if applies_to and kind != 'payment' and (amount_cents < 0 or kind not in CHARGE_KINDS | {'opening'}):
-        raise ValueError('Only payments and charges carry a purpose.')
+    # An adjustment names the part it corrects either way (office, 2026-12-10: dues raised by a correction landed on water).
+    if applies_to and kind not in ('payment', 'adjustment') and (amount_cents < 0 or kind not in CHARGE_KINDS | {'opening'}):
+        raise ValueError('Only payments, adjustments and charges carry a purpose.')
     if part not in PARTS:
         raise ValueError(f'Unknown part {part!r}.')
     if pays_id and kind != 'payment':
