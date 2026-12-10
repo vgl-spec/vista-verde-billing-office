@@ -172,6 +172,9 @@
       button.focus();
     });
     if (input.disabled) button.disabled = true;
+    // A box inside a block shown by a choice (app.js data-if) is disabled while hidden; the button must follow it, or it
+    // stays greyed after the block is shown (office, 2026-12-10: From and To of an old dues balance).
+    new MutationObserver(() => sync(picker)).observe(input, { attributes: true, attributeFilter: ['disabled'] });
   }
 
   function sync(picker) {

@@ -1017,14 +1017,15 @@ def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=N
 
 
 def dues_paid_ahead(c, period):
-    """Accounts whose dues of this month are already paid: charged and collected by a receipt (dues paid ahead), or paid
-    before the system in the Excel days (accounts.dues_prepaid_through, prepaid.py). Their statement must not charge the
-    same month again."""
-    by_receipt = {row['account_id'] for row in c.all(
-        "SELECT l.account_id FROM ledger_entries l WHERE l.kind = 'dues' AND l.period = ? AND l.payment_id IS NOT NULL "
+    """Accounts whose dues of this month are already charged outside a statement: by a receipt (dues paid ahead) or as an
+    old balance typed by month (accounts.old_dues_months), or paid before the system in the Excel days
+    (accounts.dues_prepaid_through, prepaid.py). Their statement must not charge the same month again."""
+    charged = {row['account_id'] for row in c.all(
+        "SELECT l.account_id FROM ledger_entries l WHERE l.kind = 'dues' AND l.period = ? "
+        'AND (l.payment_id IS NOT NULL OR l.bill_id IS NULL) '
         'AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', (period,))}
     before_the_system = {row['id'] for row in c.all("SELECT id FROM accounts WHERE dues_prepaid_through <> '' AND dues_prepaid_through >= ?", (period,))}
-    return by_receipt | before_the_system
+    return charged | before_the_system
 
 
 @route('POST', '/cycle/bills/make', roles=EDIT_ROLES)

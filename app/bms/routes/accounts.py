@@ -401,10 +401,14 @@ OLD_DUES_MEMO = 'Monthly dues (old balance from Excel)'
 
 def old_dues_months(c, account_id):
     """(billing months an old dues balance may name, {dues month: a month's dues, or None when it cannot be added}).
-    Only months an earlier statement collected: the billing month's own dues come with its statement. A month already
-    charged or paid (cashier.charged_dues_periods) is never charged again."""
+    Only months a statement already collected: those before the billing month, and the billing month itself once its
+    statements are issued (office, 2026-12-10: November issued, October's dues missing from one statement). A month
+    already charged or paid (cashier.charged_dues_periods) is never charged again; a statement made later for one of
+    these months leaves its dues out (cycle.dues_paid_ahead)."""
     current = billing.current_period(c)
-    offered = [period for period in cashier.dues_periods_offered(c) if period < current]
+    issued = c.scalar("SELECT MAX(period) FROM bills WHERE status = 'issued'") or ''
+    last = min(current, max(statements.add_months(current, -1), issued))
+    offered = [period for period in cashier.dues_periods_offered(c) if period <= last]
     taken = cashier.charged_dues_periods(cashier.account_entries(c, account_id), cashier.prepaid_through(c, account_id))
     rate = cashier.dues_rate(c)
     return offered, {statements.dues_month(period): None if period in taken else rate for period in offered}
