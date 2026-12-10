@@ -125,9 +125,12 @@ def name_page(req):
              ui.field('Find the homeowner: name, account number or address', 'q', type='search', value=search, attrs='autofocus autocomplete="off"'),
              ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Find</button></div></form>')]
     if results:
-        choices = [(a['id'], f"{a['name']} · {a['account_no']} · {a['address']} · {ui.money(a['balance_cents'])}") for a in results]
+        choices = [(a['id'], f"{a['name']} · {a['account_no']} · {a['address']} · {_owes(a['balance_cents'])}") for a in results]
+        # The office read the balance as the bill this receipt paid and found most of them "not matching" (2026-12-10).
         parts.append(ui.form(action, req.user['csrf'], ui.join([
-            ui.select('Homeowner', 'account_id', [('', 'Choose ...')] + choices), ui.remarks()]), 'This is the homeowner'))
+            ui.select('Homeowner', 'account_id', [('', 'Choose ...')] + choices,
+                      hint='The amount after each name is all that homeowner owes today, not the bill of this receipt. '
+                           'Choose by the name, account number and address.'), ui.remarks()]), 'This is the homeowner'))
     else:
         parts.append(ui.notice('Nobody matches that search. Check the spelling.' if search else
                                'No homeowner fits by name or amount. Search above. If the homeowner is not in the system yet, leave this payment '
@@ -210,6 +213,12 @@ def note_done(req, c):
         raise NotFound('That note was not found.')
     done = cashier.settle_note(c, req.user, req.params['id'])
     return Redirect(f'{HOME}?show=notes', ('success', 'Marked as done.') if done else ('info', 'This note was already marked as done.'))
+
+
+def _owes(cents):
+    if cents > 0:
+        return f'owes {ui.money(cents)}'
+    return 'owes nothing' if cents == 0 else f'{ui.money(-cents)} credit'
 
 
 def _int(text):
