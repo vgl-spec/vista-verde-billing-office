@@ -764,7 +764,7 @@ def _head(title: str) -> str:
     )
 
 
-PRINT_STYLESHEETS = ("print-landscape.css",)
+PRINT_STYLESHEETS = ("print-landscape.css", "print-long-portrait.css")
 
 
 _LAYOUT_HREF = re.compile(r"/(?!/)[A-Za-z0-9/_.-]+\.css(\?v=[0-9a-f]{1,32})?")  # same site: never "//host/..."

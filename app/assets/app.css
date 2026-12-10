@@ -1127,6 +1127,37 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rs-blank { min-width: 7rem; border-left: 1px solid var(--line); }
 .rs-line { min-width: 12rem; border-bottom: 1px solid var(--ink); }
 .rs-foot { margin-top: 0.6rem; color: var(--muted); font-size: 0.85rem; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+/* Notices of meter reading: six slips, 2 across and 3 down, on a long bond sheet (print-long-portrait.css sets the
+   paper: 8.5 x 13 in less its margins leaves 200 x 307 mm). The dashed edges are where the office cuts. */
+.mrn-hint { flex-basis: 100%; color: var(--muted); font-size: 0.9rem; }
+.mrn-doc { max-width: 8.5in; padding: 8mm; }
+.mrn-sheet { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 101mm; }
+.mrn-slip { display: flex; flex-direction: column; gap: 0.8mm; min-width: 0; padding: 3.5mm 5mm 3mm; overflow: hidden;
+            border: 1px dashed var(--line-strong); font-size: 10pt; line-height: 1.25; }
+.mrn-head { display: flex; align-items: center; gap: 3mm; text-align: center; }
+.mrn-head > div { flex: 1; }
+.mrn-logo { width: 13mm; height: auto; }
+.mrn-org { font-size: 8.5pt; font-weight: 700; text-transform: uppercase; }
+.mrn-dept { font-size: 12pt; }
+.mrn-small { font-size: 7.5pt; }
+.mrn-title { margin-top: 1mm; font-weight: 700; text-align: center; text-decoration: underline; text-transform: uppercase; letter-spacing: 0.03em; }
+.mrn-kinds { display: flex; justify-content: space-around; font-weight: 700; }
+.mrn-kind { display: inline-flex; align-items: center; gap: 1.5mm; }
+.mrn-box { position: relative; width: 3.2mm; height: 3.2mm; border: 1px solid var(--ink); }
+/* Drawn, not a character: the print fonts have no tick glyph. */
+.mrn-kind.is-on .mrn-box::after { content: ""; position: absolute; left: 0.9mm; top: -0.3mm; width: 1.1mm; height: 2.3mm;
+                                  border: solid var(--ink); border-width: 0 0.5mm 0.5mm 0; transform: rotate(45deg); }
+.mrn-row { display: grid; grid-template-columns: 22mm 3mm minmax(0, 1fr); align-items: baseline; }
+.mrn-who .mrn-value { overflow-wrap: anywhere; }
+.mrn-figures { margin-top: 1mm; }
+.mrn-figures .mrn-row { grid-template-columns: 31mm 3mm 22mm auto; margin-left: 8mm; }
+.mrn-figures .mrn-value { min-height: 1.4em; padding-right: 1.5mm; border-bottom: 1px solid var(--ink); font-size: 11pt; font-weight: 700; text-align: right; }
+.mrn-unit { padding-left: 1.5mm; }
+.mrn-sign { align-self: center; width: 50mm; margin-top: auto; text-align: center; }
+.mrn-sign-line { display: block; height: 5mm; border-bottom: 1px solid var(--ink); }
+@media print { .mrn-doc { max-width: none; padding: 0; } }
+@media screen and (max-width: 767.98px) { .mrn-sheet { grid-template-columns: 1fr; grid-auto-rows: auto; } }
 .ack { margin-top: 1rem; border: 1px solid var(--line); }
 /* Daily collection report: one landscape page per fund, the split columns, the cash and the pieces for the bank. */
 .dc-sheet { max-width: 297mm; }

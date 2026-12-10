@@ -297,21 +297,25 @@ def route_sheets(req):
         counts = {row['phase_id']: row['n'] for row in c.all(
             f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} GROUP BY a.phase_id')}
     # One sheet per phase (Phase 1D first), so each reader's pile stays within one phase.
-    rows = [[phase['name'], f"{counts[phase['id']]:,}", ui.button_link(
-        '/cycle/routes/print?' + urlencode({'phase': phase['id'], 'order': order}), 'Open printable sheet', kind='secondary')]
-        for phase in phases if counts.get(phase['id'])]
-    every = [ui.raw('<strong>All phases</strong>'), f'{sum(counts.values()):,}',
-             ui.button_link('/cycle/routes/print?' + urlencode({'phase': 'all', 'order': order}), 'Open printable sheet')] if len(rows) > 1 else None
+    def printouts(phase_id, kind='secondary'):
+        query = urlencode({'phase': phase_id, 'order': order})
+        return ui.raw(f'<span class="btn-row">{ui.button_link("/cycle/routes/print?" + query, "Open printable sheet", kind=kind)}'
+                      f'{ui.button_link("/cycle/routes/notices?" + query, "Notices for homeowners", kind="secondary")}</span>')
+
+    rows = [[phase['name'], f"{counts[phase['id']]:,}", printouts(phase['id'])] for phase in phases if counts.get(phase['id'])]
+    every = [ui.raw('<strong>All phases</strong>'), f'{sum(counts.values()):,}', printouts('all', 'primary')] if len(rows) > 1 else None
     body = ui.join([
         ui.heading('Print reading sheets', f'For the meter reader · {statements.month_label(period)}', crumbs=[CYCLE_CRUMB, 'Reading sheets']),
         _sheet_order_form('/cycle/routes', order),
         ui.table(['Phase', 'Homeowners', ''], rows, numeric_cols=(1,), foot=every, empty='No active homeowners yet.'),
+        ui.raw(f'<p class="hint">Notices for homeowners: the meter reader\'s slip for each homeowner, '
+               f'{NOTICES_PER_SHEET} to a long bond paper (8.5 x 13), cut apart and handed over.</p>'),
     ])
     return req.page('Reading sheets', body, active='cycle')
 
 
-@route('GET', '/cycle/routes/print', roles=READ_ROLES)
-def route_sheet_print(req):
+def _homeowners_to_read(req):
+    """The homeowners of the phase and order chosen on the reading sheets page, with what a reader needs of each."""
     with db.connect() as c:
         period = billing.current_period(c)
         settings = statements.office_settings(c)
@@ -319,10 +323,16 @@ def route_sheet_print(req):
         phase_id = req.query.get('phase', 'all')
         phase_sql, phase_params = _phase_clause(phase_id, phases)
         order = req.list_filter('order', SHEET_ORDERS, 'account')
-        homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address FROM accounts a WHERE {billing.ON_WATER}{phase_sql} '
+        homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.category FROM accounts a WHERE {billing.ON_WATER}{phase_sql} '
                            f'ORDER BY {SHEET_ORDERS[order][1]}', phase_params)
         ctx = load_reading_context(c, [a['id'] for a in homeowners], period)
     phase_name = next((p['name'] for p in phases if p['id'] == phase_id), 'All phases')
+    return period, settings, phase_id, phase_name, order, homeowners, ctx
+
+
+@route('GET', '/cycle/routes/print', roles=READ_ROLES)
+def route_sheet_print(req):
+    period, settings, phase_id, phase_name, order, homeowners, ctx = _homeowners_to_read(req)
     e = ui.esc
     rows = ''.join(
         f"<tr><td class=\"num\">{n}</td><td>{e(a['account_no'])}</td><td>{e(a['name'])}</td><td>{e(a['address'])}</td>"
@@ -344,6 +354,66 @@ def route_sheet_print(req):
 <p class="rs-foot">{len(homeowners):,} homeowners. Write clearly; cross out and rewrite mistakes.</p>
 </article>""")
     return Response(200, ui.document(title, page).encode('utf-8'))
+
+
+# Notice of meter reading (office's "reading" sheet in each phase workbook, 2026-12-10): one slip per homeowner,
+# 2 across and 3 down on a long bond paper, cut apart so the homeowner keeps their own copy of the reading.
+NOTICES_PER_SHEET = 6
+
+
+@route('GET', '/cycle/routes/notices', roles=READ_ROLES)
+def reading_notices(req):
+    period, settings, phase_id, phase_name, order, homeowners, ctx = _homeowners_to_read(req)
+    reading_day = statements.long_date(statements.day_in(period, 11).isoformat())
+    slips = [_notice_slip(a, ctx, settings, reading_day) for a in homeowners]
+    sheets = ''.join(f'<div class="doc-page mrn-sheet">{"".join(slips[start:start + NOTICES_PER_SHEET])}</div>'
+                     for start in range(0, len(slips), NOTICES_PER_SHEET))
+    e = ui.esc
+    title = f"Notices of meter reading – {phase_name} – {statements.month_label(period)}"
+    crumbs = ui.crumbs([CYCLE_CRUMB, ('Reading sheets', '/cycle/routes'), phase_name])
+    count = math.ceil(len(slips) / NOTICES_PER_SHEET)
+    page = ui.raw(f"""<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print the notices</button>
+<a class="btn btn-secondary" href="/cycle/routes?{e(urlencode({'order': order}))}">Back</a>
+{_sheet_order_form('/cycle/routes/notices', order, [('phase', phase_id)])}
+<p class="mrn-hint">{len(slips):,} homeowners on {count:,} long bond {'sheet' if count == 1 else 'sheets'} (8.5 x 13).
+In the print window choose paper size Legal 8.5 x 13 (Long) or 8.5 x 13 in, Portrait, Margins Default, Scale 100.</p></div>
+<div class="doc mrn-doc">{sheets or '<p>No active homeowners in this phase.</p>'}</div>""")
+    return Response(200, ui.document(title, page, stylesheet='print-long-portrait.css').encode('utf-8'))
+
+
+def _notice_slip(account, ctx, settings, reading_day):
+    """One homeowner's slip. A reading already saved for the month is printed; otherwise the reader writes it in."""
+    e = ui.esc
+    account_id = account['id']
+    current = ctx['current'].get(account_id)
+    previous = previous_reading(ctx, account_id)
+    present = used = ''
+    read_on = reading_day
+    if current:
+        present = current['present']
+        used = format_reading(Decimal(current['present']) - Decimal(current['previous']))
+        read_on = statements.long_date(current['read_on']) if current['read_on'] else reading_day
+
+    def kind(category, words):
+        mark = ' is-on' if account['category'] == category else ''
+        return f'<span class="mrn-kind{mark}"><span class="mrn-box" aria-hidden="true"></span>{words}</span>'
+
+    def line(label, value, unit=''):
+        unit_html = f'<span class="mrn-unit">{unit}</span>' if unit else ''
+        return (f'<div class="mrn-row"><span class="mrn-label">{label}</span><span class="mrn-colon">:</span>'
+                f'<span class="mrn-value">{e(value)}</span>{unit_html}</div>')
+
+    return f"""<section class="mrn-slip">
+<header class="mrn-head"><img class="mrn-logo" src="/assets/vistaverde-logo.png" alt="" width="48" height="48">
+<div><p class="mrn-org">{e(settings['association_name'])}</p><p class="mrn-dept">Water Management</p>
+<p class="mrn-small">{e(settings['association_address'])}</p><p class="mrn-small">{e(settings['association_contact'])}</p></div></header>
+<p class="mrn-title">Notice of meter reading</p>
+<p class="mrn-kinds">{kind('residential', 'Residential')}{kind('commercial', 'Commercial')}</p>
+<div class="mrn-who">{line('Name', account['name'])}{line('Address', account['address'])}{line('Account no.', account['account_no'])}
+{line('Meter no.', _meter_no(ctx, account_id))}{line('Date read', read_on)}</div>
+<div class="mrn-figures">{line('Present reading', present, 'cu.m.')}{line('Previous reading', previous or '', 'cu.m.')}{line('Consumption', used, 'cu.m.')}</div>
+<p class="mrn-sign"><span class="mrn-sign-line"></span>Meter reader</p>
+</section>"""
 
 
 def _meter_no(ctx, account_id):

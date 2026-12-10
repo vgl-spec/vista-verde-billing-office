@@ -526,7 +526,7 @@ def _record_payment(req, c):
         purpose, receipt_type = 'bill', 'OR'
     else:
         raise UserError('This cashier page is out of date. Reload it and enter the payment again.')
-    receipt_no = cashier.written_part(req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH))
+    receipt_no = cashier.typed_number(req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH))
     paid_on = req.date('paid_on', 'Date paid')
     method = req.choice('method', OFFERED_METHODS, 'payment method')
     details = _typed_payment_details(req, method)
@@ -537,7 +537,7 @@ def _record_payment(req, c):
     if who == 'yes' and purpose != 'misc':
         raise UserError('A payer who is not a homeowner can only make a miscellaneous payment.')
     with_dues = purpose == 'bill' and who == '' and req.checkbox('with_dues')
-    dues_receipt_no = req.text('dues_receipt_no', 'Dues receipt number', limit=MAX_RECEIPT_LENGTH) if with_dues else ''
+    dues_receipt_no = cashier.typed_number(req.text('dues_receipt_no', 'Dues receipt number', limit=MAX_RECEIPT_LENGTH)) if with_dues else ''
     confirmed = {code for code in CONFIRMABLE if req.checkbox(f'ok_{code}')}
 
     if who == 'yes':

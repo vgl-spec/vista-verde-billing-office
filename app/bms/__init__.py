@@ -48,6 +48,7 @@ def bootstrap(env=None):
         db.ensure_node(c)
         _run_startup_maintenance(c)
     _fees_to_ar()
+    _drop_paper_from_numbers()
     _settle_excel_days()
     _void_recorded_twice()
     _add_sealed_member_list()
@@ -119,6 +120,22 @@ def _fees_to_ar():
         return
     if changed:
         print(f'{changed:,} miscellaneous receipts from Excel changed from SI to AR.', flush=True)
+
+
+def _drop_paper_from_numbers():
+    """Receipt numbers typed with their paper in front ("AR 582-B") keep only the number (cashier.py,
+    drop_paper_from_numbers). Its own transaction; it never stops the server from starting."""
+    from . import cashier, db
+    try:
+        with db.transaction() as c:
+            changed, left = cashier.drop_paper_from_numbers(c)
+    except Exception as error:  # noqa: BLE001 - reported on the console and tried again at the next start
+        print(f'Receipt numbers typed with AR, OR or SI in front were not put right: {error}', flush=True)
+        return
+    if changed:
+        print(f'{changed:,} receipt numbers typed with AR, OR or SI in front now keep only the number.', flush=True)
+    if left:
+        print(f'{left:,} receipt numbers typed with AR, OR or SI in front were left: the plain number is already used.', flush=True)
 
 
 def _settle_excel_days():

@@ -1,5 +1,5 @@
 """Payments > Spoiled receipts: record a receipt written wrong or torn, with no money (spoiled.py has the rules)."""
-from .. import UserError, db, receipts, spoiled, statements, ui
+from .. import UserError, cashier, db, receipts, spoiled, statements, ui
 from ..http import Redirect, route
 from .payments import ADMIN_ONLY, CASHIER_CRUMB, CASHIER_ROLES, MAX_RECEIPT_LENGTH, PAYMENTS_CRUMB
 
@@ -46,7 +46,7 @@ def _take_back_form(req, row):
 @route('POST', HOME, roles=CASHIER_ROLES, reason=True)
 def record_spoiled(req, c):
     receipt_type = req.choice('receipt_type', receipts.RECEIPT_TYPES, 'receipt')
-    number = req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH)
+    number = cashier.typed_number(req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH))
     spoiled_on = req.date('spoiled_on', 'Date')
     if spoiled_on > db.today():
         raise UserError('The date of a spoiled receipt cannot be later than today.')

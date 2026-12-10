@@ -101,6 +101,41 @@ def written_part(number):
     return f'{match[1]}-{match[2].upper()}' if match else number
 
 
+# The paper is chosen in its own box, yet staff also type it in the number box ("AR 582-B", office 2026-12-10): such a
+# number never meets the same receipt written plainly (Excel, the pad's series), so the name in front is dropped.
+_PAPER_IN_FRONT = re.compile(r'(?:OR|AR|SI)?[\s.#:]*(?:NO\.?)?[\s.#:]*(?=\d)', re.IGNORECASE)
+
+
+def typed_number(number):
+    """A receipt number as typed at the window, saved one way: 'AR 582-B', 'OR# 17391', 'No. 651a' as 582-B, 17391, 651-A.
+    Only a paper name, "No." and marks before the first digit are dropped; anything else is kept as typed."""
+    number = number.strip()
+    front = _PAPER_IN_FRONT.match(number)
+    return written_part(number[front.end():] if front else number)
+
+
+def drop_paper_from_numbers(c):
+    """Posted receipts saved before `typed_number` with the paper in the number ("AR 582-B") get the plain number; returns
+    (changed, left). Runs at every start and finds nothing once done. Left as typed: a receipt whose plain number is
+    already another payment or a spoiled receipt on that paper (a person decides which is right)."""
+    digits = ', '.join(f"'{digit}'" for digit in '0123456789')
+    payments = c.all(f"SELECT id, receipt_type, receipt_no FROM payments WHERE status = 'posted' AND SUBSTR(receipt_no, 1, 1) NOT IN ({digits})")
+    changed = left = 0
+    for payment in payments:
+        plain = typed_number(payment['receipt_no'])
+        if plain == payment['receipt_no']:
+            continue
+        if find_receipt(c, payment['receipt_type'], plain) or c.scalar(
+                "SELECT 1 FROM spoiled_receipts WHERE receipt_type = ? AND receipt_no = ? AND status = 'spoiled'", (payment['receipt_type'], plain)):
+            left += 1
+            continue
+        if c.update('payments', payment['id'], {'receipt_no': plain}, only_if={'receipt_no': payment['receipt_no']}):
+            audit.log(c, None, 'payment.number', 'payment', payment['id'], {'receipt_no': payment['receipt_no']}, {'receipt_no': plain},
+                      reason='The paper was typed in the receipt number box; the paper is kept in its own box (office, December 10, 2026).')
+            changed += 1
+    return changed, left
+
+
 def number_forms(number):
     """Every way one receipt number is written: the pads print zeros in front ("AR 0651") that Excel drops ("651")."""
     bare = number.lstrip('0')

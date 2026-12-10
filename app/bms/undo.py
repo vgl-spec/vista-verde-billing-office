@@ -377,6 +377,7 @@ _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again
 NOT_UNDOABLE = {
     'reading.average': 'Correct the reading on the readings page, or bill the average again from the bill’s page.',
     'payment.excel_days': 'Done by an update: Excel had already counted this receipt. If it had not, void the payment and record it again.',
+    'payment.number': 'Done by an update: only the paper name in front of the number was dropped. Nothing else changed.',
     'payment.paper': 'Done by an update: the receipt was written on that paper. If it was not, void the payment and record it again.',
     'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
     'payment.off_statement': 'Void the payment and record it again: the statement lines it paid stay owed.',

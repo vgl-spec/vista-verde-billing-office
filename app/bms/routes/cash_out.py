@@ -91,7 +91,7 @@ def _refund_body(req, values=None, problem=''):
 
 def _find_receipt(req):
     receipt_type = req.query.get('receipt_type', 'AR')
-    number = req.query.get('receipt_no', '').strip()[:MAX_RECEIPT_LENGTH]
+    number = cashier.typed_number(req.query.get('receipt_no', '')[:MAX_RECEIPT_LENGTH])
     search = ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="kind" value="refund">'),
         ui.select('Receipt', 'receipt_type', [(k, f'{v} ({k})') for k, v in receipts.RECEIPT_TYPES.items()], value=receipt_type),

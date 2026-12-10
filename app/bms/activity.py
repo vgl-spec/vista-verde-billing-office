@@ -80,6 +80,7 @@ ACTIONS = {
     'payment.excel_days': ('Receipt of the Excel days put right', 'payments'),
     'payment.off_statement': ('Receipt put on bills already off the Excel statement', 'payments'),
     'payment.paper': ('Receipt moved to the right kind of paper', 'payments'),
+    'payment.number': ('Receipt number written without AR, OR or SI in front', 'payments'),
     'cashbook.load': ('Payments recorded from the cashier workbook', 'payments'),
     'settings.update': ('Settings changed', 'settings'),
     'settings.receipt_form': ('Receipt printing adjusted', 'settings'),
