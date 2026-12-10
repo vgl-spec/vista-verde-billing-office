@@ -5,7 +5,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, db, exports, funds, ledger, payment_details, receipt_numbers, receipts, statements, ui
+from .. import UserError, alerts, audit, billing, cash_out, cashier, db, exports, funds, ledger, payment_details, receipt_numbers, receipts, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, route
 from ..money import format_reading
 from .accounts import load_phases, phase_field, search_clause
@@ -27,6 +27,7 @@ USAGE_FLAGS = {'all': 'Everyone', 'flagged': 'Flagged this month', 'zero use': '
 # Aging filter: how overdue the oldest unpaid charge is -> first bucket index that must be owing.
 AGING_AGES = {'all': ('Any age', 0), '30': ('Over 30 days', 1), '60': ('Over 60 days', 2), '90': ('Over 90 days', 3)}
 MAX_LETTERS = 300
+MAX_LISTED_PAID_OUT = 200
 ALERTS_PAGE_SIZE = 100
 REPORTS_CRUMB = ('Reports', '/reports')
 ALERT_GROUPS = {
@@ -45,7 +46,7 @@ EXPORT_TYPES = {'csv': 'text/csv; charset=utf-8',
 def reports_home(req):
     items = [
         ('/payments/daily', 'Daily collections', 'One day’s receipts per fund, in the office’s columns, and the cash counted for the bank.'),
-        ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier.'),
+        ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier, and the cash paid out.'),
         ('/reports/payment-methods', 'Payments by method', 'Cash, checks, GCash and bank transfers of a date range, each payment with its '
                                                           'bank, account and check or reference number, adding up to the total received.'),
         ('/reports/receipt-numbers', 'Receipt numbers', 'Every OR, AR or SI number in order, paid, voided and spoiled, and the '
@@ -91,7 +92,10 @@ def collections_report(req):
     with db.connect() as c:
         by_method, by_cashier, voided = exports.collection_summary(c, start, end)
         by_fund, by_phase = exports.collection_split(c, start, end)
+        paid_out = cash_out.totals_between(c, start, end)
+        paid_out_rows = cash_out.standing_between(c, start, end, MAX_LISTED_PAID_OUT + 1)
     total = sum(r['total'] for r in by_method)
+    paid_out_total = sum(r['total'] for r in paid_out)
     split = {r['fund']: r['total'] for r in by_fund}
     body = ui.join([
         ui.heading('Collections', f'{statements.long_date(start)} to {statements.long_date(end)}',
@@ -99,7 +103,9 @@ def collections_report(req):
         _range_form('/reports/collections', start, end),
         ui.figures([('Total received', str(ui.money(total))), *((label, str(ui.money(split.get(fund, 0)))) for fund, label in funds.FUNDS.items()),
                     ('Payments', f"{sum(r['n'] for r in by_method):,}"),
-                    ('Voided (not counted)', f"{voided['n']:,}", str(ui.money(voided['total'])))]),
+                    ('Voided (not counted)', f"{voided['n']:,}", str(ui.money(voided['total']))),
+                    ('Total cash out (vouchers, refunds)', str(ui.money(paid_out_total))),
+                    ('Received less cash out', str(ui.money(total - paid_out_total)))]),
         ui.section('What was paid for', ui.table(
             ['Paid for', 'Payments', 'Total'],
             [[funds.FUNDS[r['fund']], f"{r['n']:,}", ui.money(r['total'])] for r in by_fund],
@@ -115,8 +121,29 @@ def collections_report(req):
         ui.section('By cashier', ui.table(['Cashier', 'Payments', 'Total'],
                                           [[r['cashier'] or 'Other office', f"{r['n']:,}", ui.money(r['total'])] for r in by_cashier],
                                           empty='No payments in this range.', numeric_cols=(1, 2))),
+        _cash_out_section(paid_out, paid_out_rows, paid_out_total),
     ])
     return req.page('Collections', body, active='reports')
+
+
+def _cash_out_section(totals, rows, total):
+    """Money paid out in the range (Jorell, 2026-12-10: "kailangan may report yun"): what each kind and source came to,
+    then the vouchers and refunds one by one. Total received above stays what came in."""
+    summary = ui.table(['Paid out', 'From', 'Vouchers', 'Total'],
+                       [[cash_out.KINDS[r['kind']], cash_out.SOURCES[r['source']], f"{r['n']:,}", ui.money(r['total'])] for r in totals],
+                       foot=['Total cash out', '', f"{sum(r['n'] for r in totals):,}", ui.money(total)], numeric_cols=(2, 3),
+                       fixed_order=True, empty='No cash vouchers or refunds in this range.')
+    listed = rows[:MAX_LISTED_PAID_OUT]
+    lines = ui.table(['Date', 'CV', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
+                     [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
+                       f"Refund of {r['receipt']}" if r['kind'] == 'refund' else cash_out.KINDS[r['kind']], r['paid_to'], r['particulars'],
+                       cash_out.SOURCES[r['source']], funds.FUNDS[r['fund']], ui.money(r['amount_cents'])] for r in listed],
+                     numeric_cols=(7,), fixed_order=True) if listed else ''
+    more = ui.notice(f'Only the first {MAX_LISTED_PAID_OUT:,} are listed. Choose fewer days to see the rest.', 'info') \
+        if len(rows) > MAX_LISTED_PAID_OUT else ''
+    return ui.section(f'Cash out: {ui.money(total)}', ui.join([summary, lines, more]),
+                      lead='Cash vouchers and refunds. Not taken off Total received: what came from the drawer left the drawer, '
+                           'petty cash is its own fund.')
 
 
 # --- payments by method ---------------------------------------------------------------------------------

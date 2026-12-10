@@ -379,8 +379,11 @@ def _receipt_fields(c, tab):
                         hint=f'The number printed on the Water Management receipt. {last}'.strip())
     words = {'OR': 'Official Receipt (OR), printed on the pre-printed receipt',
              'AR': 'Acknowledgement Receipt (AR), printed on the pre-printed receipt', 'SI': 'Service Invoice (SI), handwritten'}
+    # One AR for several kinds of fees is saved once per kind (Jorell, 2026-12-10), so each kind is reported by itself.
+    several = ' One receipt for several kinds: save each kind by itself as 687-A, 687-B, 687-C.' if tab == 'misc' else ''
     return ui.join([ui.select('Receipt given', 'receipt_type', [(key, words[key]) for key in allowed], value=allowed[0]),
-                    ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give. {last}'.strip(), attrs=number_attrs)])
+                    ui.field('Receipt number', 'receipt_no', hint=f'The number on the receipt you give.{several} {last}'.strip(),
+                             attrs=number_attrs)])
 
 
 def _dues_select(entries, aging, rate, period, paid_through, prepaid=''):
@@ -532,7 +535,7 @@ def _record_payment(req, c):
         purpose, receipt_type = 'bill', 'OR'
     else:
         raise UserError('This cashier page is out of date. Reload it and enter the payment again.')
-    receipt_no = req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH)
+    receipt_no = cashier.written_part(req.text('receipt_no', 'Receipt number', limit=MAX_RECEIPT_LENGTH))
     paid_on = req.date('paid_on', 'Date paid')
     method = req.choice('method', OFFERED_METHODS, 'payment method')
     details = _typed_payment_details(req, method)

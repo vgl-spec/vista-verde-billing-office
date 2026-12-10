@@ -91,6 +91,16 @@ def unused_number(c, receipt_type, number, marks):
     return next((number + mark for mark in marks if not find_receipt(c, receipt_type, number + mark)), None)
 
 
+_TYPED_PART = re.compile(r'(\d+)\s*-?\s*([A-Za-z])')
+
+
+def written_part(number):
+    """'687a' or '687 - A' as 687-A. One receipt for several kinds of fees is saved once per kind with a letter behind
+    the number (office, 2026-12-10), written the one way the duplicate marks (-B, -C) already are."""
+    match = _TYPED_PART.fullmatch(number.strip())
+    return f'{match[1]}-{match[2].upper()}' if match else number
+
+
 def number_forms(number):
     """Every way one receipt number is written: the pads print zeros in front ("AR 0651") that Excel drops ("651")."""
     bare = number.lstrip('0')

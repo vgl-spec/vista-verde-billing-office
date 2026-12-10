@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..importer.batches import PREVIOUS_ONLY_FLAG
 from ..money import format_reading, parse_reading, round_half_up
@@ -1123,6 +1123,7 @@ def bills_page(req):
             f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + search_params + order_params + (BILL_PAGE_SIZE, (page - 1) * BILL_PAGE_SIZE))
         scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
+        unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
@@ -1139,6 +1140,13 @@ def bills_page(req):
              ui.figures([('Readings without a bill', f"{summary['to_make']:,}"), ('Drafts to check', f"{summary['drafts']:,}"),
                          ('Issued', f"{summary['issued']:,}")])]
     parts.append(account_routes.types_notice(summary['held'], req.user))
+    if unnamed:
+        # Office, 2026-12-10: "wala tayong masisingil na nagbayad na". Such a payment counts in its day's collections but is
+        # on nobody's balance, so the homeowner who paid it is billed for it again.
+        parts.append(ui.notice(f'{unnamed:,} payment{"" if unnamed == 1 else "s"} still {"has" if unnamed == 1 else "have"} no homeowner '
+                               '(Name to follow). The homeowner who paid is still shown owing that money on the statement. '
+                               'Choose the homeowners before issuing.', 'warn',
+                               action=ui.button_link('/payments/to-settle', 'Choose the homeowners', kind='secondary')))
     if summary['to_make']:
         parts.append(ui.section('Step 1 · Make draft bills', make_form))
     if not account:

@@ -3,6 +3,7 @@ are separate sheets and separate bank accounts (setup visit, 2026-11-30). Reads 
 
 A payment line belongs to exactly one fund, so the funds of a day always add up to its collections.
 """
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -90,8 +91,10 @@ def _charge(row):
 
 
 def _receipt_order(line):
+    """By paper, then by the number's digits, so the parts of one receipt (AR 687-A, AR 687-B) follow AR 686 in order."""
     kind, _, number = line.receipt.partition(' ')
-    return (kind, not number.isdigit(), int(number) if number.isdigit() else 0, number)
+    digits = re.match(r'\d+', number)
+    return (kind, digits is None, int(digits[0]) if digits else 0, number)
 
 
 def used_columns(fund, lines):

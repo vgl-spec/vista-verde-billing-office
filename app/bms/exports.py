@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from . import UserError, billing, cashier, db, funds, ledger, payment_details, receipts, statements, xlsx
+from . import UserError, billing, cash_out, cashier, db, funds, ledger, payment_details, receipts, statements, xlsx
 from .http import DATE_PATTERN, PERIOD_PATTERN
 
 ALL_ROLES = ('admin', 'staff', 'cashier')
@@ -265,6 +265,9 @@ def load_collections(c, query):
     rows += [['By method', r['method'], r['n'], _pesos(r['total'])] for r in by_method]
     rows += [['By cashier', r['cashier'] or 'Other office', r['n'], _pesos(r['total'])] for r in by_cashier]
     rows.append(['Voided (not counted)', '', voided['n'], _pesos(voided['total'])])
+    paid_out = cash_out.totals_between(c, start, end)
+    rows += [['Paid out', f"{cash_out.KINDS[r['kind']]}, {cash_out.SOURCES[r['source']]}", r['n'], _pesos(r['total'])] for r in paid_out]
+    rows.append(['Received less paid out', '', '', _pesos(sum(r['total'] for r in by_method) - sum(r['total'] for r in paid_out))])
     return (f'collections-{start}-to-{end}', ['Group', 'Name', 'Payments', 'Total (PHP)'], rows)
 
 

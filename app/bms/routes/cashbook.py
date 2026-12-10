@@ -345,7 +345,8 @@ def _load(c, row_id):
 
 
 def _is_recorded(c, row):
-    return bool(row['payment_id'] or cashier.find_receipt(c, row['receipt_type'], row['receipt_no']))
+    return bool(row['payment_id'] or cashier.find_receipt(c, row['receipt_type'], row['receipt_no'])
+                or c.scalar(f'SELECT 1 FROM cashbook_rows r WHERE r.id = ? AND {cashbook.PARTS_SQL}', (row['id'],)))
 
 
 def _int(text):

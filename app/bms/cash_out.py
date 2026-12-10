@@ -131,6 +131,19 @@ def between(c, first, last, limit):
                  'ORDER BY c.paid_on DESC, c.created_at DESC LIMIT ?', (first, last, limit))
 
 
+def standing_between(c, first, last, limit):
+    """Standing vouchers and refunds of a date range, oldest first, at most `limit` (Reports > Collections)."""
+    return c.all(f"SELECT {COLUMNS}, COALESCE(p.receipt_type || ' ' || p.receipt_no, '') AS receipt FROM cash_outs c "
+                 "LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on BETWEEN ? AND ? AND c.status = 'posted' "
+                 'ORDER BY c.paid_on, c.created_at LIMIT ?', (first, last, limit))
+
+
+def totals_between(c, first, last):
+    """Standing vouchers and refunds of a date range: one row per kind and where the cash came from, with n and total."""
+    return c.all("SELECT kind, source, COUNT(*) AS n, SUM(amount_cents) AS total FROM cash_outs WHERE status = 'posted' "
+                 'AND paid_on >= ? AND paid_on <= ? GROUP BY kind, source ORDER BY kind, source', (first, last))
+
+
 def drawer_paid_out_by_fund(rows):
     """{fund: cash paid out of the drawer} of rows from of_day."""
     totals = {}

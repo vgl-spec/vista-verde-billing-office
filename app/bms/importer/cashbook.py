@@ -135,7 +135,8 @@ def _is_header(headings):
     return sum(word in headings for word in ('NAME', 'PARTICULARS', 'AMOUNT')) > 1
 
 
-_EACH_KIND_ALONE = 'Record each kind by itself: the first with this number, the next with a letter after it (1394, 1394A).'
+_EACH_KIND_ALONE = ('Type each kind at the cashier by itself, with -A, -B, -C after the receipt number (AR 687-A, AR 687-B, AR 687-C). '
+                    'This line then leaves the list by itself.')
 
 
 def _split(row, kind, values):
@@ -299,7 +300,14 @@ def _typed_with_another_number(c, row):
 # --- recording --------------------------------------------------------------------------------------------
 
 # Already a payment, whether from here or typed at the cashier (then the receipt number is taken).
-RECORDED_SQL = ("(r.payment_id <> '' OR EXISTS (SELECT 1 FROM payments p WHERE p.receipt_type = r.receipt_type AND p.receipt_no = r.receipt_no))")
+# A receipt the office split at the cashier, one payment per kind (office, 2026-12-10: AR 687-A, AR 687-B, AR 687-C), typed
+# with the pad's zeros in front or without. '_' is one character, so 687-VOID (a freed number) is no part. Only a receipt
+# with a problem is split, so the CASE keeps the LIKE to those few rows.
+_PART_FORMS = ' OR '.join(f"p.receipt_no LIKE '{'0' * zeros}' || r.receipt_no || '-_'" for zeros in range(3))
+PARTS_SQL = (f"CASE WHEN r.problem = '' THEN FALSE ELSE EXISTS (SELECT 1 FROM payments p WHERE p.receipt_type = r.receipt_type "
+             f"AND p.status = 'posted' AND ({_PART_FORMS})) END")
+RECORDED_SQL = ("(r.payment_id <> '' OR EXISTS (SELECT 1 FROM payments p WHERE p.receipt_type = r.receipt_type AND p.receipt_no = r.receipt_no) "
+                f'OR {PARTS_SQL})')
 TWIN_SQL = "(r.twin_id <> '' AND r.is_not_twin = 0)"   # perhaps recorded already on another kind of paper: a person says
 OPEN_SQL = f"NOT {RECORDED_SQL} AND r.is_left_out = 0 AND r.problem = '' AND NOT {TWIN_SQL}"
 READY_SQL = f'{OPEN_SQL} AND r.account_id IS NOT NULL'
