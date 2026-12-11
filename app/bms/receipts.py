@@ -102,9 +102,13 @@ FORMS = {
 }
 FORMS['AR'] = dataclasses.replace(FORMS['OR'], name='Acknowledgement Receipt (AR), dues and fees')
 
-# How much narrower than the page the print window may leave the printable width before the receipt counts as printed
-# with the wrong settings (a printer's "Minimum" margins already move the details by several mm).
-WRONG_SETTINGS_SLACK_MM = 3
+# How much narrower or wider than the page the print window may lay it out before the receipt counts as printed with
+# the wrong settings. The office's LX-310 (Windows' "Epson ESC/P 9pin V4 Class Driver", EP0SXG09.GPD) cannot print
+# the outer 84/720 in of each side of a Letter sheet, 5.9 mm in all: Margins Default or Minimum, or Scale "Fit to
+# printable area", lay the page out about 6 mm narrower or wider and the details land about 3 mm off, which the office
+# printed with for weeks. 3 mm refused those too (office video, 2026-12-11); 1" margins, landscape or a custom scale of
+# 95% or less are still refused.
+WRONG_SETTINGS_SLACK_MM = 8
 WRONG_SETTINGS_WORDS = ('WRONG PRINT SETTINGS: the receipt details were not printed. Press Cancel. In the print window '
                         'open More settings and choose Margins: None, Layout: Portrait, Paper size: Letter, '
                         'Scale: Actual size (or Default). Then print again. To try your own settings anyway, press '
