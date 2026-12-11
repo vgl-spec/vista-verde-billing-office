@@ -794,16 +794,28 @@ def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR',
                 'Only the black details print; the gray form below is a guide on screen.')
     adjust = ('<a href="/admin/receipts">Adjust where it prints</a>' if req.user['role'] == 'admin'
               else 'If the details land off the lines, ask the administrator to adjust the receipt printing.')
+    # The settings check is on unless the person turned it off for this page; the link keeps the rest of the query
+    # (a test page's ?on=receipt).
+    is_checked = req.list_filter('check', ('on', 'off'), default='on') == 'on'
+    other = urlencode({**req.query, 'check': 'off' if is_checked else 'on'})
+    if is_checked:
+        check = ('If the preview shows "WRONG PRINT SETTINGS", one of these is not set. '
+                 f'<a href="{ui.esc(req.path)}?{ui.esc(other)}">Print without the settings check</a> '
+                 '(to try other settings yourself: the details then print whatever the print window says).')
+    else:
+        check = ('<strong>The settings check is off:</strong> the details print with whatever the print window says, '
+                 'so look at the preview before pressing Print. '
+                 f'<a href="{ui.esc(req.path)}?{ui.esc(other)}">Turn the settings check back on</a>.')
     toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}'
                      '<button class="btn btn-primary" type="button" data-print>Print</button>'
                      f'<p class="muted">{ui.esc(what)} In the print window choose paper size Letter '
                      f'({values["width"]:g} × {values["height"]:g} mm), Layout: Portrait, Margins: None, Scale: Actual size (Default when there is no such choice). '
-                     'If the preview shows "WRONG PRINT SETTINGS", one of these is not set. '
-                     f'The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
+                     f'{check} The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
     sheet = receipts.render_official(model, form_key=form_key, signature_url=image)
     href = f'/receipts/{form_key}/layout.css?v={receipts.layout_version(values)}'
     guides_print = test and not test_on_receipt
-    return ui.document(title, toolbar + sheet, body_class='doc-body rp-body' + (' rp-test' if guides_print else ''), layout_href=href)
+    body_class = 'doc-body rp-body' + (' rp-test' if guides_print else '') + (' rp-checked' if is_checked else '')
+    return ui.document(title, toolbar + sheet, body_class=body_class, layout_href=href)
 
 
 @route('GET', '/receipts/{type}/layout.css', roles=CASHIER_ROLES)

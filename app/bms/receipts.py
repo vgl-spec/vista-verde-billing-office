@@ -107,7 +107,8 @@ FORMS['AR'] = dataclasses.replace(FORMS['OR'], name='Acknowledgement Receipt (AR
 WRONG_SETTINGS_SLACK_MM = 3
 WRONG_SETTINGS_WORDS = ('WRONG PRINT SETTINGS: the receipt details were not printed. Press Cancel. In the print window '
                         'open More settings and choose Margins: None, Layout: Portrait, Paper size: Letter, '
-                        'Scale: Actual size (or Default). Then print again.')
+                        'Scale: Actual size (or Default). Then print again. To try your own settings anyway, press '
+                        'Cancel and choose "Print without the settings check" above the receipt.')
 
 # What the layout editor (Admin > Receipt printing) lets an administrator move and resize one by one: every detail of
 # Form.fields, and the particulars box (all its labels and amounts) as one piece. Each saved entry is
@@ -370,10 +371,11 @@ def layout_css(form_key, values):
            # sideways. A Scale below 100% (custom, or "Fit to printable area") lays the page out WIDER than it asked
            # for and shrinks it onto the paper (OR 17404, same afternoon, after the margins check was in): the page is
            # then narrower, wider, or on its side, and the instructions are printed instead of details that would land
-           # off the lines of a real receipt.
+           # off the lines of a real receipt. Only on a page marked `rp-checked`: the person can turn the check off for
+           # one print and try their own settings (office, same afternoon: the warning left them nothing to try).
            f'@media print and (max-width: {values["width"] - WRONG_SETTINGS_SLACK_MM:g}mm), '
            f'print and (min-width: {values["width"] + WRONG_SETTINGS_SLACK_MM:g}mm), print and (orientation: landscape) '
-           '{ .rp-page { display: none; } .rp-wrong { display: block; } }']
+           '{ .rp-checked .rp-page { display: none; } .rp-checked .rp-wrong { display: block; } }']
     for key, box in form.fields.items():
         dx, dy, size = detail_adjustment(values, key)
         rule = f'left: {box.left + dx:.1f}mm; top: {box.top + dy:.1f}mm; width: {box.width}mm; text-align: {box.align};'
