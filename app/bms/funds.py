@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from . import cashier, ledger, receipts
 
-FUNDS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous', 'cash_bond': 'Cash bond'}
+FUNDS = {'water': 'Water', 'dues': 'Monthly dues', 'misc': 'Miscellaneous', 'cash_bond': 'Cash bond and deposits'}
 NAME_TO_FOLLOW = 'To follow'
 NOT_SPLIT = 'not_split'   # water payments recorded before 2026-12 have no columns
 # The columns of each fund's sheet, in the office's order.
@@ -21,15 +21,21 @@ COLUMNS = {
 }
 _OPTIONAL_COLUMNS = (ledger.ADVANCE, NOT_SPLIT)   # shown only on days that have them
 # The same rule as fund_of(), for totals counted by the database.
-FUND_SQL = (f"CASE WHEN l.applies_to = 'dues' THEN 'dues' WHEN l.applies_to = 'misc' AND l.part = '{ledger.CASH_BOND}' THEN 'cash_bond' "
+DEPOSIT_PARTS = (ledger.CASH_BOND, ledger.DEPOSIT)   # money held for someone, not income: the fund 'cash_bond'
+FUND_SQL = (f"CASE WHEN l.applies_to = 'dues' THEN 'dues' WHEN l.applies_to = 'misc' AND l.part IN {DEPOSIT_PARTS} THEN 'cash_bond' "
             "WHEN l.applies_to = 'misc' THEN 'misc' ELSE 'water' END")
+
+
+# The kinds of fee a receipt is looked up by: what the cashier offers, without the gate collection (never a receipt).
+# An old kind is found under the kind that replaced it (a Construction receipt is a permit).
+FEE_KINDS = {kind: label for kind, label in ledger.MISC_KINDS.items() if kind not in ledger.OLD_MISC_KINDS and kind != ledger.GATE}
 
 
 def fund_of(applies_to, part):
     if applies_to == 'dues':
         return 'dues'
     if applies_to == 'misc':
-        return 'cash_bond' if part == ledger.CASH_BOND else 'misc'
+        return 'cash_bond' if part in DEPOSIT_PARTS else 'misc'
     return 'water'
 
 
@@ -45,14 +51,18 @@ class Line:
     kind: str = ''        # what a miscellaneous receipt is for (ledger.MISC_KINDS)
     cents: int = 0
     columns: dict = field(default_factory=lambda: defaultdict(int))
+    recorded_at: str = ''     # when the cashier saved it (UTC): the transmittal slip's morning or afternoon batch
+    detail: str = ''          # what exactly a miscellaneous receipt was for (ledger_entries.detail)
+    # The system loss it paid, by the billing month of each charge: the transmittal slip splits previous and old.
+    loss_by_period: dict = field(default_factory=lambda: defaultdict(int))
 
 
 def day_sheets(c, day):
     """{fund: [Line, ...]} of one day's posted payments, receipts in number order."""
     rows = c.all(
-        "SELECT p.id, p.receipt_type, p.receipt_no, p.method, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
+        "SELECT p.id, p.receipt_type, p.receipt_no, p.method, p.created_at, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
         f"CASE WHEN a.id = '{cashier.NAME_LATER_ID}' THEN '{NAME_TO_FOLLOW}' WHEN a.is_hidden = 1 THEN '' ELSE ph.code END AS phase, "
-        'l.id AS line_id, l.kind, l.period, l.pays_id, l.posted_on, l.applies_to, l.part, -l.amount_cents AS cents, l.memo, '
+        'l.id AS line_id, l.kind, l.period, l.pays_id, l.posted_on, l.applies_to, l.part, l.detail, -l.amount_cents AS cents, l.memo, '
         'ch.id AS charge_id, ch.kind AS charge_kind, ch.period AS charge_period, ch.memo AS charge_memo, ch.posted_on AS charge_posted_on '
         'FROM payments p JOIN accounts a ON a.id = p.account_id JOIN phases ph ON ph.id = a.phase_id '
         "JOIN ledger_entries l ON l.payment_id = p.id AND l.account_id = p.account_id AND l.kind = 'payment' LEFT JOIN ledger_entries ch ON ch.id = l.pays_id "
@@ -62,10 +72,13 @@ def day_sheets(c, day):
     for row in rows:
         fund = fund_of(row['applies_to'], row['part'])
         line = sheets[fund].setdefault(row['id'], Line(row['id'], f"{row['receipt_type']} {row['receipt_no']}", row['name'], row['phase'],
-                                                       row['method']))
+                                                       row['method'], recorded_at=row['created_at']))
         line.cents += row['cents']
         if fund == 'water':
             line.columns[row['part'] if row['part'] in COLUMNS['water'] else NOT_SPLIT] += row['cents']
+            if row['part'] == 'system_loss' and row['charge_id']:
+                line.loss_by_period[ledger.charge_period({'period': row['charge_period'], 'posted_on': row['charge_posted_on'],
+                                                          'memo': row['charge_memo'], 'kind': row['charge_kind']})] += row['cents']
             charge = _charge(row)
             if charge:
                 water_paid[row['id']].append(receipts.Allocation(charge, row['cents'], row['part']))
@@ -75,6 +88,7 @@ def day_sheets(c, day):
                 line.columns[row['part'] if row['part'] in COLUMNS['dues'] else NOT_SPLIT] += row['cents']
             else:
                 line.kind = row['part'] or 'others'
+                line.detail = row['detail']
     for payment_id, allocations in water_paid.items():
         sheets['water'][payment_id].particulars = receipts.office_period_words(allocations)
     return {fund: sorted(lines.values(), key=_receipt_order) for fund, lines in sheets.items()}
@@ -124,3 +138,49 @@ def deposit_counts(c, day):
     return {row['fund']: row for row in c.all(
         "SELECT d.*, COALESCE(u.display_name, '') AS counted_name FROM deposit_counts d LEFT JOIN users u ON u.id = d.counted_by "
         'WHERE d.business_date = ?', (day,))}
+
+
+# --- penalties paid (Jorell, 2026-12-11: "magkakaron ng tab penalties") ------------------------------------------
+
+LATE_PAYMENT = 'Late payment (water bill)'   # the penalty a statement charges, paid in the water sheet's Penalty column
+
+
+@dataclass
+class Penalty:
+    payment_id: str
+    paid_on: str
+    receipt: str
+    name: str
+    account_no: str
+    penalty: str          # the penalty typed at the cashier (Water tampering), or LATE_PAYMENT
+    cents: int
+
+
+def penalties_between(c, start, end):
+    """[Penalty] paid from `start` to `end`, by date and receipt: what the cashier took under Miscellaneous > Penalty and
+    the water bills' late payment penalties. One receipt is one row per kind of penalty it paid."""
+    rows = c.all(
+        "SELECT p.id, p.paid_on, p.receipt_type, p.receipt_no, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
+        "CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, l.applies_to, l.detail, -l.amount_cents AS cents "
+        'FROM payments p JOIN accounts a ON a.id = p.account_id '
+        "JOIN ledger_entries l ON l.payment_id = p.id AND l.account_id = p.account_id AND l.kind = 'payment' "
+        f"WHERE p.paid_on >= ? AND p.paid_on <= ? AND p.status = 'posted' AND l.part = '{ledger.PENALTY}' "
+        'ORDER BY p.paid_on, p.receipt_type, p.receipt_no', (start, end))
+    found = {}
+    for row in rows:
+        penalty = (' '.join(row['detail'].split()) or '(not typed)') if row['applies_to'] == 'misc' else LATE_PAYMENT
+        key = (row['id'], penalty.casefold())
+        if key not in found:
+            found[key] = Penalty(row['id'], row['paid_on'], f"{row['receipt_type']} {row['receipt_no']}", row['name'],
+                                 row['account_no'], penalty, 0)
+        found[key].cents += row['cents']
+    return list(found.values())
+
+
+def penalty_totals(penalties):
+    """[(penalty, receipts, centavos)], the largest total first. The same words in other capitals are one penalty."""
+    groups = {}
+    for item in penalties:
+        name, count, cents = groups.get(item.penalty.casefold(), (item.penalty, 0, 0))
+        groups[item.penalty.casefold()] = (name, count + 1, cents + item.cents)
+    return sorted(groups.values(), key=lambda group: (-group[2], group[0].casefold()))

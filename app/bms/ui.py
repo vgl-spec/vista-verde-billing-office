@@ -139,12 +139,15 @@ _NAV = (
         ("/reports", "All reports", OFFICE), ("/reports/collections", "Collections", OFFICE),
         ("/reports/payment-methods", "Payments by method", OFFICE), ("/reports/receipt-numbers", "Receipt numbers", OFFICE),
         ("/reports/aging", "Unpaid balances", OFFICE), ("/reports/disconnections", "Disconnection list", OFFICE),
-        ("/reports/consumption", "Water use and system loss", OFFICE), ("/reports/usage", "3-month comparison", OFFICE))),
+        ("/reports/cash-out", "Cash out and transmittal", OFFICE), ("/reports/penalties", "Penalties paid", OFFICE),
+        ("/reports/consumption", "Water use and system loss", OFFICE), ("/reports/maynilad", "Maynilad bill by month", OFFICE),
+        ("/reports/usage", "3-month comparison", OFFICE))),
     ("activity", "/activity", "Activity log", ADMIN_ONLY, False, ()),
     ("import", "/import", "Import Excel", ADMIN_ONLY, False, ()),
     ("admin", "/admin", "Admin", ADMIN_ONLY, False, (
         ("/admin", "Settings", ADMIN_ONLY), ("/admin/users", "Users", ADMIN_ONLY), ("/admin/rates", "Water rates", ADMIN_ONLY),
-        ("/admin/maynilad", "Maynilad bill", ADMIN_ONLY), ("/admin/receipts", "Receipt printing", ADMIN_ONLY),
+        ("/admin/maynilad", "Maynilad bill", ADMIN_ONLY), ("/admin/gate-collection", "Gate collection", ADMIN_ONLY),
+        ("/admin/receipts", "Receipt printing", ADMIN_ONLY),
         ("/admin/backup", "Backup", ADMIN_ONLY), ("/admin/sync", "Sync", ADMIN_ONLY))),
 )
 
@@ -703,9 +706,11 @@ def _options(options: Iterable, value) -> str:
     chosen = str(value)
     items = []
     for option in options:
-        option_value, option_label = (option, option) if isinstance(option, str) else option
+        # (value, label) or (value, label, is_disabled): a disabled option is shown greyed out and cannot be chosen.
+        option_value, option_label, *disabled = (option, option) if isinstance(option, str) else option
         selected = " selected" if str(option_value) == chosen else ""
-        items.append(f'<option value="{_text(option_value)}"{selected}>{_text(option_label)}</option>')
+        greyed = " disabled" if disabled and disabled[0] else ""
+        items.append(f'<option value="{_text(option_value)}"{selected}{greyed}>{_text(option_label)}</option>')
     return "".join(items)
 
 

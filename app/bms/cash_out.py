@@ -1,6 +1,6 @@
-"""Money paid out: cash vouchers and refunds (office request 2026-12-09, Jorell: "puro papasok pera").
+"""Money paid out: cash/check vouchers and refunds (office request 2026-12-09, Jorell: "puro papasok pera").
 
-A cash voucher pays an office expense out of one fund. A refund gives money of one receipt back (a court or pool
+A cash/check voucher pays an office expense out of one fund. A refund gives money of one receipt back (a court or pool
 booking cancelled, a homeowner who paid too much). Both are written on the office's Cash Voucher pad, so both carry
 the CV number, and both say where the cash came from:
 
@@ -24,7 +24,7 @@ from . import NeedsConfirm, UserError, audit, billing, cash_drawer, cashier, db,
 from .funds import FUNDS, fund_of
 from .money import format_pesos
 
-KINDS = {'voucher': 'Cash voucher', 'refund': 'Refund'}
+KINDS = {'voucher': 'Cash/check voucher', 'refund': 'Refund'}
 SOURCES = {'drawer': 'Today’s cash drawer', 'petty': 'Petty cash'}
 VOUCHER_FUNDS = {fund: FUNDS[fund] for fund in ('water', 'dues', 'misc')}
 MAX_VOUCHER_NO = 20
@@ -34,7 +34,7 @@ COLUMNS = ('c.id, c.kind, c.voucher_no, c.paid_on, c.source, c.fund, c.paid_to, 
 
 
 def record_voucher(c, user, *, voucher_no, paid_on, source, fund, paid_to, particulars, amount_cents):
-    """Save one cash voucher; returns its id."""
+    """Save one cash/check voucher; returns its id."""
     if fund not in VOUCHER_FUNDS:
         raise UserError('Choose the fund the money comes from.')
     drawer = _check(c, voucher_no, paid_on, source, amount_cents)
@@ -114,7 +114,7 @@ def fund_of_payment(c, payment_id):
     found = {fund_of(line['applies_to'], line['part']) for line in lines}
     if len(found) != 1:
         raise UserError('This receipt paid more than one fund, so the system cannot tell which fund gives the money back. '
-                        'Ask the administrator to record it as a cash voucher.')
+                        'Ask the administrator to record it as a cash/check voucher.')
     return found.pop()
 
 
@@ -124,11 +124,14 @@ def of_day(c, day):
                  "LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on = ? AND c.status = 'posted' ORDER BY c.created_at", (day,))
 
 
-def between(c, first, last, limit):
-    """Vouchers and refunds of a date range, voided ones too, newest first, at most `limit`."""
+def between(c, first, last, limit, *, source=None):
+    """Vouchers and refunds of a date range, voided ones too, newest first, at most `limit`; of one source when given."""
+    if source is not None and source not in SOURCES:
+        raise ValueError(f'Unknown source {source!r}.')
+    only = 'AND c.source = ? ' if source else ''
     return c.all(f"SELECT {COLUMNS}, COALESCE(p.receipt_type || ' ' || p.receipt_no, '') AS receipt FROM cash_outs c "
-                 'LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on BETWEEN ? AND ? '
-                 'ORDER BY c.paid_on DESC, c.created_at DESC LIMIT ?', (first, last, limit))
+                 f'LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on BETWEEN ? AND ? {only}'
+                 'ORDER BY c.paid_on DESC, c.created_at DESC LIMIT ?', (first, last, *((source,) if source else ()), limit))
 
 
 def standing_between(c, first, last, limit):
@@ -158,7 +161,7 @@ def _check(c, voucher_no, paid_on, source, amount_cents):
     if source not in SOURCES:
         raise UserError('Choose where the money comes from: today’s cash drawer or petty cash.')
     if not voucher_no:
-        raise UserError('Type the CV number written on the cash voucher.')
+        raise UserError('Type the CV number written on the cash/check voucher.')
     if amount_cents <= 0:
         raise UserError('The amount must be more than zero.')
     if paid_on > db.today():

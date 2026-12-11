@@ -5,6 +5,7 @@ Each dataset is (title, roles, loader). A loader takes (c, query dict) and retur
 """
 import csv
 import io
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -130,13 +131,13 @@ def load_payments(c, query):
                  'FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN users u ON u.id = p.created_by '
                  "LEFT JOIN (SELECT payment_id, account_id, SUM(CASE WHEN applies_to IN ('', 'bill') THEN -amount_cents ELSE 0 END) AS bill, "
                  "SUM(CASE WHEN applies_to = 'dues' THEN -amount_cents ELSE 0 END) AS dues, "
-                 f"SUM(CASE WHEN applies_to = 'misc' AND part <> '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS misc, "
-                 f"SUM(CASE WHEN applies_to = 'misc' AND part = '{ledger.CASH_BOND}' THEN -amount_cents ELSE 0 END) AS bond, "
+                 f"SUM(CASE WHEN applies_to = 'misc' AND part NOT IN {funds.DEPOSIT_PARTS} THEN -amount_cents ELSE 0 END) AS misc, "
+                 f"SUM(CASE WHEN applies_to = 'misc' AND part IN {funds.DEPOSIT_PARTS} THEN -amount_cents ELSE 0 END) AS bond, "
                  "MAX(CASE WHEN applies_to = 'misc' THEN memo ELSE '' END) AS details "
                  "FROM ledger_entries WHERE kind = 'payment' GROUP BY payment_id, account_id) s ON s.payment_id = p.id AND s.account_id = p.account_id "
                  'WHERE p.paid_on >= ? AND p.paid_on <= ? ORDER BY p.paid_on, p.receipt_no', (start, end))
     return (f'payments-{start}-to-{end}', ['Date paid', 'Receipt', 'Receipt no.', 'Account no.', 'Name', 'Amount (PHP)', 'Water bill (PHP)',
-                                           'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Cash bond (PHP)', 'Miscellaneous details', 'Method', 'Status',
+                                           'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Cash bond and deposits (PHP)', 'Miscellaneous details', 'Method', 'Status',
                                            'Void reason', 'Recorded by'],
             [[r['paid_on'], r['receipt_type'], r['receipt_no'], r['account_no'], r['name'], _pesos(r['amount_cents']), _pesos(r['bill']),
               _pesos(r['dues']), _pesos(r['misc']), _pesos(r['bond']), r['details'].split(' · ', 1)[-1] if r['details'] else '', r['method'],
@@ -197,6 +198,23 @@ def collection_split(c, start, end):
         "WHERE p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? GROUP BY 1, a.is_hidden ORDER BY a.is_hidden, 1",
         (start, end))
     return by_fund, by_phase
+
+
+def misc_by_kind(c, start, end):
+    """[(kind, receipts, centavos)] of the posted miscellaneous payments of a range, in the cashier's order of kinds. An
+    old kind counts under the kind that replaced it (`ledger.OLD_MISC_KINDS`); a receipt is counted once per kind."""
+    rows = c.all("SELECT l.part, l.payment_id, -SUM(l.amount_cents) AS total "
+                 "FROM ledger_entries l JOIN payments p ON p.id = l.payment_id AND p.account_id = l.account_id "
+                 "WHERE l.kind = 'payment' AND l.applies_to = 'misc' AND p.status = 'posted' AND p.paid_on >= ? AND p.paid_on <= ? "
+                 'GROUP BY l.part, l.payment_id', (start, end))
+    receipts_of, totals = defaultdict(set), defaultdict(int)
+    for row in rows:
+        kind = ledger.OLD_MISC_KINDS.get(row['part'], row['part'])
+        receipts_of[kind].add(row['payment_id'])
+        totals[kind] += row['total']
+    order = list(ledger.MISC_KINDS)
+    return [(kind, len(receipts_of[kind]), totals[kind])
+            for kind in sorted(totals, key=lambda k: order.index(k) if k in order else len(order))]
 
 
 def payments_by_method(c, start, end):

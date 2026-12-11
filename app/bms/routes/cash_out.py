@@ -1,4 +1,4 @@
-"""Cashier > Cash out: cash vouchers (office expenses) and refunds of a receipt. The rules live in `bms.cash_out`."""
+"""Cashier > Cash out: cash/check vouchers (office expenses) and refunds of a receipt. The rules live in `bms.cash_out`."""
 import re
 from datetime import date
 from urllib.parse import urlencode
@@ -22,7 +22,7 @@ REFUND_FIELDS = ('payment_id', 'voucher_no', 'paid_on', 'source', 'particulars',
 def cash_out_page(req):
     kind = req.list_filter('kind', cash_out.KINDS, default='voucher')
     tabs = ui.tabs([{'label': label, 'href': f'{HOME}?kind={key}', 'current': key == kind} for key, label in
-                    (('voucher', 'Cash voucher (expense)'), ('refund', 'Refund a receipt'))])
+                    (('voucher', 'Cash/check voucher (expense)'), ('refund', 'Refund a receipt'))])
     body = _voucher_body(req) if kind == 'voucher' else _refund_body(req)
     return req.page('Cash out', ui.join([
         ui.heading('Cash out', 'Money paid out, written on a Cash Voucher (CV): an office expense, or money of a receipt given back.',
@@ -41,9 +41,9 @@ def _voucher_body(req, values=None, problem=''):
         ui.field('What for', 'particulars', value=values.get('particulars', ''), hint='As written on the voucher, for example: plumbing repair at the pump house.',
                  attrs=f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'),
         ui.field('Amount', 'amount', value=values.get('amount', ''), attrs='inputmode="decimal" autocomplete="off"'),
-    ]), 'Save cash voucher', confirm='Save this cash voucher? The money is recorded as paid out.')
+    ]), 'Save cash/check voucher', confirm='Save this cash/check voucher? The money is recorded as paid out.')
     return ui.join([ui.notice(f'Problem: {problem}', 'danger') if problem else '',
-                    ui.section('Cash voucher', ui.well(form), lead='An office expense paid in cash.')])
+                    ui.section('Cash/check voucher', ui.well(form), lead='An office expense paid in cash.')])
 
 
 def _common_fields(values):
@@ -128,7 +128,7 @@ def save_voucher(req, c):
     except UserError as error:
         # Never a dead end: the voucher comes back with what was typed (rolled back, key unused).
         raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values, str(error))), active='payments', status=400) from None
-    return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Cash voucher CV {values['voucher_no'].strip()} is saved."))
+    return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Cash/check voucher CV {values['voucher_no'].strip()} is saved."))
 
 
 @route('POST', f'{HOME}/refund', roles=CASHIER_ROLES)
@@ -175,10 +175,10 @@ def cash_out_list(req):
     table = ui.table(
         ['Date', 'CV', 'Kind', 'Paid to', 'What for', 'Money from', 'Amount', 'Status'],
         [[statements.long_date(r['paid_on']), ui.raw(f'<a href="{HOME}/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
-          f"Refund of {r['receipt']}" if r['kind'] == 'refund' else 'Cash voucher', r['paid_to'], r['particulars'],
+          f"Refund of {r['receipt']}" if r['kind'] == 'refund' else 'Cash/check voucher', r['paid_to'], r['particulars'],
           f"{cash_out.SOURCES[r['source']]}, {FUNDS[r['fund']]} fund", ui.money(r['amount_cents']),
           ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Paid out', 'success')] for r in shown],
-        empty='No cash vouchers or refunds in these dates.', numeric_cols=(6,), keys=[r['id'] for r in shown],
+        empty='No cash/check vouchers or refunds in these dates.', numeric_cols=(6,), keys=[r['id'] for r in shown],
         foot=['Total paid out', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in standing)), ''] if standing else None)
     filters = ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{LIST}">'),
@@ -186,7 +186,7 @@ def cash_out_list(req):
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
     return req.page('Vouchers and refunds', ui.join([
         ui.heading('Vouchers and refunds', f'{statements.long_date(first)} to {statements.long_date(last)}.',
-                   actions=ui.button_link(HOME, 'New cash voucher or refund'), crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Vouchers and refunds']),
+                   actions=ui.button_link(HOME, 'New cash/check voucher or refund'), crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Vouchers and refunds']),
         filters,
         ui.notice(f'Only the latest {SHOWN} are shown. Choose fewer days.', 'warn') if len(rows) > SHOWN else '',
         table]), active='payments', live=False)
@@ -197,7 +197,7 @@ def cash_out_detail(req):
     with db.connect() as c:
         row = cash_out.load(c, req.params['id'])
         if row is None:
-            raise NotFound('That cash voucher was not found.')
+            raise NotFound('That cash/check voucher was not found.')
         payment = load_payment(c, row['payment_id']) if row['payment_id'] else None
     facts = [('CV number', row['voucher_no']), ('Kind', cash_out.KINDS[row['kind']]), ('Date', statements.long_date(row['paid_on'])),
              ('Paid to', row['paid_to']), ('What for' if row['kind'] == 'voucher' else 'Why given back', row['particulars']),
@@ -225,7 +225,7 @@ def cash_out_detail(req):
 def void_cash_out(req, c):
     row = cash_out.load(c, req.params['id'])
     if row is None:
-        raise NotFound('That cash voucher was not found.')
+        raise NotFound('That cash/check voucher was not found.')
     target = f"{HOME}/{row['id']}"
     if not cash_out.void(c, req.user, row, req.text('reason', 'Reason', limit=ui.REASON_MAX)):
         return Redirect(target, ('info', 'This was already voided.'))

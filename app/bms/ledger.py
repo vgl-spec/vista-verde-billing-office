@@ -22,12 +22,22 @@ WATER_PARTS = {'current': 'Current bill', 'previous': 'Previous bill', 'old': 'O
                'penalty': 'Penalty'}
 ADVANCE = 'advance'            # money no charge was waiting for: credit for the next bill (or dues month)
 STATEMENT = 'statement'        # recorded before 2026-12: paid the water bill and the dues printed on the same statement
-# What a miscellaneous receipt is for: the columns of the office's sheet "M". A cash bond is a deposit and goes to a
-# bank account of its own, so it is also a fund of its own (reports by fund).
+# What a miscellaneous receipt is for, in the order of Jorell's list (2026-12-11); what exactly (the penalty's name, the
+# permit, the rental) is typed into the line's `detail`. A cash bond and a deposit that is not income are not fees: they
+# go to a bank account of their own, so they make a fund of their own (funds.fund_of).
 CASH_BOND = 'cash_bond'
-MISC_KINDS = {'rentals': 'Rental (court, pool, hall, space)', 'sticker': 'Sticker', 'permit': 'Business permit / certification',
-              'membership': 'Membership', 'construction': 'Construction / fencing / right of way permit',
-              'connection': 'New connection / reconnection', CASH_BOND: 'Cash bond', 'others': 'Others'}
+DEPOSIT = 'deposit'
+GATE = 'gate'           # the guards' daily gate collection: entered by the admin as one amount a day, never at the cashier
+PENALTY = 'penalty'
+MISC_KINDS = {GATE: 'Gate collection', 'sticker': 'Sticker', 'membership': 'Membership', 'certification': 'Certification / clearance',
+              'permits': 'Permits', 'water_meter': 'Water meter', 'donation': 'Donation', PENALTY: 'Penalty', 'damages': 'Damages',
+              'services': 'Services', 'rentals': 'Rentals', CASH_BOND: 'Cash bond', DEPOSIT: 'Other deposit (not income)',
+              'others': 'Others',
+              # The columns of the office's sheet "M" and the cashier's list before 2026-12-11: still read and recorded from
+              # Excel, no longer chosen at the cashier. Never renamed in the ledger (append-only); reports group them.
+              'permit': 'Business permit / certification', 'construction': 'Construction / fencing / right of way permit',
+              'connection': 'New connection / reconnection'}
+OLD_MISC_KINDS = {'permit': 'permits', 'construction': 'permits', 'connection': 'water_meter'}   # -> the kind it is now
 PARTS = frozenset(WATER_PARTS) | frozenset(MISC_KINDS) | {ADVANCE, STATEMENT, ''}
 _MONTH_NUMBERS = {name: number for number, name in enumerate(
     ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), start=1)}
@@ -57,12 +67,13 @@ class Aging:
 
 
 def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None, payment_id=None, posted_on=None,
-         entry_id=None, applies_to='', part='', pays_id=None):
+         entry_id=None, applies_to='', part='', pays_id=None, detail=''):
     """Post one ledger entry and return its id. The sign must match the kind (fail closed).
 
     `entry_id` lets a caller derive a deterministic id (uuid5) so the same charge can never be posted twice,
     even from two nodes that later sync. `applies_to` is the line's purpose (see PURPOSES), `part` its column in the
-    office's daily report, `pays_id` the one charge a payment line pays. A payment line has a `period` only when it is
+    office's daily report, `pays_id` the one charge a payment line pays, `detail` what a miscellaneous line was for
+    beyond its kind (MISC_KINDS). A payment line has a `period` only when it is
     kept for that month's bill (is_kept_for_month).
     """
     _check_entry(kind, amount_cents, period)
@@ -89,6 +100,7 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
         'applies_to': applies_to,
         'part': part,
         'pays_id': pays_id,
+        'detail': detail,
     }
     if entry_id:
         row['id'] = entry_id

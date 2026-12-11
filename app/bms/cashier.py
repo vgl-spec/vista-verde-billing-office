@@ -21,6 +21,28 @@ MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
 DUES_MONTHS_BACK = 24          # how far back a receipt that names its months may start
 PREPAID_MONTHS_BACK = 120      # dues paid before the system: every month this far back counts as paid, past any receipt's reach
 MAX_MISC_DETAILS = 120
+# What the cashier may type as the details of each kind of miscellaneous payment (Jorell's list, 2026-12-11): offered as
+# suggestions only, other words are taken too ("sila na bahala maglagay ano klaseng rentals").
+MISC_SUGGESTIONS = {
+    'certification': ('Certification', 'Clearance'),
+    'permits': ('Business permit', 'Construction permit', 'Fencing permit', 'Right of way', 'Gate pass'),
+    'water_meter': ('New connection', 'Sub meter', 'Reconnection', 'Change meter'),
+    ledger.PENALTY: ('Water tampering',),
+    'damages': ('Water loss due to pipe damage',),
+    'services': ('Hauling', 'Fencing', 'Renovation', 'Notarization'),
+    'rentals': ('Parking', 'Barracks', 'NPC rental', 'Swimming pool', 'Function hall', 'Tennis court', 'Basketball court 1A',
+                'Basketball court 1D', 'Videoke / Iwata'),
+}
+# Kinds that say nothing without their details: the Penalties report sorts by the penalty's name, a deposit is given back
+# by what it was for, and "Others" has no other words.
+MISC_NEEDS_DETAILS = {ledger.PENALTY: 'Type which penalty it is, e.g. Water tampering.',
+                      'permits': 'Type which permit it is, e.g. Business permit.',
+                      'water_meter': 'Type what was done to the water meter, e.g. New connection.',
+                      'damages': 'Type what was damaged, e.g. Water loss due to pipe damage.',
+                      'services': 'Type which service it is, e.g. Hauling.',
+                      'rentals': 'Type what was rented, e.g. Function hall.',
+                      ledger.DEPOSIT: 'Type what the deposit is for.',
+                      'others': 'Type what the miscellaneous payment is for.'}
 MAX_PAYER_NAME = 120
 MAX_PADDED_DIGITS = 12          # the longest receipt number written with zeros in front
 WATER_MEMO = 'Water bill and balance'
@@ -758,22 +780,24 @@ def record_misc(c, user, account, kind, details, amount_cents, receipt, *, impor
     """Save one miscellaneous payment (or cash bond); returns its id. The fee is charged and paid by the same receipt."""
     if kind not in ledger.MISC_KINDS:
         raise UserError('Choose what the miscellaneous payment is for.')
+    if kind == ledger.GATE:
+        raise UserError('The gate collection is not taken at the cashier: the admin enters it once a day under Admin > Gate collection.')
     if amount_cents <= 0:
         raise UserError('The amount paid must be more than zero.')
-    if kind == 'others' and not details:
-        raise UserError('Type what the miscellaneous payment is for.')
+    if kind in MISC_NEEDS_DETAILS and not details:
+        raise UserError(MISC_NEEDS_DETAILS[kind])
     words = details if kind == 'others' else ledger.MISC_KINDS[kind] + (f', {details}' if details else '')
     label = f'Miscellaneous: {words}'
     payment_id = _insert_payment(c, user, account, amount_cents, receipt)
-    _post_misc(c, user, account, payment_id, receipt, kind, label, amount_cents)
+    _post_misc(c, user, account, payment_id, receipt, kind, details, label, amount_cents)
     _log(c, user, account, payment_id, receipt, amount_cents, 'misc', label, imported_from)
     return payment_id
 
 
-def _post_misc(c, user, account, payment_id, receipt, kind, label, amount_cents):
+def _post_misc(c, user, account, payment_id, receipt, kind, details, label, amount_cents):
     charge_id = ledger.post(c, account['id'], 'other', amount_cents, period=billing.current_period(c), memo=label, user=user,
-                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=kind)
-    _post_line(c, user, account, payment_id, receipt, amount_cents, 'misc', kind, charge_id, label)
+                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=kind, detail=details)
+    _post_line(c, user, account, payment_id, receipt, amount_cents, 'misc', kind, charge_id, label, detail=details)
 
 
 # --- payers without a homeowner account -------------------------------------------------------------------
@@ -839,7 +863,7 @@ def assign(c, user, payment, account, *, payer_name='', reason='', named_until='
                      only_if={'account_id': NAME_LATER_ID, 'status': 'posted'})
     if not moved:
         return False
-    lines = c.all("SELECT id, kind, amount_cents, applies_to, part, memo FROM ledger_entries WHERE payment_id = ? AND account_id = ? "
+    lines = c.all("SELECT id, kind, amount_cents, applies_to, part, memo, detail FROM ledger_entries WHERE payment_id = ? AND account_id = ? "
                   "AND kind <> 'reversal' AND id NOT IN (SELECT reverses_id FROM ledger_entries WHERE reverses_id IS NOT NULL)",
                   (payment['id'], NAME_LATER_ID))
     for line in lines:
@@ -876,7 +900,7 @@ def assign(c, user, payment, account, *, payer_name='', reason='', named_until='
         _post_dues(c, user, account, payment['id'], receipt, covered, new_periods, total, rate)
     else:
         [charge] = [line for line in lines if line['kind'] == 'other']
-        _post_misc(c, user, account, payment['id'], receipt, charge['part'], charge['memo'], total)
+        _post_misc(c, user, account, payment['id'], receipt, charge['part'], charge['detail'], charge['memo'], total)
     for note in c.all("SELECT id FROM cashier_notes WHERE payment_id = ? AND status = 'open'", (payment['id'],)):
         settle_note(c, user, note['id'])  # what was written to find the homeowner by
     audit.log(c, user, 'payment.assign', 'payment', payment['id'], {'account_id': NAME_LATER_ID, 'payer': payment['payer_name']},
@@ -983,9 +1007,9 @@ def join_check(c, payment_ids, details):
         c.update('payments', payment_id, {'check_amount_cents': face})
 
 
-def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label, *, period=None):
+def _post_line(c, user, account, payment_id, receipt, cents, purpose, part, pays_id, label, *, period=None, detail=''):
     ledger.post(c, account['id'], 'payment', -cents, period=period, memo=f'{receipt.type} {receipt.number} · {label}', user=user,
-                payment_id=payment_id, posted_on=receipt.paid_on, applies_to=purpose, part=part, pays_id=pays_id)
+                payment_id=payment_id, posted_on=receipt.paid_on, applies_to=purpose, part=part, pays_id=pays_id, detail=detail)
 
 
 def _log(c, user, account, payment_id, receipt, amount_cents, purpose, label, imported_from, **more):

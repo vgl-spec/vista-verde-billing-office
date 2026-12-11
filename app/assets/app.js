@@ -1151,6 +1151,23 @@
     });
   }
 
+  // Cashier, miscellaneous: the details offered for the kind chosen (its datalist) and, for the kinds that need them,
+  // a required box. A guide only: the server asks for the same details on save (cashier.MISC_NEEDS_DETAILS).
+  function setupMiscDetails() {
+    document.querySelectorAll('input[data-misc-lists]').forEach((box) => {
+      const kind = box.form ? box.form.querySelector('select[name="misc_kind"]') : null;
+      if (!kind) return;
+      const needs = box.getAttribute('data-needs-details').split(' ');
+      const refresh = () => {
+        const list = `${box.getAttribute('data-misc-lists')}-${kind.value}`;
+        if (document.getElementById(list)) box.setAttribute('list', list); else box.removeAttribute('list');
+        box.required = needs.includes(kind.value);
+      };
+      kind.addEventListener('change', refresh);
+      refresh();
+    });
+  }
+
   function setupUnsavedGuard() {
     let dirty = false;
     document.addEventListener('input', (event) => {
@@ -1413,6 +1430,7 @@
     setupUnsavedGuard();
     setupSelectAll();
     setupNextAccountNo();
+    setupMiscDetails();
     document.querySelectorAll('[data-print]').forEach((button) => {
       button.addEventListener('click', () => window.print());
     });

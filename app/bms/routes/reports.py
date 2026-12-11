@@ -1,4 +1,5 @@
 """Reports, disconnection notices, the alerts page and CSV/XLSX exports."""
+import json
 import math
 from collections import defaultdict
 from datetime import date
@@ -49,6 +50,10 @@ def reports_home(req):
         ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier, and the cash paid out.'),
         ('/reports/payment-methods', 'Payments by method', 'Cash, checks, GCash and bank transfers of a date range, each payment with its '
                                                           'bank, account and check or reference number, adding up to the total received.'),
+        ('/reports/cash-out', 'Cash out', 'Cash/check vouchers and refunds paid from the drawer, petty cash, and the transmittal '
+                                          'slip to the bank (morning and afternoon).'),
+        ('/reports/penalties', 'Penalties paid', 'Penalties taken at the cashier (water tampering and the rest), sorted by '
+                                                 'penalty, and the late payment penalties of water bills.'),
         ('/reports/receipt-numbers', 'Receipt numbers', 'Every OR, AR or SI number in order, paid, voided and spoiled, and the '
                                                         'numbers missing between them.'),
         ('/reports/aging', 'Unpaid balances', 'Who owes, and for how long: 0–30, 31–60, 61–90 and over 90 days.'),
@@ -57,6 +62,8 @@ def reports_home(req):
                                                       'yearly sheets, with every homeowner behind each total.'),
         ('/reports/phase-totals/compare', 'Compare with an Excel workbook', 'Upload an office SOA workbook: every homeowner '
                                                                           'whose water charge differs, why, and what to do.'),
+        ('/reports/maynilad', 'Maynilad bill by month', 'January to December: Maynilad cubic metres, the bill and the system '
+                                                        'loss of each billing month, as charts and a table.'),
         ('/reports/consumption', 'Water use and system loss', 'Water used per phase compared with the Maynilad bulk rate.'),
         ('/reports/usage', '3-month comparison', 'Each homeowner’s last three months of water use, odd ones flagged.'),
         ('/alerts', 'Alerts', 'Everything that needs someone’s attention.'),
@@ -92,6 +99,7 @@ def collections_report(req):
     with db.connect() as c:
         by_method, by_cashier, voided = exports.collection_summary(c, start, end)
         by_fund, by_phase = exports.collection_split(c, start, end)
+        by_kind = exports.misc_by_kind(c, start, end)
         paid_out = cash_out.totals_between(c, start, end)
         paid_out_rows = cash_out.standing_between(c, start, end, MAX_LISTED_PAID_OUT + 1)
     total = sum(r['total'] for r in by_method)
@@ -108,15 +116,22 @@ def collections_report(req):
                     ('Received less cash out', str(ui.money(total - paid_out_total)))]),
         ui.section('What was paid for', ui.table(
             ['Paid for', 'Payments', 'Total'],
-            [[funds.FUNDS[r['fund']], f"{r['n']:,}", ui.money(r['total'])] for r in by_fund],
+            [[_receipts_link(start, end, funds.FUNDS[r['fund']], fund=r['fund']), f"{r['n']:,}", ui.money(r['total'])] for r in by_fund],
             empty='No payments in this range.', numeric_cols=(1, 2)),
-            lead='One receipt can pay several parts, so it is counted once in each part it paid.'),
+            lead='One receipt can pay several parts, so it is counted once in each part it paid. Press a part to see its receipts.'),
+        ui.section('Miscellaneous by kind', ui.table(
+            ['Kind of fee', 'Receipts', 'Total'],
+            [[_receipts_link(start, end, ledger.MISC_KINDS.get(kind, kind or 'Not named'), kind=kind) if kind in funds.FEE_KINDS else
+              ledger.MISC_KINDS.get(kind, kind or 'Not named'), f'{n:,}', ui.money(total)] for kind, n, total in by_kind],
+            empty='No miscellaneous payments in this range.', numeric_cols=(1, 2), fixed_order=True),
+            lead='Cash bonds and other deposits are listed here too. Press a kind to see its receipts and what was typed in Details.'),
         ui.section('By phase', ui.join([
             ui.bar_chart('Money received from each phase', [(r['phase'], r['total'], ui.money(r['total'])) for r in by_phase]),
             ui.table(['Phase', 'Payments', 'Total'], [[r['phase'], f"{r['n']:,}", ui.money(r['total'])] for r in by_phase],
                      empty='No payments in this range.', numeric_cols=(1, 2))])),
         ui.section('By payment method', ui.table(['Method', 'Payments', 'Total'],
-                                                 [[r['method'].title(), f"{r['n']:,}", ui.money(r['total'])] for r in by_method],
+                                                 [[_receipts_link(start, end, r['method'].title(), method=r['method']),
+                                                   f"{r['n']:,}", ui.money(r['total'])] for r in by_method],
                                                  empty='No payments in this range.', numeric_cols=(1, 2))),
         ui.section('By cashier', ui.table(['Cashier', 'Payments', 'Total'],
                                           [[r['cashier'] or 'Other office', f"{r['n']:,}", ui.money(r['total'])] for r in by_cashier],
@@ -126,13 +141,19 @@ def collections_report(req):
     return req.page('Collections', body, active='reports')
 
 
+def _receipts_link(start, end, text, **filters):
+    """A report line's words as a link to the posted receipts behind it on the Payments list (Jorell, 2026-12-11)."""
+    query = urlencode({'from': start, 'to': end, 'status': 'posted', **filters})
+    return ui.raw(f'<a href="/payments?{ui.esc(query)}">{ui.esc(text)}</a>')
+
+
 def _cash_out_section(totals, rows, total):
     """Money paid out in the range (Jorell, 2026-12-10: "kailangan may report yun"): what each kind and source came to,
     then the vouchers and refunds one by one. Total received above stays what came in."""
     summary = ui.table(['Paid out', 'From', 'Vouchers', 'Total'],
                        [[cash_out.KINDS[r['kind']], cash_out.SOURCES[r['source']], f"{r['n']:,}", ui.money(r['total'])] for r in totals],
                        foot=['Total cash out', '', f"{sum(r['n'] for r in totals):,}", ui.money(total)], numeric_cols=(2, 3),
-                       fixed_order=True, empty='No cash vouchers or refunds in this range.')
+                       fixed_order=True, empty='No cash/check vouchers or refunds in this range.')
     listed = rows[:MAX_LISTED_PAID_OUT]
     lines = ui.table(['Date', 'CV', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
                      [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
@@ -142,8 +163,100 @@ def _cash_out_section(totals, rows, total):
     more = ui.notice(f'Only the first {MAX_LISTED_PAID_OUT:,} are listed. Choose fewer days to see the rest.', 'info') \
         if len(rows) > MAX_LISTED_PAID_OUT else ''
     return ui.section(f'Cash out: {ui.money(total)}', ui.join([summary, lines, more]),
-                      lead='Cash vouchers and refunds. Not taken off Total received: what came from the drawer left the drawer, '
+                      lead='Cash/check vouchers and refunds. Not taken off Total received: what came from the drawer left the drawer, '
                            'petty cash is its own fund.')
+
+
+# --- Maynilad bill by month -------------------------------------------------------------------------------------
+
+@route('GET', '/reports/maynilad', roles=REPORT_ROLES)
+def maynilad_report(req):
+    """The Maynilad figures typed on Admin > Maynilad bill, January to December of one year (Jorell, 2026-12-11). Three
+    charts, one per measure, never two scales on one chart."""
+    this_year = int(db.today()[:4])
+    year = req.query.get('year', '') or str(this_year)
+    if not year.isdigit() or not 2000 <= int(year) <= this_year + 1:
+        raise NotFound('That year is not valid.')
+    with db.connect() as c:
+        saved = {row['key'][len(billing.BULK_KEY_PREFIX):]: json.loads(row['value']) for row in c.all(
+            'SELECT key, value FROM settings WHERE key >= ? AND key <= ?',
+            (f'{billing.BULK_KEY_PREFIX}{year}-01', f'{billing.BULK_KEY_PREFIX}{year}-12'))}
+    months = [(f'{year}-{month:02d}', saved.get(f'{year}-{month:02d}') or None) for month in range(1, 13)]
+    entered = [(period, figures) for period, figures in months if figures]
+    short = statements.short_month
+    charts = ui.join([
+        ui.bar_chart('Maynilad cubic metres', [(short(p), Decimal(f['maynilad_m3']), f"{Decimal(f['maynilad_m3']):,} m³") for p, f in entered]),
+        ui.bar_chart('Maynilad bill', [(short(p), f['maynilad_bill_cents'], str(ui.money(f['maynilad_bill_cents']))) for p, f in entered]),
+        ui.bar_chart('System loss', [(short(p), f['loss_cents'], str(ui.money(f['loss_cents']))) for p, f in entered]),
+    ])
+    rows = []
+    for period, figures in months:
+        if not figures:
+            rows.append([statements.month_label(period), '', '', '', '', '', ''])
+            continue
+        rates = billing.bulk_rates(figures)
+        rows.append([statements.month_label(period), f"{Decimal(figures['maynilad_m3']):,}", ui.money(figures['maynilad_bill_cents']),
+                     f'₱{rates.maynilad_rate}', f"{Decimal(figures['loss_m3']):,}", ui.money(figures['loss_cents']), f'₱{rates.loss_rate}'])
+    foot = ['Total', f"{sum(Decimal(f['maynilad_m3']) for _, f in entered):,}", ui.money(sum(f['maynilad_bill_cents'] for _, f in entered)), '',
+            f"{sum(Decimal(f['loss_m3']) for _, f in entered):,}", ui.money(sum(f['loss_cents'] for _, f in entered)), ''] if entered else None
+    years = ui.join([ui.raw('<form class="form filters" method="get" action="/reports/maynilad">'),
+                     ui.select('Year', 'year', [str(y) for y in range(this_year + 1, this_year - 6, -1)], value=year),
+                     ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
+    body = ui.join([
+        ui.heading('Maynilad bill by month', f'January to December {year}', crumbs=[REPORTS_CRUMB, 'Maynilad bill by month']),
+        years,
+        ui.notice('Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill.', 'info')
+        if len(entered) < 12 else '',
+        ui.section('Charts', charts or ui.raw('<p class="muted">Two or more months are needed for a chart.</p>')),
+        ui.section('Each month', ui.table(['Billing month', 'Maynilad m³', 'Maynilad bill', 'Rate per m³', 'System loss m³', 'System loss',
+                                           'Loss per m³'], rows, foot=foot, numeric_cols=range(1, 7), fixed_order=True)),
+    ])
+    return req.page('Maynilad bill by month', body, active='reports')
+
+
+# --- penalties -------------------------------------------------------------------------------------------------
+
+MAX_LISTED_PENALTIES = 2000
+
+
+@route('GET', '/reports/penalties', roles=REPORT_ROLES)
+def penalties_report(req):
+    """Penalties paid in a date range, sorted by penalty (Jorell, 2026-12-11): what was typed under Miscellaneous >
+    Penalty, and the water bills' late payment penalties."""
+    start, end = exports.date_range(req.query)
+    with db.connect() as c:
+        penalties = funds.penalties_between(c, start, end)
+    totals = funds.penalty_totals(penalties)
+    total = sum(item.cents for item in penalties)
+    # Pressing a penalty lists only its receipts, grouped exactly as the totals are (same words, any capitals).
+    chosen = ' '.join(req.query.get('penalty', '').split())[:120]
+    shown = [item for item in penalties if item.penalty.casefold() == chosen.casefold()] if chosen else penalties
+    listed = shown[:MAX_LISTED_PENALTIES]
+    receipts_table = ui.table(
+        ['Date', 'Receipt', 'Paid by', 'Account no.', 'Penalty', 'Amount'],
+        [[statements.long_date(item.paid_on), ui.raw(f'<a href="/payments/{ui.esc(item.payment_id)}">{ui.esc(item.receipt)}</a>'),
+          item.name, item.account_no, item.penalty, ui.money(item.cents)] for item in listed],
+        empty='No penalties were paid in this range.', numeric_cols=(5,))
+    more = ui.notice(f'Only the first {MAX_LISTED_PENALTIES:,} are listed. Choose fewer days to see the rest.', 'info') \
+        if len(shown) > MAX_LISTED_PENALTIES else ''
+    every = ui.raw(f'<p><a href="/reports/penalties?{ui.esc(urlencode({"from": start, "to": end}))}">Show every penalty</a></p>') \
+        if chosen else ''
+    body = ui.join([
+        ui.heading('Penalties paid', f'{statements.long_date(start)} to {statements.long_date(end)}',
+                   crumbs=[REPORTS_CRUMB, 'Penalties paid']),
+        _range_form('/reports/penalties', start, end),
+        ui.figures([('Total penalties', str(ui.money(total))), ('Receipts', f'{len(penalties):,}')]),
+        ui.section('By penalty', ui.table(
+            ['Penalty', 'Receipts', 'Total'],
+            [[ui.raw(f'<a href="/reports/penalties?{ui.esc(urlencode({"from": start, "to": end, "penalty": name}))}">{ui.esc(name)}</a>'),
+              f'{count:,}', ui.money(cents)] for name, count, cents in totals],
+            foot=['Total', f'{len(penalties):,}', ui.money(total)] if totals else None, numeric_cols=(1, 2), fixed_order=True,
+            empty='No penalties were paid in this range.'),
+            lead='The same words typed in other capitals count as one penalty. Words typed differently ("tampering" and '
+                 '"water tampering") are two lines: type them the same way at the cashier. Press a penalty to see only its receipts.'),
+        ui.section(f'Receipts of {chosen}' if chosen else 'Each receipt', ui.join([every, receipts_table, more])),
+    ])
+    return req.page('Penalties paid', body, active='reports')
 
 
 # --- payments by method ---------------------------------------------------------------------------------

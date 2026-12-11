@@ -66,19 +66,19 @@ def _summary_table(sheets):
 
 
 def _paid_out_section(rows):
-    """The day's cash vouchers and refunds: money that left, so the cash for the bank is that much less."""
+    """The day's cash/check vouchers and refunds: money that left, so the cash for the bank is that much less."""
     if not rows:
         return ''
     table = ui.table(['CV', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
                      [[ui.raw(f'<a href="{CASH_OUT}/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'), _paid_out_kind(r), r['paid_to'],
                        r['particulars'], cash_out.SOURCES[r['source']], FUNDS[r['fund']], ui.money(r['amount_cents'])] for r in rows],
                      numeric_cols=(6,), fixed_order=True, foot=['Total', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in rows))])
-    return ui.section('Paid out: cash vouchers and refunds', table,
+    return ui.section('Paid out: cash/check vouchers and refunds', table,
                       lead='Not taken off the collections above. What came out of the drawer is taken off the cash each fund has for the bank.')
 
 
 def _paid_out_kind(row):
-    return f"Refund of {row['receipt']}" if row['kind'] == 'refund' else 'Cash voucher'
+    return f"Refund of {row['receipt']}" if row['kind'] == 'refund' else 'Cash/check voucher'
 
 
 def _fund_section(fund, lines, count, day, paid_out=0):

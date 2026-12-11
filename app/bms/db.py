@@ -36,6 +36,7 @@ STATE_ORDER = {
     ('cash_outs', 'status'): ('posted', 'voided'),  # local only, as above
     ('cashier_notes', 'status'): ('open', 'done'),  # local only, as above
     ('spoiled_receipts', 'status'): ('spoiled', 'withdrawn'),  # local only, as above
+    ('gate_collections', 'status'): ('posted', 'voided'),  # local only, as above
 }
 RESERVED_COLUMNS = frozenset({'origin', 'field_hlc', 'version'})
 # Rows people edit through forms. `version` goes up by one on every change (editing.py: conflicts and merges).

@@ -147,7 +147,7 @@ def closed_figures(summary):
 def _taken_out_figure(summary):
     shown = [('Taken to the bank today', str(ui.money(summary.taken_out_cents)))] if summary.taken_out_cents else []
     if summary.paid_out_cents:
-        shown.append(('Paid out today', str(ui.money(summary.paid_out_cents)), 'Cash vouchers and refunds from the drawer'))
+        shown.append(('Paid out today', str(ui.money(summary.paid_out_cents)), 'Cash/check vouchers and refunds from the drawer'))
     return shown
 
 
@@ -526,9 +526,9 @@ def day_report(req):
         parts.append(ui.section('Paid out of the drawer', ui.table(
             ['CV', 'Kind', 'Paid to', 'What for', 'Amount'],
             [[ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
-              'Refund' if r['kind'] == 'refund' else 'Cash voucher', r['paid_to'], r['particulars'], ui.money(r['amount_cents'])] for r in payouts],
+              'Refund' if r['kind'] == 'refund' else 'Cash/check voucher', r['paid_to'], r['particulars'], ui.money(r['amount_cents'])] for r in payouts],
             numeric_cols=(4,), fixed_order=True, foot=['Total', '', '', '', ui.money(summary.paid_out_cents)]),
-            lead='Cash vouchers and refunds paid with the drawer’s cash. The drawer should hold that much less.'))
+            lead='Cash/check vouchers and refunds paid with the drawer’s cash. The drawer should hold that much less.'))
     parts.append(ui.section('Cash collected this day', ui.table(
         ['Time', 'Receipt', 'Homeowner', 'Recorded by', 'Amount'],
         [[_when(r['created_at']), ui.raw(f'<a href="/payments/{ui.esc(r["id"])}">{ui.esc(receipt_label(r))}</a>'), r['name'],

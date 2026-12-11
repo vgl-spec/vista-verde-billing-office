@@ -1,11 +1,12 @@
 """Cashier, payment list, voids (and bringing a voided payment back) and bill cancellation."""
+import itertools
 import json
 import math
 from datetime import date
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cash_out, cashier, db, ledger, payment_details, receipts, spoiled, statements, ui
+from .. import NeedsConfirm, UserError, alerts, audit, billing, cash_drawer, cash_out, cashier, db, funds, ledger, payment_details, receipts, spoiled, statements, ui
 from ..http import DATE_PATTERN, HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..money import format_pesos, format_reading, parse_pesos, parse_reading
 from ..receipts import allocate  # noqa: F401 - part of this module's API (tests, reports)
@@ -19,6 +20,7 @@ METHODS = receipts.METHOD_LABELS
 # What the cashier can choose now. "Other" was dropped (office, 2026-11-26); older payments still show it.
 OFFERED_METHODS = {key: label for key, label in METHODS.items() if key != 'other'}
 SEARCH_RESULTS = 20
+_misc_lists = itertools.count(1)
 PAGE_SIZE = 50
 MAX_RECEIPT_LENGTH = 30
 CASHIER_CRUMB = ('Cashier', '/payments/cashier')
@@ -52,6 +54,9 @@ PAYMENT_SORT_COLUMNS = {0: 'date', 1: 'receipt', 2: 'name', 3: 'account', 5: 'me
 PAYMENT_ORDER = {'date': 'p.paid_on', 'receipt': 'p.receipt_no', 'name': 'LOWER(a.name)', 'account': 'a.account_no',
                  'method': 'p.method', 'amount': 'p.amount_cents', 'status': 'p.status'}
 PAYMENT_STATUS = {'all': 'Posted and voided', 'posted': 'Posted', 'voided': 'Voided'}
+# The reports link a total to the receipts behind it (Jorell, 2026-12-11: "pag click gusto makita").
+PAID_FOR_FUNDS = {'all': 'Anything', **funds.FUNDS}
+FEE_KINDS = {'all': 'Any kind of fee', **funds.FEE_KINDS}
 
 
 # --- cashier ---------------------------------------------------------------------------------------
@@ -113,7 +118,7 @@ def _other_payers():
     return ui.join([ui.button_link('/payments/cashier?walkin=later', 'Name to follow', kind='secondary'),
                     ui.button_link('/payments/cashier?walkin=yes', 'Payer is not a homeowner', kind='secondary'),
                     ui.button_link('/payments/spoiled', 'Spoiled receipt', kind='secondary'),
-                    ui.button_link('/payments/cash-out', 'Cash voucher or refund', kind='secondary')])
+                    ui.button_link('/payments/cash-out', 'Cash/check voucher or refund', kind='secondary')])
 
 
 def _account_card(req, c, account, tab):
@@ -392,10 +397,21 @@ def _dues_select(entries, aging, rate, period, paid_through, prepaid=''):
 
 
 def _misc_fields():
+    """What the fee is for and what exactly: app.js offers the details typed for the kind chosen (a datalist each) and
+    asks for them where the kind needs them. The gate collection shows greyed out: the admin enters it, not the cashier."""
+    lists = f'misc{next(_misc_lists)}'   # the cashier page can hold this block twice (homeowner tab, walk-in card)
+    kinds = [(kind, label, kind == ledger.GATE) for kind, label in ledger.MISC_KINDS.items() if kind not in ledger.OLD_MISC_KINDS]
+    datalists = ''.join(f'<datalist id="{lists}-{kind}">' + ''.join(f'<option value="{ui.esc(word)}"></option>' for word in words)
+                        + '</datalist>' for kind, words in cashier.MISC_SUGGESTIONS.items())
     return ui.join([
-        ui.select('What is it for?', 'misc_kind', [('', 'Choose ...')] + list(ledger.MISC_KINDS.items())),
-        ui.field('Details', 'misc_details', required=False, hint='Required for "Others".',
-                 attrs=f'maxlength="{cashier.MAX_MISC_DETAILS}" autocomplete="off" placeholder="e.g. Basketball court, Nov 20"'),
+        ui.select('What is it for?', 'misc_kind', [('', 'Choose ...')] + kinds,
+                  hint='Gate collection is entered by the admin under Admin > Gate collection.'),
+        ui.field('Details', 'misc_details', required=False,
+                 hint='Which one: the penalty, the permit, what was rented. Needed for penalties, permits, water meter, damages, '
+                      'services, rentals, other deposits and Others.',
+                 attrs=f'maxlength="{cashier.MAX_MISC_DETAILS}" autocomplete="off" placeholder="e.g. Function hall, Nov 20" '
+                       f'data-misc-lists="{lists}" data-needs-details="{ui.esc(" ".join(cashier.MISC_NEEDS_DETAILS))}"'),
+        ui.raw(datalists),
         ui.field('Amount paid', 'misc_amount', attrs='inputmode="decimal" autocomplete="off"'),
     ])
 
@@ -645,8 +661,10 @@ def _check_twin(c, receipt_type, number, code, confirmed):
 
 def _typed_misc(req):
     # A page opened before the update had no list of kinds: what was typed is then the whole description.
+    # The kinds no longer listed are still taken from a page opened before 2026-12-11; record_misc refuses the gate
+    # collection and asks for the details a kind needs.
     kind = req.choice('misc_kind', ledger.MISC_KINDS, 'kind of miscellaneous payment') if 'misc_kind' in req.form else 'others'
-    return kind, req.text('misc_details', 'What the miscellaneous payment is for', limit=cashier.MAX_MISC_DETAILS, required=kind == 'others')
+    return kind, req.text('misc_details', 'What the miscellaneous payment is for', limit=cashier.MAX_MISC_DETAILS, required=False)
 
 
 def _record_dues_tab(req, c, account, receipt, confirmed):
@@ -841,6 +859,8 @@ def payment_list(req):
     method = req.list_filter('method', ('all',) + tuple(METHODS))
     receipt_type = req.list_filter('receipt', ('all',) + tuple(receipts.RECEIPT_TYPES))
     status = req.list_filter('status', PAYMENT_STATUS)
+    fund = req.list_filter('fund', PAID_FOR_FUNDS)
+    kind = req.list_filter('kind', FEE_KINDS)
     where = ' WHERE p.paid_on >= ? AND p.paid_on <= ?'
     params = (start, end)
     if search:
@@ -848,18 +868,25 @@ def payment_list(req):
         # The details of a miscellaneous payment ("basketball court") are searchable too.
         where += (" AND (LOWER(p.receipt_no) LIKE ? ESCAPE '!' OR LOWER(a.name) LIKE ? ESCAPE '!' OR LOWER(a.account_no) LIKE ? ESCAPE '!'"
                   " OR LOWER(p.payer_name) LIKE ? ESCAPE '!'"
-                  " OR EXISTS (SELECT 1 FROM ledger_entries m WHERE m.payment_id = p.id AND LOWER(m.memo) LIKE ? ESCAPE '!'))")
-        params += (pattern,) * 5
+                  " OR EXISTS (SELECT 1 FROM ledger_entries m WHERE m.payment_id = p.id"
+                  " AND (LOWER(m.memo) LIKE ? ESCAPE '!' OR LOWER(m.detail) LIKE ? ESCAPE '!')))")
+        params += (pattern,) * 6
     for column, value in (('p.method', method), ('p.receipt_type', receipt_type), ('p.status', status)):
         if value != 'all':
             where, params = where + f' AND {column} = ?', params + (value,)
+    lines_sql, lines_params = _paid_for_lines(fund, kind)
+    if lines_sql:
+        where += (" AND EXISTS (SELECT 1 FROM ledger_entries l WHERE l.payment_id = p.id AND l.account_id = p.account_id"
+                  f" AND l.kind = 'payment' AND {lines_sql})")
+        params += lines_params
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
         if phase_id != 'all':
             where, params = where + ' AND a.phase_id = ? AND a.is_hidden = 0', params + (phase_id,)
         base_sql = f'FROM payments p JOIN accounts a ON a.id = p.account_id{where}'
-        chosen = {k: v for k, v in (('q', search), ('phase', phase_id), ('method', method), ('receipt', receipt_type), ('status', status))
+        chosen = {k: v for k, v in (('q', search), ('phase', phase_id), ('method', method), ('receipt', receipt_type), ('status', status),
+                                    ('fund', fund), ('kind', kind))
                   if v and v != 'all'}
         query = {'from': start, 'to': end, **chosen}
         sort = ui.Sort.from_query(req.query, '/payments?' + urlencode(query), PAYMENT_SORT_COLUMNS)
@@ -868,6 +895,11 @@ def payment_list(req):
         pages = max(1, math.ceil(totals['n'] / PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
         order_sql, order_params = sort.order(PAYMENT_ORDER, 'p.paid_on DESC, p.created_at DESC', 'p.created_at DESC, p.id')
+        # A receipt can pay several funds, so its whole amount is more than the part the person asked about.
+        part_total = c.one("SELECT COALESCE(-SUM(l.amount_cents), 0) AS cents FROM ledger_entries l "
+                           f"JOIN payments p ON p.id = l.payment_id AND p.account_id = l.account_id JOIN accounts a ON a.id = p.account_id{where}"
+                           f" AND p.status = 'posted' AND l.kind = 'payment' AND {lines_sql}",
+                           params + lines_params)['cents'] if lines_sql else None
         rows = c.all("SELECT p.id, p.account_id, p.receipt_type, p.receipt_no, p.amount_cents, p.paid_on, p.method, p.status, "
                      "COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no "
                      f'{base_sql} '
@@ -881,6 +913,8 @@ def payment_list(req):
         ui.select('Receipt', 'receipt', [('all', 'Any receipt')] + [(k, f'{v} ({k})') for k, v in receipts.RECEIPT_TYPES.items()],
                   value=receipt_type),
         ui.select('Status', 'status', list(PAYMENT_STATUS.items()), value=status),
+        ui.select('Paid for', 'fund', list(PAID_FOR_FUNDS.items()), value=fund),
+        ui.select('Kind of fee', 'kind', list(FEE_KINDS.items()), value=kind),
     ]))
     table = ui.table(
         ['Date', 'Receipt', 'Name', 'Account', 'For', 'Method', 'Amount', 'Status'],
@@ -897,11 +931,31 @@ def payment_list(req):
         ui.heading('Payments', f"{statements.long_date(start)} to {statements.long_date(end)}", actions=actions,
                    crumbs=[CASHIER_CRUMB, 'Payments']),
         filters,
-        ui.figures([('Payments', f"{totals['n']:,}"), ('Total received (not counting voided)', str(ui.money(totals['posted'])))]),
+        ui.figures([('Payments', f"{totals['n']:,}"), ('Total received (not counting voided)', str(ui.money(totals['posted']))),
+                    *([(f'Of which {_paid_for_words(fund, kind)}', str(ui.money(part_total)), 'What these receipts paid for it')]
+                      if part_total is not None else [])]),
         table,
         ui.pagination(page, pages, '/payments?' + urlencode({**query, **sort.params}), total=totals['n'], noun='payment'),
     ])
     return req.page('Payments', body, active='payments', live=('payments', 'ledger_entries'))
+
+
+def _paid_for_lines(fund, kind):
+    """(SQL over payment line `l`, params) for the Paid for and Kind of fee filters, ('', ()) when neither is chosen."""
+    conditions, params = [], ()
+    if fund != 'all':
+        conditions.append(f'{funds.FUND_SQL} = ?')
+        params += (fund,)
+    if kind != 'all':
+        parts = (kind,) + tuple(old for old, now in ledger.OLD_MISC_KINDS.items() if now == kind)
+        conditions.append(f"l.applies_to = 'misc' AND l.part IN ({', '.join('?' for _ in parts)})")
+        params += parts
+    return ' AND '.join(conditions), params
+
+
+def _paid_for_words(fund, kind):
+    """'water', 'rentals': the part a filtered list totals, in the words of its filters."""
+    return (FEE_KINDS[kind] if kind != 'all' else PAID_FOR_FUNDS[fund]).lower()
 
 
 def _paid_for(c, payment_ids):

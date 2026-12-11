@@ -1236,6 +1236,22 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .letter-lines .num { text-align: right; font-variant-numeric: tabular-nums; }
 .dc-table .blank { min-width: 16mm; }
 .dc-table .keep { white-space: nowrap; }
+/* Transmittal slip to the bank (Reports > Cash out): particulars on the left, the breakdowns on the right. */
+.ts-slip { max-width: 216mm; }
+.ts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; align-items: start; }
+.ts-group td { padding-top: 0.6rem; font-weight: 700; text-transform: uppercase; }
+.doc td.ts-indent { padding-left: 1.25rem; }
+.doc .ts-sub td { padding-top: 0.4rem; font-style: italic; color: var(--muted); border-bottom: 0; }
+.ts-total { max-width: 60%; margin-top: 1rem; }
+@media (max-width: 767px) { .ts-grid { grid-template-columns: 1fr; } .ts-total { max-width: none; } }
+/* One sheet: the bank teller signs the same page. */
+@media print {
+  .ts-slip .dc-table { font-size: 8pt; }
+  .ts-slip .dc-table td, .ts-slip .dc-table th { padding-top: 1px; padding-bottom: 1px; }
+  .ts-slip .dc-head { margin-bottom: 0.3rem; }
+  .ts-slip .dc-line { padding-top: 1rem; margin-bottom: 0.4rem; }
+  .ts-slip .dc-foot { margin-top: 0.5rem; }
+}
 @media screen { .dc-scroll { overflow-x: auto; } }
 .letter p + p { margin-top: 0.6rem; }
 .letter-title { margin: 1rem 0 0.75rem; font-size: 1.3rem; text-transform: uppercase; letter-spacing: 0.04em; }

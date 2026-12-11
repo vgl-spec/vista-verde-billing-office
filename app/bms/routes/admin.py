@@ -46,7 +46,8 @@ NODE_ACTION = 'POST /admin/sync/nodes'
 
 def _tabs(current):
     items = [('settings', '/admin', 'Settings'), ('users', '/admin/users', 'Users'), ('rates', '/admin/rates', 'Water rates'),
-             ('maynilad', '/admin/maynilad', 'Maynilad bill'), ('receipts', '/admin/receipts', 'Receipt printing'),
+             ('maynilad', '/admin/maynilad', 'Maynilad bill'), ('gate', '/admin/gate-collection', 'Gate collection'),
+             ('receipts', '/admin/receipts', 'Receipt printing'),
              ('backup', '/admin/backup', 'Backup'), ('sync', '/admin/sync', 'Sync')]
     return ui.tabs([{'label': label, 'href': href, 'current': key == current} for key, href, label in items])
 
