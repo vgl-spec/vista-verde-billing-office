@@ -102,8 +102,8 @@ def slip_html(slip, settings, prepared_by):
         _group('Water collection breakdown', _rows(slip.water.rows) + _total('Total water', sum(c for _, c in slip.water.rows))),
         _group('Gate collection', _rows([('Gate collection', slip.gate_cents)])),
         _group('Cash bond', _methods(slip.cash_bond) + _total('Total cash bond', slip.cash_bond.total)),
-        _group('Others (deposits, not income)', _rows(slip.deposits.rows) + _total('Total others', slip.deposits.total))
-        if slip.deposits.rows else '',
+        # Lucille (2026-12-11): "After Cash Bond pls add Others (for deposits not income related)", on every slip.
+        _group('Others (deposits, not income)', _rows(slip.deposits.rows or [('None', 0)]) + _total('Total others', slip.deposits.total)),
         _group('Monthly dues', _rows(slip.dues.rows) + _methods(slip.dues, indent=True) + _total('Total monthly dues', slip.dues.total)),
     ])
     methods = slip.methods

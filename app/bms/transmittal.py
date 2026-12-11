@@ -26,8 +26,10 @@ _ALWAYS_SHOWN = (ledger.ADVANCE, 'current', 'previous', 'loss_previous', 'old', 
 DUES_ROWS = {'current': 'Current', 'previous': 'Previous', 'old': 'Old account', ledger.ADVANCE: 'Advance',
              funds.NOT_SPLIT: 'Not split (before December 2026)'}
 _DUES_ALWAYS = ('current', 'previous', 'old')
-# Rentals are listed by what was rented (BB court 1A, swimming pool), as on the office's slip.
-_LISTED_BY_DETAIL = ('rentals',)
+# A fee is listed by what it was (Construction permit, BB court 1A, New connection) when the cashier typed one of the
+# usual ones, as the office writes it on the slip; anything else is listed under its kind.
+# The lines printed on the office's own slip come first and are always shown, paid or not.
+PRINTED_MISC_LINES = ('Sticker', 'Basketball court 1A', 'Basketball court 1D', 'Swimming pool')
 
 
 @dataclass
@@ -134,28 +136,26 @@ def _dues(lines):
 
 
 def _misc(lines):
-    """Each kind of fee with its total, in the cashier's order; rentals by what was rented when it is one of the usual."""
+    """The office slip's printed lines, then each other fee with its total in the cashier's order of kinds."""
     fund = _methods_only(lines)
-    totals = defaultdict(int)
+    totals = defaultdict(int, {label: 0 for label in PRINTED_MISC_LINES})
     for line in lines:
         totals[_misc_label(line)] += line.cents
-    order = [label for kind, label in ledger.MISC_KINDS.items() for label in _labels_of(kind)]
+    order = [*PRINTED_MISC_LINES, *(label for kind, label in ledger.MISC_KINDS.items() for label in _labels_of(kind))]
     fund.rows = sorted(totals.items(), key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0]))
     return fund
 
 
 def _misc_label(line):
-    if line.kind in _LISTED_BY_DETAIL:
-        typed = ' '.join(line.detail.split()).casefold()
-        for usual in cashier.MISC_SUGGESTIONS.get(line.kind, ()):
-            if typed == usual.casefold():
-                return usual
+    typed = ' '.join(line.detail.split()).casefold()
+    for usual in cashier.MISC_SUGGESTIONS.get(line.kind, ()):
+        if typed == usual.casefold():
+            return usual
     return ledger.MISC_KINDS.get(line.kind, ledger.MISC_KINDS['others'])
 
 
 def _labels_of(kind):
-    usual = cashier.MISC_SUGGESTIONS.get(kind, ()) if kind in _LISTED_BY_DETAIL else ()
-    return (*usual, ledger.MISC_KINDS[kind])
+    return (*cashier.MISC_SUGGESTIONS.get(kind, ()), ledger.MISC_KINDS[kind])
 
 
 def _deposits(lines):

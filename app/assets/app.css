@@ -722,7 +722,7 @@ html.sheet-open { overflow: hidden; }
 .copy-scratch { position: fixed; top: 0; left: -9999px; opacity: 0; }
 
 /* Phones and small tablets: each row becomes a stacked label/value list. Never sideways scroll. */
-@media (max-width: 899.98px) {
+@media screen and (max-width: 899.98px) {
   .ledger thead {
     position: absolute;
     width: 1px;
@@ -948,7 +948,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.65; }
 .review-ok { color: var(--success); }
 .review-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 1rem 1.5rem 1.5rem; overscroll-behavior: contain; }
 .review-body .table-tools { position: sticky; top: -1rem; z-index: 1; padding-top: 1rem; margin-top: -1rem; background: var(--surface); }
-@media (max-width: 767.98px) {
+@media screen and (max-width: 767.98px) {
   .review-panel { width: 100vw; height: 100vh; border-radius: 0; }
   .review-head, .review-unsaved, .review-body { padding-inline: 1rem; }
 }
@@ -1041,7 +1041,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .grid-wrap .ledger th, .grid-wrap .ledger th * { white-space: normal; }
 /* Tighter cells: seven columns with inputs and actions must fit a 1366px laptop without scrolling. */
 @media (min-width: 900px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.5rem; } }
-@media (min-width: 900px) and (max-width: 1365.98px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.32rem; } }
+@media screen and (min-width: 900px) and (max-width: 1365.98px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.32rem; } }
 .grid-name { display: block; min-width: 9rem; font-weight: 700; }
 .grid-sub { display: block; color: var(--muted); font-size: 0.875rem; }
 .grid-link { display: block; margin-top: 0.25rem; font-size: 0.9rem; white-space: nowrap; }
@@ -1119,7 +1119,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .soa-copy .soa-total { margin-top: 0.4rem; padding: 0.2rem 0; font-size: 1.15em; }
 .soa-copy .soa-total strong { font-size: 1.2em; }
 .soa-copy .soa-notes { margin-top: 0.4rem; font-size: 0.92em; }
-@media (max-width: 899px) {
+@media screen and (max-width: 899px) {
   .soa-sheet { grid-template-columns: 1fr; }
   .soa-copy + .soa-copy { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px dashed var(--ink); border-left: 0; }
 }
@@ -1168,7 +1168,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .dc-foot { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 1.5rem; align-items: start; margin-top: 1rem; }
 .dc-line { margin: 0 0 1rem; padding-top: 1.75rem; border-bottom: 1px solid var(--ink); }
 @media print { .dc-sheet { max-width: none; } .dc-foot { break-inside: avoid; } .dc-table { font-size: 8.5pt; } }
-@media (max-width: 767px) { .dc-foot { grid-template-columns: 1fr; } }
+@media screen and (max-width: 767px) { .dc-foot { grid-template-columns: 1fr; } }
 
 /* Receipt details printed onto the office's pre-printed OR / AR. Positions (mm) and the page size come from the
    generated /receipts/<form>/layout.css; this file only says how a detail looks. On screen the form's own lines
@@ -1202,7 +1202,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rp-tools { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 1rem;
             padding: 0.75rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
             box-shadow: var(--pop-shadow); }
-@media (max-width: 767.98px) { .rp-tools { position: static; } }
+@media screen and (max-width: 767.98px) { .rp-tools { position: static; } }
 .rp-readout { flex-basis: 100%; margin: 0; }
 .rp-readout { font-weight: 700; min-height: 1.5em; }
 .rp-tool { display: grid; gap: 0.25rem; font-weight: 700; }
@@ -1243,7 +1243,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .doc td.ts-indent { padding-left: 1.25rem; }
 .doc .ts-sub td { padding-top: 0.4rem; font-style: italic; color: var(--muted); border-bottom: 0; }
 .ts-total { max-width: 60%; margin-top: 1rem; }
-@media (max-width: 767px) { .ts-grid { grid-template-columns: 1fr; } .ts-total { max-width: none; } }
+@media screen and (max-width: 767px) { .ts-grid { grid-template-columns: 1fr; } .ts-total { max-width: none; } }
 /* One sheet: the bank teller signs the same page. */
 @media print {
   .ts-slip .dc-table { font-size: 8pt; }
@@ -1341,7 +1341,7 @@ tr.live-gone { animation: live-out 300ms ease-in forwards; pointer-events: none;
 }
 
 /* Small laptops: tighter columns so most tables fit without their own sideways scroll. */
-@media (min-width: 900px) and (max-width: 1439.98px) {
+@media screen and (min-width: 900px) and (max-width: 1439.98px) {
   .ledger th, .ledger td { padding-inline: 0.4rem; }
   /* A button shown only on hover must not take the room the last columns need. */
   .ledger .copy-cell { gap: 0.1rem; }
@@ -1364,7 +1364,7 @@ td.nowrap, th.nowrap, .copy-text.nowrap { white-space: nowrap; }
 /* Print documents (statements, route sheets, notices): the trail gets its own line above the Print button. */
 .doc-toolbar .crumbs { flex-basis: 100%; margin-bottom: 0; }
 
-@media (max-width: 767.98px) {
+@media screen and (max-width: 767.98px) {
   .crumbs-trail { display: none; }
   .crumbs-back { min-height: var(--control); }
 }
