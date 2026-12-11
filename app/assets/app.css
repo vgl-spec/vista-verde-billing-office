@@ -1178,15 +1178,16 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .rp-page { position: relative; margin: 0 auto; overflow: hidden; background: var(--paper); color: var(--paper-ink);
            box-shadow: var(--pop-shadow); }
 .rp-content { position: absolute; inset: 0; transform-origin: 0 0; }
-/* Type as on the office's own receipt pages: Times New Roman, the name and the total in bold. */
-.rp-f { position: absolute; overflow: hidden; font-family: "Times New Roman", Times, serif; font-size: 11pt;
-        line-height: 1.2; white-space: nowrap; color: var(--paper-ink); }
+/* Type as on the office's own receipt pages: Times New Roman, the name and the total in bold. Every size is multiplied
+   by --rp-size, the letter size the layout editor saved for that detail (layout.css sets it; 1 = as measured). */
+.rp-f { --rp-size: 1; position: absolute; overflow: hidden; font-family: "Times New Roman", Times, serif;
+        font-size: calc(11pt * var(--rp-size)); line-height: 1.2; white-space: nowrap; color: var(--paper-ink); }
 .rp-name, .rp-figure { font-weight: 700; }
-.rp-long { font-size: 9.5pt; }
-.rp-longest { font-size: 8pt; }
-.rp-method { font-size: 9pt; max-height: 8mm; }  /* two of its 4 mm lines; anything longer is cut */
-.rp-label { display: flex; align-items: center; font-size: 9pt; font-weight: 700; line-height: 1.05; white-space: normal; }
-.rp-sign-img { height: 12mm; object-fit: contain; object-position: center bottom; }
+.rp-long { font-size: calc(9.5pt * var(--rp-size)); }
+.rp-longest { font-size: calc(8pt * var(--rp-size)); }
+.rp-method { font-size: calc(9pt * var(--rp-size)); max-height: 8mm; }  /* two of its 4 mm lines; anything longer is cut */
+.rp-label { display: flex; align-items: center; font-size: calc(9pt * var(--rp-size)); font-weight: 700; line-height: 1.05; white-space: normal; }
+.rp-sign-img { height: calc(12mm * var(--rp-size)); object-fit: contain; object-position: center bottom; }
 .rp-g { position: absolute; color: var(--paper-guide); font-family: Arial, sans-serif; font-size: 7.5pt; line-height: 1.2; white-space: nowrap; }
 .rp-gline { height: 0; border-bottom: 1px solid var(--paper-rule); }
 .rp-grect { border: 1px solid var(--paper-rule); }
@@ -1195,6 +1196,31 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
    (the rule is in the generated layout.css, which knows the page width). */
 .rp-wrong { display: none; margin: 10mm; font-family: Arial, sans-serif; font-size: 16pt; font-weight: 700; line-height: 1.3; color: var(--paper-ink); }
 .rp-void { max-width: 216mm; margin: 0 auto; padding: 0.5rem 16px; color: var(--danger); font-weight: 700; }
+/* Receipt layout editor (Admin > Receipt printing): the sample receipt full size, details dragged or nudged. */
+.rp-editor { display: grid; gap: 1rem; }
+/* The tools stay in view while the person scrolls down to the receipt, so the arrows are always at hand. */
+.rp-tools { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 1rem;
+            padding: 0.75rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
+            box-shadow: var(--pop-shadow); }
+@media (max-width: 767.98px) { .rp-tools { position: static; } }
+.rp-readout { flex-basis: 100%; margin: 0; }
+.rp-readout { font-weight: 700; min-height: 1.5em; }
+.rp-tool { display: grid; gap: 0.25rem; font-weight: 700; }
+.rp-check { display: flex; align-items: center; gap: 0.5rem; white-space: nowrap; }
+.rp-arrows { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.rp-editor .rp-sheet { padding: 0 0 1rem; }
+.rp-editor .rp-page { touch-action: none; cursor: move; }
+.rp-editor [data-detail] { cursor: grab; }
+.rp-editor [data-detail]:hover { outline: 1px dashed var(--paper-rule); }
+.rp-editor [data-detail].is-chosen { outline: 2px solid var(--accent); outline-offset: 1px; background: var(--paper); }
+.rp-editor .rp-page.is-all-chosen { outline: 2px solid var(--accent); }
+.rp-sign-spot { height: calc(12mm * var(--rp-size)); border: 1px dashed var(--paper-rule); color: var(--paper-guide);
+                font-family: Arial, sans-serif; font-size: calc(8pt * var(--rp-size)); text-align: center; }
+.rp-page.rp-grid { background-image: linear-gradient(to right, var(--paper-rule-soft) 1px, transparent 1px),
+                                     linear-gradient(to bottom, var(--paper-rule-soft) 1px, transparent 1px);
+                   background-size: 5mm 5mm; }
+.rp-exact { margin-top: 1rem; }
+.rp-exact-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.75rem 1rem; margin-top: 0.75rem; }
 .sign-preview img { max-width: min(100%, 20rem); max-height: 6rem; padding: 0.5rem; border: 1px solid var(--line); background: var(--paper); }
 
 @media print {

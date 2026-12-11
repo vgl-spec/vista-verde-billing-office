@@ -224,27 +224,77 @@ def _rate_text(text):
 NUMBER_PATTERN = re.compile(r'-?\d{1,3}(\.\d{1,2})?')
 
 
+PAPERS = (('215.9x279.4', 'Letter, 8.5 x 11 in (the office\'s LX-310)'), ('210x297', 'A4'))
+NUDGE_STEPS = (('0.5', '0.5 mm'), ('1', '1 mm'), ('5', '5 mm'))
+
+
 @route('GET', '/admin/receipts', roles=ADMIN)
 def receipt_printing_page(req):
+    """The receipt layout editor: the receipt drawn full size with the sample details, which the administrator drags
+    or nudges onto the form's lines. Every value also has its number box under "Exact numbers"."""
+    form_key = req.query.get('form', 'OR')
+    if form_key not in receipts.FORMS:
+        raise NotFound('No such receipt form.')
     with db.connect() as c:
-        values = {key: receipts.calibration(c, key) for key in receipts.FORMS}
-    sections = []
-    for key in receipts.FORMS:
-        form = receipts.FORMS[key]
-        fields = ui.join([ui.field(label, name, value=f'{values[key][name]:g}', attrs='inputmode="decimal"')
-                          for name, label, _, _ in receipts.CALIBRATION_FIELDS] + [ui.reason('Why is it being adjusted?')])
-        test = ui.join([ui.button_link(f'/admin/receipts/{key}/test', 'Print a test page', kind='secondary'),
-                        ui.button_link(f'/admin/receipts/{key}/test?on=receipt', 'Test on a real receipt', kind='secondary')])
-        sections.append(ui.raw(f'<section class="section" id="{key}">') + ui.section(
-            form.name, ui.form(f'/admin/receipts/{key}', req.user['csrf'], fields, 'Save', secondary=test),
-            lead='1. Print a test page on plain paper (it shows the gray form too). 2. Hold it over a real receipt against the light. '
-                 '3. If the details sit too far left, put a positive number in "Move everything right"; too high, a positive '
-                 'number in "Move everything down". Save and test again. Leave the page at 215.9 × 279.4 (Letter), also for the '
-                 'small receipt paper: that is how the printer sees it. 4. When it lines up, "Test on a real receipt" prints only '
-                 'the details on a spare receipt, as a payment prints.') + ui.raw('</section>'))
-    lead = ('Only the details are printed onto the pre-printed receipts. Each kind of receipt has its own adjustment, '
-            'set once per printer: the Acknowledgement Receipt starts from the Official Receipt\'s.')
-    return _page(req, 'Receipt printing', ui.join(sections), 'receipts', lead)
+        values = receipts.calibration(c, form_key)
+    form = receipts.FORMS[form_key]
+    measured = receipts.measured_calibration(form_key)
+    choose = ui.tabs([{'label': receipts.FORMS[key].name, 'href': f'/admin/receipts?form={key}', 'current': key == form_key}
+                      for key in receipts.FORMS])
+    numbers = [_number_box(label, name, values[name], measured[name]) for name, label, _, _ in receipts.CALIBRATION_FIELDS]
+    for key, label in receipts.DETAIL_LABELS.items():
+        x, y, size = receipts.detail_adjustment(values, key)
+        numbers += [_number_box(f'{label}: right (mm, negative = left)', f'fx_{key}', x, 0),
+                    _number_box(f'{label}: down (mm, negative = up)', f'fy_{key}', y, 0),
+                    _number_box(f'{label}: letter size (%)', f'fs_{key}', size, 100)]
+    paper = f"{values['width']:g}x{values['height']:g}"
+    papers = PAPERS if paper in dict(PAPERS) else PAPERS + ((paper, f"Saved before: {values['width']:g} x {values['height']:g} mm"),)
+    picks = [('all', 'Everything together')] + list(receipts.DETAIL_LABELS.items())
+    tools = ui.raw(
+        '<div class="rp-tools">'
+        f'<label class="rp-tool">What to move {_plain_select("data-rp-pick", picks)}</label>'
+        f'<label class="rp-tool">Each press moves {_plain_select("data-rp-step", NUDGE_STEPS)}</label>'
+        '<div class="rp-arrows" role="group" aria-label="Move">'
+        '<button class="btn btn-secondary" type="button" data-rp-nudge="0,-1">Up</button>'
+        '<button class="btn btn-secondary" type="button" data-rp-nudge="-1,0">Left</button>'
+        '<button class="btn btn-secondary" type="button" data-rp-nudge="1,0">Right</button>'
+        '<button class="btn btn-secondary" type="button" data-rp-nudge="0,1">Down</button></div>'
+        '<div class="rp-arrows" role="group" aria-label="Letter size">'
+        '<button class="btn btn-secondary" type="button" data-rp-size="-5">Smaller letters</button>'
+        '<button class="btn btn-secondary" type="button" data-rp-size="5">Bigger letters</button></div>'
+        f'<label class="rp-tool">Paper in the printer {_plain_select("data-rp-paper", papers, paper)}</label>'
+        '<label class="rp-tool rp-check"><input type="checkbox" data-rp-grid> Show a 5 mm grid</label>'
+        '<p class="rp-readout" data-rp-readout aria-live="polite"></p>'
+        '<button class="btn btn-secondary" type="button" data-rp-reset>Put back the measured positions</button>'
+        '</div>')
+    sheet = receipts.render_official(receipts.sample_model(), form_key=form_key, signature_spot=True)
+    exact = (ui.raw('<details class="rp-exact"><summary>Exact numbers</summary><div class="rp-exact-grid">') + ui.join(numbers)
+             + ui.raw('</div></details>'))
+    body = ui.join([ui.raw('<div class="rp-editor" data-rp-editor>'), tools, sheet, ui.raw('</div>'), exact,
+                    ui.reason('Why is it being adjusted?')])
+    test = ui.join([ui.button_link(f'/admin/receipts/{form_key}/test', 'Print a test page', kind='secondary'),
+                    ui.button_link(f'/admin/receipts/{form_key}/test?on=receipt', 'Test on a real receipt', kind='secondary')])
+    lead = ('Where the details print on the pre-printed receipts, set once per printer. 1. Print a test page on plain '
+            'paper and hold it over a real receipt against the light. 2. On the receipt below, drag what is off onto its '
+            'gray line, or choose it and press the arrows. 3. Save and test again. "Put back the measured positions" '
+            f'returns to the layout the office printed with. Saved changes print on every {form.name} after this.')
+    editor = ui.form(f'/admin/receipts/{form_key}', req.user['csrf'], body, 'Save', secondary=test)
+    href = f'/receipts/{form_key}/layout.css?v={receipts.layout_version(values)}'
+    page = ui.join([ui.heading('Receipt printing', lead, crumbs=[('Admin', '/admin'), 'Receipt printing']),
+                    _tabs('receipts'), choose, ui.raw(f'<section class="section wide" id="{form_key}">'), editor,
+                    ui.raw('</section>')])
+    return req.page('Receipt printing', page, active='admin', live=False, layout_href=href)
+
+
+def _number_box(label, name, value, default):
+    return ui.field(label, name, value=f'{value:g}', attrs=f'inputmode="decimal" data-rp-input data-default="{default:g}"')
+
+
+def _plain_select(hook, options, value=''):
+    """A choice that only drives the editor in the browser: no name, so it is never sent with the form."""
+    items = ''.join(f'<option value="{ui.esc(key)}"{" selected" if key == value else ""}>{ui.esc(label)}</option>'
+                    for key, label in options)
+    return f'<select {hook}>{items}</select>'
 
 
 @route('POST', '/admin/receipts/{type}', roles=ADMIN, reason=True)
@@ -253,20 +303,37 @@ def save_receipt_printing(req, c):
     if form_key not in receipts.FORMS:
         raise NotFound('No such receipt form.')
     before = receipts.calibration(c, form_key)
-    new = {}
-    for name, label, low, high in receipts.CALIBRATION_FIELDS:
-        text = req.text(name, label, limit=7)
-        if not NUMBER_PATTERN.fullmatch(text) or not low <= float(text) <= high:
-            raise UserError(f'{label} must be a number from {low} to {high}.')
-        new[name] = float(text)
+    new = {name: _calibration_number(req, name, label, low, high) for name, label, low, high in receipts.CALIBRATION_FIELDS}
     if receipts.lies_on_its_side(new):
         raise UserError('The page must be taller than it is wide, or the printer types sideways across the receipt. '
                         'Leave it at 215.9 wide and 279.4 tall (Letter), also for the small receipt paper.')
+    unknown = sorted(name for name in req.form if name[:3] in ('fx_', 'fy_', 'fs_') and name[3:] not in receipts.DETAIL_LABELS)
+    if unknown:
+        raise UserError(f'Unknown detail on the receipt: {unknown[0][3:]}.')
+    limit, (smallest, biggest) = receipts.DETAIL_MOVE_LIMIT_MM, receipts.DETAIL_SIZE_RANGE
+    fields = {}
+    for key, label in receipts.DETAIL_LABELS.items():
+        # A form without a detail's boxes (saved before the editor) leaves that detail where it was measured.
+        x = _calibration_number(req, f'fx_{key}', f'{label}: right', -limit, limit, missing=0)
+        y = _calibration_number(req, f'fy_{key}', f'{label}: down', -limit, limit, missing=0)
+        size = _calibration_number(req, f'fs_{key}', f'{label}: letter size', smallest, biggest, missing=100)
+        if (x, y, size) != (0, 0, 100):
+            fields[key] = {'x': x, 'y': y, 'size': size}
+    new['fields'] = fields
     if new == before:   # a repeat press stores nothing new
-        return Redirect(f'/admin/receipts#{form_key}', ('info', 'Nothing was changed.'))
+        return Redirect(f'/admin/receipts?form={form_key}', ('info', 'Nothing was changed.'))
     billing.set_setting(c, f'receipt_form_{form_key}', new, req.user)
     audit.log(c, req.user, 'settings.receipt_form', 'setting', f'receipt_form_{form_key}', before, new)
-    return Redirect(f'/admin/receipts#{form_key}', ('success', 'Saved. Print a test page to check.'))
+    return Redirect(f'/admin/receipts?form={form_key}', ('success', 'Saved. Print a test page to check.'))
+
+
+def _calibration_number(req, name, label, low, high, *, missing=None):
+    text = req.form.get(name, '').strip()
+    if not text and missing is not None:
+        return missing
+    if not NUMBER_PATTERN.fullmatch(text) or not low <= float(text) <= high:
+        raise UserError(f'{label} must be a number from {low} to {high}.')
+    return round(float(text), 1)
 
 
 @route('GET', '/admin/receipts/{type}/test', roles=ADMIN)

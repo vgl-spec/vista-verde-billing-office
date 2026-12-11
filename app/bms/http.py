@@ -195,7 +195,7 @@ class Request:
     def secure_cookies(self):
         return self.app.config.cookie_secure
 
-    def page(self, title, body, *, active='', dots=None, status=200, flash=None, live=True):
+    def page(self, title, body, *, active='', dots=None, status=200, flash=None, live=True, layout_href=''):
         """A full page. `live`: the tables whose changes update it in place (True = any record; False = never)."""
         alert_count, live_seq = 0, None
         if self.user:
@@ -203,7 +203,8 @@ class Request:
                 alert_count = alerts.count_open(c)
                 live_seq = db.latest_change(c) if live else None
         markup = ui.shell(title, body, user=self.user, active=active, alert_count=alert_count,
-                          flash=flash or self.flash, dots=dots, path=self.path, live=live, live_seq=live_seq)
+                          flash=flash or self.flash, dots=dots, path=self.path, live=live, live_seq=live_seq,
+                          layout_href=layout_href)
         return Response(status, markup.encode('utf-8'))
 
     # Input accessors: every one raises UserError with words the person can act on.

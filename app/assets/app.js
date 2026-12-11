@@ -1242,7 +1242,168 @@
     window.addEventListener('load', () => { if (window.scrollY === placed) keepTabsInPlace(); }, { once: true });
   }
 
+  /* ---- Receipt layout editor (Admin > Receipt printing) ----
+     The number boxes under "Exact numbers" are the only state: dragging, the arrows and the size buttons write them,
+     and the sample receipt is redrawn from them. layout.css drew it at the SAVED values, so each detail is moved by
+     the difference between its box and the box's saved value (the value attribute). */
+  const RP_MOVE_LIMIT = 40;
+  const RP_OFFSET_LIMIT = 30;
+  const RP_SIZE_RANGE = [60, 160];
+  const MM_PER_PX = 25.4 / 96;
+
+  function setupReceiptEditor() {
+    const editor = document.querySelector('[data-rp-editor]');
+    if (!editor) return;
+    const form = editor.closest('form');
+    const page = editor.querySelector('.rp-page');
+    const content = editor.querySelector('.rp-content');
+    const pick = editor.querySelector('[data-rp-pick]');
+    const step = editor.querySelector('[data-rp-step]');
+    const readout = editor.querySelector('[data-rp-readout]');
+    const box = (name) => form.querySelector(`[name="${name}"]`);
+    const value = (name) => { const parsed = parseFloat(box(name).value); return Number.isFinite(parsed) ? parsed : 0; };
+    const saved = (name) => { const parsed = parseFloat(box(name).getAttribute('value')); return Number.isFinite(parsed) ? parsed : 0; };
+    const details = Array.from(pick.options).map((option) => option.value).filter((key) => key !== 'all');
+    const labelOf = (key) => pick.querySelector(`option[value="${key}"]`).textContent;
+    const clamp = (number, low, high) => Math.min(high, Math.max(low, number));
+    const round = (number) => Math.round(number * 10) / 10;
+    let changed = false;
+
+    function write(name, number) {
+      box(name).value = String(round(number));
+      changed = true;
+    }
+
+    function redraw() {
+      const scaleX = value('scale_x') / 100 || 1;
+      const scaleY = value('scale_y') / 100 || 1;
+      content.style.setProperty('transform', `translate(${value('offset_x')}mm, ${value('offset_y')}mm) scale(${scaleX}, ${scaleY})`);
+      details.forEach((key) => {
+        const dx = value(`fx_${key}`) - saved(`fx_${key}`);
+        const dy = value(`fy_${key}`) - saved(`fy_${key}`);
+        content.querySelectorAll(`[data-detail="${key}"]`).forEach((element) => {
+          element.style.setProperty('translate', `${round(dx)}mm ${round(dy)}mm`);
+          element.style.setProperty('--rp-size', String(value(`fs_${key}`) / 100));
+        });
+      });
+      const chosen = pick.value;
+      content.querySelectorAll('[data-detail]').forEach((element) => {
+        element.classList.toggle('is-chosen', element.dataset.detail === chosen);
+      });
+      page.classList.toggle('is-all-chosen', chosen === 'all');
+      readout.textContent = chosen === 'all'
+        ? `Everything together: ${describe(value('offset_x'), value('offset_y'))}.`
+        : `${labelOf(chosen)}: ${describe(value(`fx_${chosen}`), value(`fy_${chosen}`))}, letters ${value(`fs_${chosen}`)}%.`;
+    }
+
+    function describe(x, y) {
+      const across = x === 0 ? 'not moved across' : `${Math.abs(x)} mm ${x > 0 ? 'right' : 'left'}`;
+      const down = y === 0 ? 'not moved up or down' : `${Math.abs(y)} mm ${y > 0 ? 'down' : 'up'}`;
+      return `${across}, ${down}`;
+    }
+
+    function move(key, x, y) {
+      if (key === 'all') {
+        write('offset_x', clamp(x, -RP_OFFSET_LIMIT, RP_OFFSET_LIMIT));
+        write('offset_y', clamp(y, -RP_OFFSET_LIMIT, RP_OFFSET_LIMIT));
+      } else {
+        write(`fx_${key}`, clamp(x, -RP_MOVE_LIMIT, RP_MOVE_LIMIT));
+        write(`fy_${key}`, clamp(y, -RP_MOVE_LIMIT, RP_MOVE_LIMIT));
+      }
+      redraw();
+    }
+
+    function position(key) {
+      return key === 'all' ? [value('offset_x'), value('offset_y')] : [value(`fx_${key}`), value(`fy_${key}`)];
+    }
+
+    function nudge(across, down) {
+      const distance = parseFloat(step.value) || 0.5;
+      const [x, y] = position(pick.value);
+      move(pick.value, x + across * distance, y + down * distance);
+    }
+
+    function resize(delta) {
+      (pick.value === 'all' ? details : [pick.value]).forEach((key) => {
+        write(`fs_${key}`, clamp(value(`fs_${key}`) + delta, RP_SIZE_RANGE[0], RP_SIZE_RANGE[1]));
+      });
+      redraw();
+    }
+
+    editor.querySelectorAll('[data-rp-nudge]').forEach((button) => {
+      const [across, down] = button.dataset.rpNudge.split(',').map(Number);
+      button.addEventListener('click', () => nudge(across, down));
+    });
+    editor.querySelectorAll('[data-rp-size]').forEach((button) => {
+      button.addEventListener('click', () => resize(Number(button.dataset.rpSize)));
+    });
+    pick.addEventListener('change', redraw);
+
+    // Drag: a detail moves itself, the paper around the details moves everything together.
+    let drag = null;
+    page.addEventListener('pointerdown', (event) => {
+      const detail = event.target.closest('[data-detail]');
+      pick.value = detail ? detail.dataset.detail : 'all';
+      const [x, y] = position(pick.value);
+      // Inside the stretched content a screen pixel is less (or more) than a millimetre of the receipt.
+      const scaleX = detail ? value('scale_x') / 100 || 1 : 1;
+      const scaleY = detail ? value('scale_y') / 100 || 1 : 1;
+      drag = { key: pick.value, startX: event.clientX, startY: event.clientY, x, y, scaleX, scaleY };
+      page.setPointerCapture(event.pointerId);
+      event.preventDefault();
+      redraw();
+    });
+    page.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      const zoom = page.getBoundingClientRect().width / page.offsetWidth || 1;  // browser zoom of the page
+      const dx = ((event.clientX - drag.startX) / zoom) * MM_PER_PX / drag.scaleX;
+      const dy = ((event.clientY - drag.startY) / zoom) * MM_PER_PX / drag.scaleY;
+      move(drag.key, drag.x + dx, drag.y + dy);
+    });
+    const endDrag = () => { drag = null; };
+    page.addEventListener('pointerup', endDrag);
+    page.addEventListener('pointercancel', endDrag);
+
+    // Arrow keys nudge while the receipt has the focus.
+    page.tabIndex = 0;
+    page.setAttribute('aria-label', 'Receipt layout: arrow keys move what is chosen');
+    page.addEventListener('keydown', (event) => {
+      const arrows = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
+      if (!arrows[event.key]) return;
+      event.preventDefault();
+      nudge(...arrows[event.key]);
+    });
+
+    editor.querySelector('[data-rp-grid]').addEventListener('change', (event) => {
+      page.classList.toggle('rp-grid', event.target.checked);
+    });
+    editor.querySelector('[data-rp-paper]').addEventListener('change', (event) => {
+      const [width, height] = event.target.value.split('x');
+      write('width', Number(width));
+      write('height', Number(height));
+    });
+    editor.querySelector('[data-rp-reset]').addEventListener('click', () => {
+      form.querySelectorAll('[data-rp-input]').forEach((input) => { input.value = input.dataset.default; });
+      const paper = editor.querySelector('[data-rp-paper]');
+      paper.value = `${box('width').value}x${box('height').value}`;
+      changed = true;
+      redraw();
+      readout.textContent = 'Measured positions put back on the screen. Press Save to keep them.';
+    });
+    form.querySelectorAll('[data-rp-input]').forEach((input) => {
+      input.addEventListener('input', () => { changed = true; redraw(); });
+    });
+    form.addEventListener('submit', () => { changed = false; });
+    window.addEventListener('beforeunload', (event) => {
+      if (!changed) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
+    redraw();
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
+    setupReceiptEditor();
     setupReturnPlaces();
     setupTabPlace();
     setupTables();

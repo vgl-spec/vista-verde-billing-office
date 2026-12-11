@@ -780,14 +780,19 @@ def document(title: str, body: str, *, body_class: str = "doc-body", stylesheet:
     if stylesheet:
         _one_of(stylesheet, PRINT_STYLESHEETS, "print stylesheet")
         extra = f'<link rel="stylesheet" href="{ASSET_BASE}/{stylesheet}">'
-    if layout_href:
-        if not _LAYOUT_HREF.fullmatch(layout_href):
-            raise ValueError(f"layout stylesheet must be a same-site .css path, got {layout_href!r}")
-        extra += f'<link rel="stylesheet" href="{layout_href}">'
+    extra += _layout_link(layout_href)
     return Safe(
         f'<!doctype html><html lang="en"><head>{_head(title)}{extra}</head>'
         f'<body class="{_text(body_class)}">{body}</body></html>'
     )
+
+
+def _layout_link(layout_href: str) -> str:
+    if not layout_href:
+        return ""
+    if not _LAYOUT_HREF.fullmatch(layout_href):
+        raise ValueError(f"layout stylesheet must be a same-site .css path, got {layout_href!r}")
+    return f'<link rel="stylesheet" href="{layout_href}">'
 
 
 def _mark(size_class: str = "brand-mark") -> str:
@@ -855,6 +860,7 @@ def shell(
     path: str = "",
     live=False,
     live_seq: int | None = None,
+    layout_href: str = "",
 ) -> Safe:
     """Full page. `active` is a nav key; `dots` is the set of nav keys that need attention; `path` picks the
     section page to mark as current. `live` (True, or the table names it shows) and `live_seq` (the change
@@ -863,6 +869,7 @@ def shell(
     `user=None` renders the public frame (sign in, first-run setup): no navigation. `flash` is a
     message or a (kind, message) tuple. `csrf` feeds the Sign out form; if omitted it is read from
     `user['csrf']`, and without either the Sign out button posts an empty token and is rejected.
+    `layout_href` adds a stylesheet the app generates itself, as for `document` (the receipt layout editor).
     """
     if user is None:
         return _public_page(title, body, flash)
@@ -923,7 +930,7 @@ def shell(
 <nav class="sheet-nav" aria-label="More pages">{sheet_links}</nav>
 <div class="sheet-me">{_who(user)}<div class="sheet-actions">{_theme_toggle()}</div>{_signout(token)}
 <a class="btn btn-quiet" href="#main" data-sheet-close>Close menu</a></div></div></div>"""
-    return Safe(f'<!doctype html><html lang="en"><head>{_head(title)}</head><body class="app"><a class="skip" href="#main">Skip to content</a>{page}</body></html>')
+    return Safe(f'<!doctype html><html lang="en"><head>{_head(title)}{_layout_link(layout_href)}</head><body class="app"><a class="skip" href="#main">Skip to content</a>{page}</body></html>')
 
 
 def _live_attrs(live, live_seq) -> str:

@@ -109,6 +109,15 @@ WRONG_SETTINGS_WORDS = ('WRONG PRINT SETTINGS: the receipt details were not prin
                         'open More settings and choose Margins: None, Layout: Portrait, Paper size: Letter, '
                         'Scale: Actual size (or Default). Then print again.')
 
+# What the layout editor (Admin > Receipt printing) lets an administrator move and resize one by one: every detail of
+# Form.fields, and the particulars box (all its labels and amounts) as one piece. Each saved entry is
+# {'x': mm right, 'y': mm down, 'size': % of the normal type}, on top of the measured position; nothing saved = measured.
+DETAIL_LABELS = {'date': 'Date', 'name': 'Name', 'address': 'Address (phase)', 'words': 'Amount in words',
+                 'figure': 'Amount in figures', 'paid_for': 'As payment for', 'method': 'Check, GCash or transfer note',
+                 'signature': 'Signature', 'particulars': 'Amounts box (particulars)'}
+DETAIL_MOVE_LIMIT_MM = 40
+DETAIL_SIZE_RANGE = (60, 160)
+
 CALIBRATION_FIELDS = (  # key, label, low, high
     ('width', 'Page width (mm)', 50, 330), ('height', 'Page height (mm)', 50, 330),
     ('offset_x', 'Move everything right (mm, negative = left)', -30, 30),
@@ -309,11 +318,25 @@ def calibration(c, form_key):
     stored = c.scalar('SELECT value FROM settings WHERE key = ?', (f'receipt_form_{form_key}',))
     if stored is None and form_key != 'OR':
         stored = c.scalar("SELECT value FROM settings WHERE key = 'receipt_form_OR'")
-    values = {'width': form.paper[0], 'height': form.paper[1], 'offset_x': 0, 'offset_y': 0, 'scale_x': 100, 'scale_y': 100}
+    values = measured_calibration(form_key)
     values.update(json.loads(stored) if stored else {})
     if lies_on_its_side(values):  # saved by an older version, or typed the wrong way round
         values['width'], values['height'] = form.paper
     return values
+
+
+def measured_calibration(form_key):
+    """The positions measured from the office's own receipt pages, which the office printed with until the editor:
+    what "Put back the measured positions" returns to."""
+    form = FORMS[form_key]
+    return {'width': form.paper[0], 'height': form.paper[1], 'offset_x': 0, 'offset_y': 0, 'scale_x': 100,
+            'scale_y': 100, 'fields': {}}
+
+
+def detail_adjustment(values, key):
+    """(mm right, mm down, size %) the editor saved for one detail; (0, 0, 100) when it was never moved."""
+    saved = values.get('fields', {}).get(key, {})
+    return saved.get('x', 0), saved.get('y', 0), saved.get('size', 100)
 
 
 def lies_on_its_side(values):
@@ -349,17 +372,20 @@ def layout_css(form_key, values):
            f'@media print and (max-width: {values["width"] - WRONG_SETTINGS_SLACK_MM:g}mm), print and (orientation: landscape) '
            '{ .rp-page { display: none; } .rp-wrong { display: block; } }']
     for key, box in form.fields.items():
-        rule = f'left: {box.left}mm; top: {box.top}mm; width: {box.width}mm; text-align: {box.align};'
+        dx, dy, size = detail_adjustment(values, key)
+        rule = f'left: {box.left + dx:.1f}mm; top: {box.top + dy:.1f}mm; width: {box.width}mm; text-align: {box.align};'
         if box.line:
             rule += f' text-indent: {box.indent}mm; line-height: {box.line}mm; white-space: normal;'
-        out.append(f'.rp-{key} {{ {rule} }}')
+        out.append(f'.rp-{key} {{ {rule}{_size_rule(size)} }}')
     label_left, label_width = form.label_column
     amount_left, amount_width = form.amount_column
+    dx, dy, size = detail_adjustment(values, 'particulars')
     for key, _, top in form.rows:
         # Labels fill the row's height and wrap to a second, smaller line instead of being cut off.
-        out.append(f'.rp-row-{key} {{ left: {label_left}mm; top: {top - 0.8:.1f}mm; width: {label_width}mm; '
-                   f'height: {form.row_height - 0.8:.1f}mm; }}')
-        out.append(f'.rp-amt-{key} {{ left: {amount_left}mm; top: {top}mm; width: {amount_width}mm; text-align: right; }}')
+        out.append(f'.rp-row-{key} {{ left: {label_left + dx:.1f}mm; top: {top - 0.8 + dy:.1f}mm; width: {label_width}mm; '
+                   f'height: {form.row_height - 0.8:.1f}mm;{_size_rule(size)} }}')
+        out.append(f'.rp-amt-{key} {{ left: {amount_left + dx:.1f}mm; top: {top + dy:.1f}mm; width: {amount_width}mm; '
+                   f'text-align: right;{_size_rule(size)} }}')
     for index, guide in enumerate(form.guides):
         kind, x, y, *rest = guide
         if kind == 'text':
@@ -374,8 +400,17 @@ def layout_css(form_key, values):
     return '\n'.join(out) + '\n'
 
 
-def render_official(model, *, form_key='OR', signature_url=''):
-    """The details of one payment placed for a pre-printed receipt (OR or AR). Gray guides are for the screen only."""
+def _size_rule(size):
+    """The type size the editor chose, as a factor app.css multiplies every receipt type size by."""
+    return '' if size == 100 else f' --rp-size: {size / 100:g};'
+
+
+def render_official(model, *, form_key='OR', signature_url='', signature_spot=False):
+    """The details of one payment placed for a pre-printed receipt (OR or AR). Gray guides are for the screen only.
+
+    Every detail carries `data-detail` (its key in DETAIL_LABELS) for the layout editor; `signature_spot` draws where
+    the signature goes when there is no picture of one (the editor's sample).
+    """
     e = ui.esc
     payment = model['payment']
     form = FORMS[form_key]
@@ -389,16 +424,19 @@ def render_official(model, *, form_key='OR', signature_url=''):
         'figure': _figure(amount),
         'paid_for': office_period_words(model['allocations']) or ('' if model['is_water'] else model['paid_for'].upper()),
     }
-    texts = ''.join(f'<span class="rp-f rp-{key}{_squeeze(value)}">{e(value)}</span>' for key, value in details.items() if value)
+    texts = ''.join(f'<span class="rp-f rp-{key}{_squeeze(value)}" data-detail="{key}">{e(value)}</span>'
+                    for key, value in details.items() if value)
     note = method_note(payment)
     if note:  # its own small type (app.css), so it never takes the squeeze sizes of the lines above
-        texts += f'<span class="rp-f rp-method">{e(note)}</span>'
+        texts += f'<span class="rp-f rp-method" data-detail="method">{e(note)}</span>'
     if signature_url:
-        texts += f'<img class="rp-f rp-signature rp-sign-img" src="{e(signature_url)}" alt="Signature">'
+        texts += f'<img class="rp-f rp-signature rp-sign-img" src="{e(signature_url)}" alt="Signature" data-detail="signature">'
+    elif signature_spot:
+        texts += '<span class="rp-f rp-signature rp-sign-spot" data-detail="signature">Signature</span>'
     for key, label, cents in particular_rows(model['allocations']):
         if label:
-            texts += f'<span class="rp-f rp-label rp-row-{key}">{e(label)}</span>'
-        texts += f'<span class="rp-f rp-amt-{key}">{e(_figure(cents))}</span>'
+            texts += f'<span class="rp-f rp-label rp-row-{key}" data-detail="particulars">{e(label)}</span>'
+        texts += f'<span class="rp-f rp-amt-{key}" data-detail="particulars">{e(_figure(cents))}</span>'
     guides = ''.join(_guide(index, guide) for index, guide in enumerate(form.guides))
     guides += ''.join(f'<span class="rp-g rp-gr rp-gr-{key}"></span>' + (f'<span class="rp-g rp-gl-{key}">{e(label)}</span>' if label else '')
                       for key, label, _ in form.rows)
