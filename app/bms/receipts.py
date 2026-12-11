@@ -102,6 +102,13 @@ FORMS = {
 }
 FORMS['AR'] = dataclasses.replace(FORMS['OR'], name='Acknowledgement Receipt (AR), dues and fees')
 
+# How much narrower than the page the print window may leave the printable width before the receipt counts as printed
+# with the wrong settings (a printer's "Minimum" margins already move the details by several mm).
+WRONG_SETTINGS_SLACK_MM = 3
+WRONG_SETTINGS_WORDS = ('WRONG PRINT SETTINGS: the receipt details were not printed. Press Cancel. In the print window '
+                        'open More settings and choose Margins: None, Layout: Portrait, Paper size: Letter, '
+                        'Scale: Actual size (or Default). Then print again.')
+
 CALIBRATION_FIELDS = (  # key, label, low, high
     ('width', 'Page width (mm)', 50, 330), ('height', 'Page height (mm)', 50, 330),
     ('offset_x', 'Move everything right (mm, negative = left)', -30, 30),
@@ -334,7 +341,13 @@ def layout_css(form_key, values):
            f'.rp-page {{ width: {width}mm; height: {min(values["height"], covered):g}mm; }}',
            f'@media screen {{ .rp-page {{ height: {min(values["height"], form.sheet_height):g}mm; }} }}',
            f".rp-content {{ transform: translate({values['offset_x']:g}mm, {values['offset_y']:g}mm) "
-           f"scale({values['scale_x'] / 100:g}, {values['scale_y'] / 100:g}); }}"]
+           f"scale({values['scale_x'] / 100:g}, {values['scale_y'] / 100:g}); }}",
+           # The print window's own margins and layout win over this page's. Custom 1" side margins (left by another
+           # print job, 2026-12-11) shrank every receipt to 77% toward the top left; Landscape lays the page out
+           # sideways. The page is then narrower than it asked for, or lies on its side: print the instructions
+           # instead of details that would land off the lines of a real receipt.
+           f'@media print and (max-width: {values["width"] - WRONG_SETTINGS_SLACK_MM:g}mm), print and (orientation: landscape) '
+           '{ .rp-page { display: none; } .rp-wrong { display: block; } }']
     for key, box in form.fields.items():
         rule = f'left: {box.left}mm; top: {box.top}mm; width: {box.width}mm; text-align: {box.align};'
         if box.line:
@@ -390,7 +403,8 @@ def render_official(model, *, form_key='OR', signature_url=''):
     guides += ''.join(f'<span class="rp-g rp-gr rp-gr-{key}"></span>' + (f'<span class="rp-g rp-gl-{key}">{e(label)}</span>' if label else '')
                       for key, label, _ in form.rows)
     voided = '<p class="rp-void no-print">VOIDED: do not hand this receipt over.</p>' if payment['status'] == 'voided' else ''
-    return ui.raw(f'{voided}<div class="rp-sheet"><div class="rp-page" aria-label="{e(form.name)}">'
+    return ui.raw(f'{voided}<div class="rp-sheet"><p class="rp-wrong">{e(WRONG_SETTINGS_WORDS)}</p>'
+                  f'<div class="rp-page" aria-label="{e(form.name)}">'
                   f'<div class="rp-content">{guides}{texts}</div></div></div>')
 
 

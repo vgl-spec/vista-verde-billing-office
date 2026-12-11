@@ -797,7 +797,8 @@ def receipt_document(req, title, crumbs, model, values, image, *, form_key='OR',
     toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}'
                      '<button class="btn btn-primary" type="button" data-print>Print</button>'
                      f'<p class="muted">{ui.esc(what)} In the print window choose paper size Letter '
-                     f'({values["width"]:g} × {values["height"]:g} mm), Margins: None, Scale: Actual size (Default when there is no such choice). '
+                     f'({values["width"]:g} × {values["height"]:g} mm), Layout: Portrait, Margins: None, Scale: Actual size (Default when there is no such choice). '
+                     'If the preview shows "WRONG PRINT SETTINGS", one of these is not set. '
                      f'The picture there must stand upright; if it lies on its side, press Cancel. {adjust}</p></div>')
     sheet = receipts.render_official(model, form_key=form_key, signature_url=image)
     href = f'/receipts/{form_key}/layout.css?v={receipts.layout_version(values)}'
