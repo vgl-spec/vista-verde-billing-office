@@ -367,9 +367,12 @@ def layout_css(form_key, values):
            f"scale({values['scale_x'] / 100:g}, {values['scale_y'] / 100:g}); }}",
            # The print window's own margins and layout win over this page's. Custom 1" side margins (left by another
            # print job, 2026-12-11) shrank every receipt to 77% toward the top left; Landscape lays the page out
-           # sideways. The page is then narrower than it asked for, or lies on its side: print the instructions
-           # instead of details that would land off the lines of a real receipt.
-           f'@media print and (max-width: {values["width"] - WRONG_SETTINGS_SLACK_MM:g}mm), print and (orientation: landscape) '
+           # sideways. A Scale below 100% (custom, or "Fit to printable area") lays the page out WIDER than it asked
+           # for and shrinks it onto the paper (OR 17404, same afternoon, after the margins check was in): the page is
+           # then narrower, wider, or on its side, and the instructions are printed instead of details that would land
+           # off the lines of a real receipt.
+           f'@media print and (max-width: {values["width"] - WRONG_SETTINGS_SLACK_MM:g}mm), '
+           f'print and (min-width: {values["width"] + WRONG_SETTINGS_SLACK_MM:g}mm), print and (orientation: landscape) '
            '{ .rp-page { display: none; } .rp-wrong { display: block; } }']
     for key, box in form.fields.items():
         dx, dy, size = detail_adjustment(values, key)
