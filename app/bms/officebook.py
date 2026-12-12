@@ -71,7 +71,7 @@ def _homeowners(c, phase, period):
                      (f'{period}-01', f'{statements.add_months(period, 1)}-01', *of_phase)):
         paid[row['account_id']].append(row)
     accounts = c.all('SELECT id, account_no, name, address, category, type_check, status, former_owner, water_source FROM accounts '
-                     'WHERE phase_id = ? AND is_hidden = 0 ORDER BY account_no', of_phase)
+                     'WHERE phase_id = ? AND is_hidden = 0 AND has_water = 1 ORDER BY account_no', of_phase)  # dues only: not on the water sheet
     homeowners = [{
         **account, 'meter_no': meters.get(account['id'], ''), 'reading': readings.get(account['id']),
         'previous_on': (before.get(account['id']) or {'read_on': None})['read_on'], 'model': models.get(account['id']),

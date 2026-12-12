@@ -23,9 +23,11 @@ STEP_LABELS = ('11–20 m³', '21–30 m³', '31–40 m³', '41–50 m³', '51�
 # A reading taken back keeps its row (synced rows are never deleted) and is left out of every calculation and list.
 TAKEN_BACK = 'taken back'
 READ = f"r.flag <> '{TAKEN_BACK}'"
-# The homeowners the water work is for (alias `a` = accounts): active, and not in a phase that pays the association only
-# monthly dues (Phase 2A: its water does not come from the HOA). Readings, sheets, counts and water workbooks use this.
-ON_WATER = "a.status = 'active' AND a.phase_id NOT IN (SELECT id FROM phases WHERE dues_only = 1)"
+# A homeowner whose water comes from the HOA (alias `a` = accounts): not marked "monthly dues only" (accounts.has_water)
+# and not in a phase that pays the association only monthly dues (Phase 2A). The others are never read, billed or charged dues.
+HAS_WATER = "a.has_water = 1 AND a.phase_id NOT IN (SELECT id FROM phases WHERE dues_only = 1)"
+# The homeowners the water work is for: active and on HOA water. Readings, sheets, notices, counts and workbooks use this.
+ON_WATER = f"a.status = 'active' AND {HAS_WATER}"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of the withdrawn 6–10 m³ = ₱600 copies
 TEN_CUBIC_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010a0')  # ids of the office versions put back

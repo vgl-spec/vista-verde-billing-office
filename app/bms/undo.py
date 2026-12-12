@@ -217,7 +217,7 @@ def _restore_meter(c, user, entry, before, after, reason):
 
 # --- homeowners ------------------------------------------------------------------------------------------------------
 
-ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'water_source', 'former_owner', 'notes', 'status', 'route')
+ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'has_water', 'water_source', 'former_owner', 'notes', 'status', 'route')
 
 
 def _restore_account(c, user, entry, before, after, reason):

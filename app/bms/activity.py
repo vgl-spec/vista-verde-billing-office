@@ -123,7 +123,7 @@ ACTIONS = {
 }
 
 LABELS = {
-    'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'type_check': 'Type to check', 'water_source': 'Water source',
+    'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'type_check': 'Type to check', 'has_water': 'Water from the HOA (1 yes, 0 no)', 'drafts_discarded': 'Draft bills discarded', 'water_source': 'Water source',
     'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status', 'route': 'Route', 'meter_no': 'Meter no.',
     'start_reading': 'Starting reading', 'installed_on': 'Date installed', 'previous': 'Previous reading', 'present': 'Present reading',
     'read_on': 'Date read', 'flag': 'Flag', 'm3': 'Average m³ billed', 'basis': 'How the average was worked out', 'receipt_type': 'Receipt', 'receipt_no': 'Receipt no.', 'amount_cents': 'Amount',

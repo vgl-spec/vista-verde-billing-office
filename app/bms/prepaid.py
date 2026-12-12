@@ -55,6 +55,18 @@ class Suggestion:
     is_ticked: bool = True
 
 
+@dataclass
+class Newcomer:
+    """A person on the office's files whom no homeowner matched (office, 2026-12-12): someone who pays monthly dues only and
+    was never in the water workbooks, or a homeowner written another way. A person adds them as a new homeowner with
+    monthly dues only, or chooses the homeowner they are."""
+    phase: str
+    name: str
+    found: list
+    until: str = ''      # the latest dues month the lines name, '' when none can be read
+    is_old: bool = False  # paid only for months before the system's first statement: likely moved away, never ticked
+
+
 # --- reading the office's files --------------------------------------------------------------------------------
 
 def read_file(data, filename, dues_cents):
@@ -184,31 +196,38 @@ def _phase_code(value):
 # --- matching and suggesting -------------------------------------------------------------------------------------
 
 def suggest(c, found):
-    """([Suggestion] one per homeowner, [Found] that matched no homeowner, how many unmatched lines end before the first
-    month the system charged and so change nothing). SOA lines match by account number. List lines match by name within
-    the phase: the same name, else the same words in another order, else every word of the list's name in the
-    system's (a middle name the list leaves out); a name that fits two homeowners matches neither."""
-    accounts = c.all("SELECT a.id, a.account_no, a.name, a.dues_prepaid_through, a.dues_prepaid_note, p.code AS phase "
+    """([Suggestion] one per homeowner, [Newcomer] one per person no homeowner matched). SOA lines match by account
+    number. List lines match by name within the phase: the same name, else the same words in another order, else every
+    word of the list's name in the system's (a middle name the list leaves out); a name that fits two homeowners matches
+    neither. Each homeowner says whether the HOA gives them water and how many readings they have, so the person sees
+    who pays water and who pays monthly dues only."""
+    accounts = c.all("SELECT a.id, a.account_no, a.name, a.dues_prepaid_through, a.dues_prepaid_note, p.code AS phase, "
+                     f"CASE WHEN {billing.HAS_WATER} THEN 1 ELSE 0 END AS on_water, "
+                     "(SELECT COUNT(*) FROM readings r WHERE r.account_id = a.id) AS readings "
                      "FROM accounts a LEFT JOIN phases p ON p.id = a.phase_id WHERE a.is_hidden = 0 AND a.archived_status = ''")
     by_number = {account['account_no']: account for account in accounts}
     in_phase = {}
     for account in accounts:
         in_phase.setdefault(account['phase'] or '', []).append(account)
-    grouped, unmatched, old = {}, [], 0
+    grouped, unmatched = {}, {}
     first_month = _first_statement_month(c)
     for line in found:
         account, how = (by_number.get(line.account_no), '') if line.account_no else _match_name(line, in_phase.get(line.phase, []))
         if account is None:
-            if line.until and to_period(line.until) < first_month:
-                old += 1
-            else:
-                unmatched.append(line)
+            unmatched.setdefault((line.phase, workbook.normalize_name(line.name)), []).append(line)
         else:
             grouped.setdefault(account['id'], (account, [], set()))[1].append(line)
             grouped[account['id']][2].add(how)
     suggestions = [_suggestion(c, dict(account), lines, first_month, hows) for account, lines, hows in grouped.values()]
     suggestions.sort(key=lambda s: (not s.is_ticked, s.account['account_no']))
-    return suggestions, unmatched, old
+    newcomers = [_newcomer(lines, first_month) for lines in unmatched.values()]
+    newcomers.sort(key=lambda n: (n.is_old, n.phase, workbook.normalize_name(n.name)))
+    return suggestions, newcomers
+
+
+def _newcomer(lines, first_month):
+    until = max((line.until for line in lines if line.until), default='')
+    return Newcomer(lines[0].phase, lines[0].name.strip(), lines, until, is_old=bool(until) and to_period(until) < first_month)
 
 
 MATCH_WORDS, MATCH_SOME_WORDS = 'words', 'some words'
@@ -260,6 +279,9 @@ def _suggestion(c, account, lines, first_month, hows=frozenset()):
         suggestion.notes.append(f'Ends before {statements.month_label(statements.dues_month(first_month))}, the first month the system '
                                 'charged: nothing changes.')
         suggestion.is_ticked = False
+    if account.get('on_water') and not account.get('readings'):
+        suggestion.notes.append('No meter reading in the system: if the HOA gives this homeowner no water, set "Water from the '
+                                'HOA" to No on their page.')
     if suggestion.until:
         suggestion.take_back = charges_to_take_back(c, account['id'], to_period(suggestion.until))
     return suggestion

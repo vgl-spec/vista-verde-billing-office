@@ -1122,7 +1122,7 @@ def make_drafts(req, c):
     params = (period, account_id) if account_id else (period,)
     to_bill = c.all(
         'SELECT r.*, a.category, a.type_check, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
-        f"WHERE r.period = ?{only_account} AND {READ} AND a.status <> 'closed' AND NOT EXISTS "
+        f"WHERE r.period = ?{only_account} AND {READ} AND a.status <> 'closed' AND {billing.HAS_WATER} AND NOT EXISTS "
         "(SELECT 1 FROM bills b WHERE b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled')",
         params)
     target = '/cycle/bills?' + urlencode({'period': period, **({'account': account_id} if account_id else {})})
@@ -1180,7 +1180,7 @@ def bills_page(req):
         only = ' AND b.account_id = ?' if account else ''
         params = (period, account_id) if account else (period,)
         unbilled = (f"(SELECT COUNT(*) FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ? AND {READ} "
-                    "AND a.status <> 'closed' AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
+                    f"AND a.status <> 'closed' AND {billing.HAS_WATER} AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
                     "AND b.period = r.period AND b.status <> 'cancelled')" + (' AND r.account_id = ?' if account else ''))
         summary = c.one(
             f"SELECT {unbilled} AND a.type_check = '') AS to_make, {unbilled} AND a.type_check <> '') AS held, "

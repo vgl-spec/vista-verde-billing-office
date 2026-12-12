@@ -16,9 +16,12 @@ READING_ROWS_SHOWN = 24
 CATEGORY_OPTIONS = (('residential', 'Residential'), ('commercial', 'Commercial'))
 TYPE_TO_CHECK = 'check'  # list filter: the type is not certain (accounts.type_check)
 STATUS_OPTIONS = (('active', 'Active'), ('disconnected', 'Disconnected'), ('closed', 'Closed'))
+# accounts.has_water: a homeowner who pays only monthly dues gets no reading, no water bill and no dues charge (office, 2026-12-12).
+WATER_OPTIONS = (('yes', 'Yes: meter reading and water bill'), ('no', 'No: monthly dues only'))
 # The edit form's fields, for locking, versions and the merge (editing.py).
 EDIT_FIELDS = {'account_no': 'Account number', 'name': 'Name', 'address': 'Address', 'category': 'Type',
-               'water_source': 'Water source', 'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status'}
+               'has_water': 'Water from the HOA', 'water_source': 'Water source', 'former_owner': 'Former owner', 'notes': 'Notes',
+               'status': 'Status'}
 STATUS_PILLS = {'active': 'success', 'disconnected': 'warn', 'closed': 'neutral'}
 KIND_LABELS = {
     'water': 'Water', 'dues': 'Monthly dues', 'penalty': 'Penalty', 'system_loss': 'System loss',
@@ -64,13 +67,14 @@ def account_list(req):
         order_sql, order_params = sort.order(LIST_ORDER, 'LOWER(a.name), a.id', 'LOWER(a.name), a.id')
         rows = c.all(
             'SELECT a.id, a.account_no, a.name, a.address, a.category, a.type_check, a.status, p.code AS phase, '
+            f'CASE WHEN {billing.HAS_WATER} THEN 1 ELSE 0 END AS on_water, '
             '(SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l WHERE l.account_id = a.id) AS balance_cents '
             f'FROM accounts a JOIN phases p ON p.id = a.phase_id{where} ORDER BY {order_sql} LIMIT ? OFFSET ?',
             params + order_params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
     table = ui.table(
         ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'Balance'],
         [[ui.copyable(r['account_no']), ui.copyable(r['name'], _link(f"/accounts/{r['id']}", r['name'])), r['address'], r['phase'],
-          ui.pill('Check type', 'warn') if r['type_check'] else r['category'].title(), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]), ui.money(r['balance_cents'])]
+          _type_cell(r), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]), ui.money(r['balance_cents'])]
          for r in rows],
         empty=('No homeowners match that search.' if query == {'q': search} else 'No homeowners match these filters.')
         if query else 'No homeowners have been added yet.',
@@ -91,6 +95,12 @@ def account_list(req):
         ui.pagination(page, pages, '/accounts?' + urlencode({**query, **sort.params}), total=total, noun='homeowner'),
     ])
     return req.page('Homeowners', body, active='accounts', live=('accounts', 'ledger_entries', 'meters'))
+
+
+def _type_cell(row):
+    if not row['on_water']:
+        return 'Monthly dues only'
+    return ui.pill('Check type', 'warn') if row['type_check'] else row['category'].title()
 
 
 def types_notice(count, user):
@@ -176,13 +186,17 @@ def new_account_page(req):
 
 @route('POST', '/accounts/new', roles=EDIT_ROLES)
 def create_account(req, c):
-    phase_ids = [row['id'] for row in c.all('SELECT id FROM phases')]
-    phase_id = req.choice('phase_id', phase_ids, 'phase')
+    phases = {row['id']: row for row in c.all('SELECT id, dues_only FROM phases')}
+    phase_id = req.choice('phase_id', list(phases), 'phase')
     values = _read_account_fields(req)
+    if phases[phase_id]['dues_only']:   # Phase 2A: nobody there gets HOA water, whatever was chosen
+        values['has_water'] = 0
     meter_no = req.text('meter_no', 'Meter number', limit=40, required=False)
     start_reading = req.reading('start_reading', 'Starting meter reading') if req.form.get('start_reading', '').strip() else None
     if start_reading is not None and not meter_no:
         raise UserError('Enter the meter number too, or clear the starting reading.')
+    if meter_no and not values['has_water']:
+        raise UserError('A homeowner who pays monthly dues only has no meter. Clear the meter number, or choose Yes for water.')
     if c.scalar('SELECT 1 FROM accounts WHERE phase_id = ? AND account_no = ?', (phase_id, values['account_no'])):
         raise UserError(f"Account number {values['account_no']} is already used in this phase.")
     now = db.now()
@@ -224,7 +238,8 @@ def edit_account_page(req):
 
 def _edit_text(account):
     """The record as the edit form shows it (raw form text), for the merge."""
-    return {name: account[name] or '' for name in EDIT_FIELDS} | {'category': _type_choice(account)[1]}
+    return ({name: account[name] or '' for name in EDIT_FIELDS} | {'category': _type_choice(account)[1]}
+            | {'has_water': 'yes' if account['has_water'] else 'no'})
 
 
 @route('POST', '/accounts/{id}/edit', roles=EDIT_ROLES, reason=True)
@@ -250,6 +265,8 @@ def update_account(req, c):
                 saved_text=_edit_text(account), version=account['version'], who=who, when=when,
                 cancel=f"/accounts/{account['id']}"), active='accounts')
     new_values = {**_read_account_fields(req, account), 'status': req.choice('status', [s for s, _ in STATUS_OPTIONS], 'status')}
+    if account['phase_dues_only']:
+        new_values['has_water'] = 0
     changes = {name: value for name, value in new_values.items() if account[name] != value}
     target = f"/accounts/{account['id']}"
     editing.release(c, 'accounts', account['id'], req.user)
@@ -262,10 +279,21 @@ def update_account(req, c):
     if not c.update('accounts', account['id'], {**changes, 'updated_at': db.now(), 'updated_by': req.user['id']},
                     expected_version=account['version']):
         raise UserError('Someone saved this homeowner at the same moment. Open it again to see their change.')
+    dropped = _drop_water_drafts(c, account['id'], req.text('reason', 'Reason', limit=ui.REASON_MAX)) if changes.get('has_water') == 0 else 0
     audit.log(c, req.user, 'account.update', 'account', account['id'],
-              {name: account[name] for name in changes}, changes)
+              {name: account[name] for name in changes}, {**changes, **({'drafts_discarded': dropped} if dropped else {})})
     alerts.sync_type_checks(c)
-    return Redirect(target, ('success', 'Changes saved.' + editing.kept_note(kept, EDIT_FIELDS, who)))
+    discarded = ' Its draft water bill was discarded.' if dropped else ''
+    return Redirect(target, ('success', 'Changes saved.' + discarded + editing.kept_note(kept, EDIT_FIELDS, who)))
+
+
+def _drop_water_drafts(c, account_id, reason):
+    """A homeowner set to monthly dues only keeps no water bill waiting to be issued. Returns how many were discarded."""
+    dropped = 0
+    for bill in c.all("SELECT id FROM bills WHERE account_id = ? AND status = 'draft'", (account_id,)):
+        dropped += c.transition('bills', bill['id'], 'status', 'draft', 'cancelled',
+                                {'cancel_reason': f'Draft discarded: monthly dues only: {reason}'})
+    return dropped
 
 
 def _shared_fields(account):
@@ -275,10 +303,22 @@ def _shared_fields(account):
         ui.field('Name', 'name', value=account.get('name', '')),
         ui.field('Address', 'address', value=account.get('address', '')),
         ui.select('Type', 'category', type_options, value=type_value, required=not account.get('type_check')),
+        _water_field(account),
         ui.field('Water source', 'water_source', value=account.get('water_source', ''), required=False),
         ui.field('Former owner', 'former_owner', value=account.get('former_owner', ''), required=False),
         ui.field('Notes', 'notes', type='textarea', value=account.get('notes', ''), required=False),
     ])
+
+
+def _water_field(account):
+    """Chosen on purpose when adding: a wrong default would put a homeowner on the reading sheet or off it."""
+    if not account:
+        options, value = (('', 'Choose ...'), *WATER_OPTIONS), ''
+    else:
+        options, value = WATER_OPTIONS, 'yes' if account['has_water'] else 'no'
+    return ui.select('Water from the HOA', 'has_water', options, value=value,
+                     hint='No: the homeowner pays monthly dues only. No reading, no water bill, no notice, and no dues are charged. '
+                          'Phase 2A is always No.')
 
 
 def _type_choice(account):
@@ -302,10 +342,19 @@ def _read_account_fields(req, account=None):
         'account_no': req.text('account_no', 'Account number', limit=20),
         'name': req.text('name', 'Name', limit=120),
         'address': req.text('address', 'Address', limit=200),
+        'has_water': _read_water(req, account),
         'water_source': req.text('water_source', 'Water source', limit=60, required=False),
         'former_owner': req.text('former_owner', 'Former owner', limit=120, required=False),
         'notes': req.text('notes', 'Notes', limit=1000, required=False, multiline=True),
     }
+
+
+def _read_water(req, account):
+    """1 or 0. A homeowner page opened before this choice existed sends none: the homeowner keeps what they had. Adding a
+    homeowner always asks."""
+    if account and 'has_water' not in req.form:
+        return account['has_water']
+    return 1 if req.choice('has_water', [value for value, _ in WATER_OPTIONS], 'water from the HOA') == 'yes' else 0
 
 
 # --- detail --------------------------------------------------------------------------------------------------------
@@ -327,10 +376,11 @@ def account_detail(req):
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
+    on_water = bool(account['has_water']) and not account['phase_dues_only']
     can_edit = req.user['role'] in EDIT_ROLES and not is_archived
     actions = ui.join([
         '' if is_archived else ui.button_link(f'/payments/cashier?account={account_id}', 'Record payment'),
-        '' if is_archived else ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
+        '' if is_archived or not on_water else ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/balance', 'How the balance was reached', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/edit', 'Edit details', kind='secondary') if can_edit else '',
         ui.button_link(f'/activity?record=account:{account_id}', 'History', kind='secondary') if req.user['role'] == 'admin' else '',
@@ -344,6 +394,7 @@ def account_detail(req):
         ui.facts([
             ('Account no.', ui.copyable(account['account_no'])), ('Phase', account['phase_name']),
             ('Type', ui.pill('To check', 'warn') if account['type_check'] else account['category'].title()), ('Status', account['status'].title()),
+            ('Water from the HOA', 'Yes' if on_water else 'No, monthly dues only'),
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
         ui.figures([_balance_figure(balance)]),
@@ -627,7 +678,7 @@ def _month_label(period):
 
 def _load_account(c, account_id):
     account = c.one(
-        'SELECT a.*, p.name AS phase_name FROM accounts a JOIN phases p ON p.id = a.phase_id '
+        'SELECT a.*, p.name AS phase_name, p.dues_only AS phase_dues_only FROM accounts a JOIN phases p ON p.id = a.phase_id '
         "WHERE a.id = ? AND NOT (a.is_hidden = 1 AND a.archived_status <> '')", (account_id,))
     if account is None:
         raise NotFound('That homeowner was not found, or was deleted.')
