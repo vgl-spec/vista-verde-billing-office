@@ -57,6 +57,13 @@
   --paper-rule: #C2C8D6;
   --paper-rule-soft: #DCE0E8;
   --soa-month: #C62828;      /* the red "billing for the month of" line of the office's statement */
+  /* The box headings of the office's transmittal slip, the same in dark mode: the slip is a paper form. */
+  --ts-yellow: #F6E3A1;
+  --ts-blue: #D3E4F2;
+  --ts-orange: #F7C892;
+  --ts-grey: #E4E4E4;
+  --ts-green: #CFE5C6;
+  --ts-ink: #000000;
   --soa-dues: #FFE3C2;       /* highlight behind the monthly dues line */
   --chart-bar: #0A6B24;      /* bars of the report graphs (contrast checked on --surface) */
 
@@ -1236,21 +1243,37 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .letter-lines .num { text-align: right; font-variant-numeric: tabular-nums; }
 .dc-table .blank { min-width: 16mm; }
 .dc-table .keep { white-space: nowrap; }
-/* Transmittal slip to the bank (Reports > Cash out): particulars on the left, the breakdowns on the right. */
-.ts-slip { max-width: 216mm; }
-.ts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; align-items: start; }
-.ts-group td { padding-top: 0.6rem; font-weight: 700; text-transform: uppercase; }
-.doc td.ts-indent { padding-left: 1.25rem; }
-.doc .ts-sub td { padding-top: 0.4rem; font-style: italic; color: var(--muted); border-bottom: 0; }
-.ts-total { max-width: 60%; margin-top: 1rem; }
-@media screen and (max-width: 767px) { .ts-grid { grid-template-columns: 1fr; } .ts-total { max-width: none; } }
-/* One sheet: the bank teller signs the same page. */
+/* Transmittal slip to the bank (Reports > Cash out): the office's half-sheet form (Lucille, 2026-12-12), particulars on
+   the left, the breakdowns in coloured boxes on the right. On paper it must end above the middle of the sheet
+   (tests/browser/print.cjs measures it); a dashed line shows where to cut. */
+.ts-slip { max-width: 216mm; font-size: 0.85rem; line-height: 1.25; }
+.ts-head { display: grid; grid-template-columns: 1fr auto 1fr; align-items: end; gap: 0.75rem; margin-bottom: 0.5rem; }
+.ts-head p { margin: 0; }
+.ts-head h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.06em; text-align: center; }
+.ts-date { text-align: right; }
+.ts-cols { display: grid; grid-template-columns: 1.15fr 1fr; gap: 0.6rem; align-items: start; }
+.doc .ts-box { border: 1px solid var(--ink); margin-bottom: 0.35rem; }
+.doc .ts-box th, .doc .ts-box td { padding: 1px 0.35rem; border-bottom: 1px solid var(--line); font-weight: 400; }
+.doc .ts-box thead th { font-weight: 700; border-bottom: 1px solid var(--ink); }
+.doc .ts-box .ts-rcv { width: 17mm; border-left: 1px solid var(--ink); }
+.doc .ts-box td.ts-sign { border-bottom: 1px solid var(--ink); }
+.doc .ts-box td.ts-indent { padding-left: 1rem; }
+.doc .ts-box .ts-total td { font-weight: 700; border-top: 2px solid var(--ink); }
+.doc .ts-box .ts-split td { border-top: 2px solid var(--ink); }
+.doc .ts-box th.ts-yellow { background: var(--ts-yellow); }
+.doc .ts-box th.ts-blue { background: var(--ts-blue); }
+.doc .ts-box th.ts-orange { background: var(--ts-orange); }
+.doc .ts-box th.ts-grey { background: var(--ts-grey); }
+.doc .ts-box th.ts-green { background: var(--ts-green); }
+.ts-box th { -webkit-print-color-adjust: exact; print-color-adjust: exact; color: var(--ts-ink); }
+.ts-foot { font-size: 0.8rem; }
+.ts-foot p { margin: 0.15rem 0 0; }
+@media screen and (max-width: 767px) { .ts-cols, .ts-head { grid-template-columns: 1fr; } .ts-head h1, .ts-date { text-align: left; } }
 @media print {
-  .ts-slip .dc-table { font-size: 8pt; }
-  .ts-slip .dc-table td, .ts-slip .dc-table th { padding-top: 1px; padding-bottom: 1px; }
-  .ts-slip .dc-head { margin-bottom: 0.3rem; }
-  .ts-slip .dc-line { padding-top: 1rem; margin-bottom: 0.4rem; }
-  .ts-slip .dc-foot { margin-top: 0.5rem; }
+  .ts-slip { font-size: 7.5pt; line-height: 1.35; padding-bottom: 2mm; border-bottom: 1px dashed var(--ts-ink); }
+  .doc .ts-box th, .doc .ts-box td { padding-top: 0; padding-bottom: 0; }
+  .ts-head h1 { font-size: 11pt; }
+  .ts-foot { font-size: 7pt; }
 }
 @media screen { .dc-scroll { overflow-x: auto; } }
 .letter p + p { margin-top: 0.6rem; }

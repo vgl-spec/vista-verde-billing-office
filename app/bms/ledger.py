@@ -41,7 +41,7 @@ OLD_MISC_KINDS = {'permit': 'permits', 'construction': 'permits', 'connection': 
 PARTS = frozenset(WATER_PARTS) | frozenset(MISC_KINDS) | {ADVANCE, STATEMENT, ''}
 _MONTH_NUMBERS = {name: number for number, name in enumerate(
     ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), start=1)}
-_MEMO_TRACE = re.compile(r'\(EXCEL [^)]*\)\s*$')   # where an imported balance came from; not part of its words
+_MEMO_TRACE = re.compile(r'\(EXCEL (?:[^()]|\([^()]*\))*\)\s*$')   # where an imported balance came from; not part of its words
 _MEMO_MONTH = re.compile(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?(?:\s*\d{1,2}(?!\d))?(?:\s*,?\s*(20\d\d))?')
 _MEMO_WATER_MONTH = re.compile(r'^WATER BILL, [A-Z]+ 20\d\d$')  # 'Water bill, September 2026': the month the period STARTED
 
@@ -64,6 +64,11 @@ class Aging:
     credit_cents: int      # payments not yet matched to any charge
     # Part of credit_cents kept for one purpose, e.g. {'dues': 20000} = two months of dues paid ahead.
     credit_by_purpose: dict = field(default_factory=dict)
+    # Which credit paid which charge, for explaining a balance line by line (balance_trace):
+    # (credit entry id, charge entry id, cents), in the order they were matched.
+    paid: tuple = ()
+    # Credit not matched to any charge yet: (credit entry id, purpose or '' for any charge, cents).
+    unspent: tuple = ()
 
 
 def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None, payment_id=None, posted_on=None,
@@ -189,9 +194,12 @@ def fifo_open_charges(entries):
     charges = sorted((e for e in live if e['amount_cents'] > 0), key=_charge_order)
     remaining = {e['id']: e['amount_cents'] for e in charges}
 
-    targeted = defaultdict(int)
-    kept = defaultdict(int)     # (purpose, month) -> money kept for that month's bill
-    statement_credit = general = 0
+    # Credit is kept as pools of [credit entry id, cents still unspent], so what paid each charge can be told; the totals
+    # matched are those of spending each pool as one sum.
+    paid = []
+    targeted = defaultdict(list)
+    kept = defaultdict(list)     # (purpose, month) -> money kept for that month's bill
+    statement_credit, general = [], []
     for entry in live:
         if entry['amount_cents'] >= 0:
             continue
@@ -200,34 +208,42 @@ def fifo_open_charges(entries):
             applied = min(credit, remaining[entry['pays_id']])
             remaining[entry['pays_id']] -= applied
             credit -= applied
+            if applied:
+                paid.append((entry['id'], entry['pays_id'], applied))
+        if not credit:
+            continue
+        source = [entry['id'], credit]
         if is_kept_for_month(entry):
-            kept[entry['applies_to'], entry['period']] += credit
+            kept[entry['applies_to'], entry['period']].append(source)
         elif entry.get('part') == STATEMENT:
-            statement_credit += credit
+            statement_credit.append(source)
         elif entry.get('applies_to'):
-            targeted[entry['applies_to']] += credit
+            targeted[entry['applies_to']].append(source)
         elif entry['kind'] == 'opening':
-            targeted['bill'] += credit
+            targeted['bill'].append(source)
         else:
-            general += credit
+            general.append(source)
 
-    left_by_purpose = defaultdict(int)
-    for (purpose, month), credit in sorted(kept.items()):
-        credit = _pay_oldest(charges, remaining, credit,
-                             lambda entry, purpose=purpose, month=month: charge_purpose(entry) == purpose and charge_period(entry) == month)
+    left_by_purpose = defaultdict(list)
+    for (purpose, month), pool in sorted(kept.items()):
+        _pay_oldest(charges, remaining, pool, paid,
+                    lambda entry, purpose=purpose, month=month: charge_purpose(entry) == purpose and charge_period(entry) == month)
         is_billed = any(entry.get('bill_id') and charge_purpose(entry) == purpose and charge_period(entry) >= month for entry in charges)
-        (targeted if is_billed else left_by_purpose)[purpose] += credit
-    targeted['bill'] += _pay_oldest(charges, remaining, statement_credit, _on_statement)
-    for purpose, credit in targeted.items():
-        credit = _pay_oldest(charges, remaining, credit, lambda entry, purpose=purpose: charge_purpose(entry) == purpose)
-        if credit:
-            left_by_purpose[purpose] += credit
-    general = _pay_oldest(charges, remaining, general, lambda entry: True)
+        (targeted if is_billed else left_by_purpose)[purpose].extend(pool)
+    _pay_oldest(charges, remaining, statement_credit, paid, _on_statement)
+    targeted['bill'].extend(statement_credit)
+    for purpose, pool in targeted.items():
+        _pay_oldest(charges, remaining, pool, paid, lambda entry, purpose=purpose: charge_purpose(entry) == purpose)
+        left_by_purpose[purpose].extend(pool)
+    _pay_oldest(charges, remaining, general, paid, lambda entry: True)
 
     open_charges = [OpenCharge(entry['id'], entry['kind'], charge_period(entry), entry['posted_on'], entry['memo'],
                                entry['amount_cents'], remaining[entry['id']], charge_purpose(entry))
                     for entry in charges if remaining[entry['id']]]
-    return Aging(open_charges, general + sum(left_by_purpose.values()), {purpose: credit for purpose, credit in left_by_purpose.items() if credit})
+    unspent = tuple((credit_id, purpose, cents) for purpose, pool in left_by_purpose.items() for credit_id, cents in pool)
+    unspent += tuple((credit_id, '', cents) for credit_id, cents in general)
+    credit_by_purpose = {purpose: total for purpose, pool in left_by_purpose.items() if (total := sum(cents for _, cents in pool))}
+    return Aging(open_charges, sum(cents for _, _, cents in unspent), credit_by_purpose, tuple(paid), unspent)
 
 
 def is_kept_for_month(entry):
@@ -235,16 +251,22 @@ def is_kept_for_month(entry):
     return entry['kind'] == 'payment' and bool(entry['period']) and bool(entry.get('applies_to')) and not entry.get('pays_id')
 
 
-def _pay_oldest(charges, remaining, credit, is_payable):
-    """Spend credit on the payable charges, oldest first; returns what is left of it."""
+def _pay_oldest(charges, remaining, pool, paid, is_payable):
+    """Spend the pool's credits, oldest first, on the payable charges, oldest first. Each match is added to `paid`;
+    what is left of the credits stays in `pool`."""
     for entry in charges:
-        if credit == 0:
+        if not pool:
             break
-        if is_payable(entry):
-            applied = min(credit, remaining[entry['id']])
+        if not is_payable(entry):
+            continue
+        while pool and remaining[entry['id']]:
+            source = pool[0]
+            applied = min(source[1], remaining[entry['id']])
             remaining[entry['id']] -= applied
-            credit -= applied
-    return credit
+            source[1] -= applied
+            paid.append((source[0], entry['id'], applied))
+            if not source[1]:
+                pool.pop(0)
 
 
 # --- which column of the office's daily sheet a charge belongs to ----------------------------------------

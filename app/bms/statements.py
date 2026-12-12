@@ -58,7 +58,8 @@ KIND_LABELS = {
 AGING_BUCKETS = ('0–30 days', '31–60 days', '61–90 days', 'Over 90 days')
 WATER_UNIT = 'Water Management'  # printed under the association's name on every water bill
 # Where an imported balance came from ("(Excel PH1D row 149)"): kept on the ledger for tracing, never printed.
-EXCEL_TRACE = re.compile(r'\s*\(Excel [^)]*\)\s*$')
+# A sheet name may hold its own brackets ("PH 1F (3)": each month's copy of the 1F sheet).
+EXCEL_TRACE = re.compile(r'\s*\(Excel (?:[^()]|\([^()]*\))*\)\s*$')
 _TABLE_ROW_START = re.compile(r'<w:tr[ >]')
 
 

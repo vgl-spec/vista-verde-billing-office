@@ -57,6 +57,8 @@ def reports_home(req):
         ('/reports/receipt-numbers', 'Receipt numbers', 'Every OR, AR or SI number in order, paid, voided and spoiled, and the '
                                                         'numbers missing between them.'),
         ('/reports/aging', 'Unpaid balances', 'Who owes, and for how long: 0–30, 31–60, 61–90 and over 90 days.'),
+        ('/reports/unbilled-months', 'Months never billed', 'Homeowners with a meter reading for a month that no statement '
+                                                            'charged and the balance brought from Excel does not hold.'),
         ('/reports/disconnections', 'Disconnection list', 'Homeowners past the allowed delay, with printable notice letters.'),
         ('/reports/phase-totals', 'Totals per phase', 'Each month’s water use and amount to collect per phase, like the office’s '
                                                       'yearly sheets, with every homeowner behind each total.'),

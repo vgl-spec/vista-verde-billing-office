@@ -91,61 +91,84 @@ def _slip_query(req):
     return day, req.list_filter('batch', tuple(transmittal.BATCHES), default='day')
 
 
+# The office's own slip (Lucille, 2026-12-12: "the half of the paper in size", same layout): its printed words.
+FORM_WORDS = {
+    'Sticker': 'STICKER', 'Basketball court 1A': 'BB COURT - 1A', 'Basketball court 1D': 'BB COURT - 1D', 'Swimming pool': 'S. POOL',
+    'Advance': 'advance', 'Current': 'current', 'Previous': 'prev', 'Previous sys. loss': 'prev sys loss', 'Old account': 'old acct',
+    'Old sys. loss': 'old sys loss', 'Current sys. loss': 'current sys loss', 'Penalty': 'penalty',
+}
+METHOD_WORDS = {'cash': 'CASH', 'check': 'CHECK', 'transfer': 'Bank Transfer/GCash', 'other': 'Other'}
+
+
 def slip_html(slip, settings, prepared_by):
-    """The slip as printed, also shown on the report page."""
+    """The slip as printed (half a sheet, the office's form: particulars on the left, the breakdowns on the right), also
+    shown on the report page. The figures are transmittal.build's; only the words and boxes follow the paper."""
     e = ui.esc
-    left = ''.join([
-        _group('Water', _methods(slip.water) + _total('Total water', slip.water.total)),
-        _group('Miscellaneous', _rows(slip.misc.rows) + _methods(slip.misc, indent=True) + _total('Total miscellaneous', slip.misc.total)),
-    ])
+    water = ''.join(_line(f'WATER - {label}' if key == 'cash' else f'- {label}', cents, receipt=True)
+                    for key, label, cents in _methods(slip.water))
+    misc_methods = ''.join(_line(f'- {label}', cents, receipt=True, indent=True) for _, label, cents in _methods(slip.misc))
     right = ''.join([
-        _group('Water collection breakdown', _rows(slip.water.rows) + _total('Total water', sum(c for _, c in slip.water.rows))),
-        _group('Gate collection', _rows([('Gate collection', slip.gate_cents)])),
-        _group('Cash bond', _methods(slip.cash_bond) + _total('Total cash bond', slip.cash_bond.total)),
+        _box('Water coll. Breakdown:', 'ts-yellow', ''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.water.rows)),
+        _box('Gate Collection:', 'ts-blue', _line('Gate collection', slip.gate_cents, receipt=True)),
+        _box('CASH BOND:', 'ts-orange', ''.join(_line(label, cents, receipt=True) for _, label, cents in _methods(slip.cash_bond, shown_empty=1))
+             + _total('Total cash bond', slip.cash_bond.total, when=len(_methods(slip.cash_bond, shown_empty=1)) > 1)),
         # Lucille (2026-12-11): "After Cash Bond pls add Others (for deposits not income related)", on every slip.
-        _group('Others (deposits, not income)', _rows(slip.deposits.rows or [('None', 0)]) + _total('Total others', slip.deposits.total)),
-        _group('Monthly dues', _rows(slip.dues.rows) + _methods(slip.dues, indent=True) + _total('Total monthly dues', slip.dues.total)),
+        _box('OTHERS (deposits, not income):', 'ts-grey', (''.join(_line(label, cents, receipt=True) for label, cents in slip.deposits.rows)
+                                                           or _line('', 0)) + _total('Total others', slip.deposits.total, when=len(slip.deposits.rows) > 1)),
+        # Lucille (2026-12-12): "like sa water collection": current, previous, old acct; cash, check, BT/GCash; total MD.
+        _box('MONTHLY DUES', 'ts-green', ''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.dues.rows)
+             + ''.join(_line(label, cents, receipt=True, split=index == 0) for index, (_, label, cents) in enumerate(_methods(slip.dues)))
+             + _total('Total MD', slip.dues.total)),
     ])
     methods = slip.methods
-    grand = ''.join(f'<tr><td>{e(label)}</td><td class="num">{_figure(methods[key])}</td></tr>'
-                    for key, label in transmittal.METHOD_GROUPS.items() if key != 'other' or methods[key])
-    grand += f'<tr class="dc-total"><td>Total</td><td class="num">{_figure(sum(methods.values()))}</td></tr>'
+    funds_line = ' · '.join(f'{METHOD_WORDS[key]} {_figure(methods[key])}' for key in transmittal.METHOD_GROUPS if key != 'other' or methods[key])
+    funds_line += f' · All funds {_figure(sum(methods.values()))}'
+    paid_out = ''
     if slip.paid_out:
         listed = ', '.join(f"CV {row['voucher_no']}" for row in slip.paid_out)
-        grand += (f'<tr><td>Less cash paid out from the drawer ({e(listed)})</td><td class="num">{_figure(slip.paid_out_cents)}</td></tr>'
-                  f'<tr class="dc-total"><td>Cash to deposit</td><td class="num">{_figure(methods["cash"] - slip.paid_out_cents)}</td></tr>')
-    return f"""<section class="doc doc-page ts-slip">
-<header class="dc-head"><p class="soa-org-name">{e(settings['association_name'])}</p><h1>Transmittal slip</h1>
-<p>To: <strong>{e(transmittal.BANK)}</strong> · From: {e(settings['association_name'])}</p>
-<p>{e(statements.weekday_date(slip.day))} · {e(transmittal.BATCHES[slip.batch])}</p></header>
-<div class="ts-grid"><table class="rs-table dc-table ts-table"><thead><tr><th>Particulars</th><th class="num">Amount</th><th>Recvd by</th></tr></thead>
-<tbody>{left}</tbody></table>
-<table class="rs-table dc-table ts-table"><thead><tr><th>Breakdown</th><th class="num">Amount</th><th>Recvd by</th></tr></thead>
-<tbody>{right}</tbody></table></div>
-<table class="rs-table dc-table ts-total"><thead><tr><th>All funds</th><th class="num">Amount</th></tr></thead><tbody>{grand}</tbody></table>
-<div class="dc-foot"><div class="dc-sign"><p>Prepared by</p><p class="dc-line">{e(prepared_by)}</p></div>
-<div class="dc-sign"><p>Checked by</p><p class="dc-line">&nbsp;</p></div><div class="dc-sign"><p>Received by (bank)</p><p class="dc-line">&nbsp;</p></div></div>
+        paid_out = (f'<p>Less cash paid out from the drawer ({e(listed)}): {_figure(slip.paid_out_cents)} · '
+                    f'<strong>Cash to deposit {_figure(methods["cash"] - slip.paid_out_cents)}</strong></p>')
+    return f"""<section class="doc ts-slip">
+<header class="ts-head"><div><p>TO : <strong>{e(transmittal.BANK)}</strong></p><p>FR : {e(settings['association_name'])}</p></div>
+<h1>TRANSMITTAL SLIP</h1><p class="ts-date">Date: <strong>{e(statements.long_date(slip.day))} · {e(BATCH_WORDS[slip.batch])}</strong></p></header>
+<div class="ts-cols"><div>
+<table class="ts-box"><thead><tr><th>PARTICULARS:</th><th></th><th class="ts-rcv">Recvd by:</th></tr></thead><tbody>{water}
+{_total('Total Water', slip.water.total)}</tbody></table>
+<table class="ts-box"><tbody>{''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.misc.rows)}
+{_total('Total Miscellaneous', slip.misc.total)}{misc_methods}</tbody></table>
+<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p>Prepared by: <strong>{e(prepared_by)}</strong></p></div>
+</div><div>{right}</div></div>
 </section>"""
 
 
-def _group(title, rows):
-    return f'<tr class="ts-group"><td colspan="3">{ui.esc(title)}</td></tr>{rows}'
+BATCH_WORDS = {'day': 'AM & PM', 'am': 'AM', 'pm': 'PM'}   # as the office writes it beside the date
 
 
-def _rows(rows, indent=False):
+def _box(title, tone, rows):
+    return f'<table class="ts-box"><thead><tr><th class="{tone}" colspan="2">{ui.esc(title)}</th><th class="ts-rcv"></th></tr></thead><tbody>{rows}</tbody></table>'
+
+
+def _line(label, cents, *, receipt=False, indent=False, split=False):
+    """One row of a box. `split` draws a line above it: how the money came in, below what it paid (the dues box)."""
     css = ' class="ts-indent"' if indent else ''
-    return ''.join(f'<tr><td{css}>{ui.esc(label)}</td><td class="num">{_figure(cents)}</td><td></td></tr>' for label, cents in rows)
+    row = ' class="ts-split"' if split else ''
+    return (f'<tr{row}><td{css}>{ui.esc(label)}</td><td class="num">{_figure(cents)}</td>'
+            f'<td class="ts-rcv{" ts-sign" if receipt else ""}"></td></tr>')
 
 
-def _methods(fund, indent=False):
-    """Cash, check and bank transfer or GCash of a fund. Under a list of kinds (indent) they get a "Paid by" line, so they
-    are not read as more kinds."""
-    shown = [(label, fund.methods.get(key, 0)) for key, label in transmittal.METHOD_GROUPS.items() if key != 'other' or fund.methods.get(key)]
-    return ('<tr class="ts-sub"><td colspan="3">Paid by</td></tr>' if indent else '') + _rows(shown, indent)
+def _methods(fund, shown_empty=3):
+    """[(key, words, cents)] for cash, check and bank transfer or GCash. Fees, water and dues list all three, as the paper
+    does; a box with room for fewer lines (`shown_empty`) lists only what came in, or its first line when nothing did."""
+    rows = [(key, METHOD_WORDS[key], fund.methods.get(key, 0)) for key in transmittal.METHOD_GROUPS
+            if key != 'other' or fund.methods.get(key)]
+    if shown_empty >= 3:
+        return rows
+    paid = [row for row in rows if row[2]]
+    return paid or rows[:shown_empty]
 
 
-def _total(label, cents):
-    return f'<tr class="dc-total"><td>{ui.esc(label)}</td><td class="num">{_figure(cents)}</td><td></td></tr>'
+def _total(label, cents, *, when=True):
+    return f'<tr class="ts-total"><td>{ui.esc(label)}</td><td class="num">{_figure(cents)}</td><td class="ts-rcv"></td></tr>' if when else ''
 
 
 def _figure(cents):

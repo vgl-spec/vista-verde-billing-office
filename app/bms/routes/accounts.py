@@ -331,6 +331,7 @@ def account_detail(req):
     actions = ui.join([
         '' if is_archived else ui.button_link(f'/payments/cashier?account={account_id}', 'Record payment'),
         '' if is_archived else ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
+        ui.button_link(f'/accounts/{account_id}/balance', 'How the balance was reached', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/edit', 'Edit details', kind='secondary') if can_edit else '',
         ui.button_link(f'/activity?record=account:{account_id}', 'History', kind='secondary') if req.user['role'] == 'admin' else '',
     ])
@@ -346,7 +347,8 @@ def account_detail(req):
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
         ui.figures([_balance_figure(balance)]),
-        ui.section('Account ledger', _ledger_table(rows), lead=_ledger_lead(len(rows))),
+        ui.section('Account ledger', _ledger_table(rows), lead=_ledger_lead(len(rows))
+                   + ' To check it against an Excel statement, open How the balance was reached.'),
         ui.section('Water meters', ui.table(
             ['Meter no.', 'Installed', 'Removed', 'Starting reading'],
             [[ui.copyable(m['meter_no']), statements.long_date(m['installed_on']) or '—', statements.long_date(m['removed_on']) or '—', m['start_reading'] or '—'] for m in meters],
