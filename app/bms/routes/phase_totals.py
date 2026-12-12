@@ -449,7 +449,7 @@ def print_year_sheet(req):
 <h1>{e(SHEET_TITLES[measure])} {e(sheet.year)}</h1></div></header>
 <table class="ys-table{' ys-money' if measure == 'cents' else ''}"><thead><tr><th></th><th>MONTH</th>{headings}</tr></thead><tbody>{rows}</tbody></table>
 {note}
-<div class="ys-sign"><div><p>PREPARED BY:</p><p class="ys-line">{e(req.user['display_name'])}</p></div>
+<div class="ys-sign"><div><p>CHECKED BY:</p><p class="ys-line">&nbsp;</p></div>
 <div><p>NOTED BY:</p><p class="ys-line">&nbsp;</p><p>{e(NOTED_BY)}</p></div></div>
 </section>"""
     back = f'{PAGE}?' + urlencode({'year': sheet.year})
@@ -480,8 +480,8 @@ def year_sheet_download(req):
             ['', '', xlsx.Cell(f'{SHEET_TITLES[measure]} {sheet.year}', 'title')], [],
             [xlsx.Cell(text, 'table_head') for text in ('', 'MONTH', *heads)]]
     rows += [[xlsx.Cell(number, 'box'), xlsx.Cell(months, 'box'), *map(cell, figures)] for number, months, figures in grid]
-    rows += [[], ['', 'Red: not the same as the office’s Excel sheet.'], [], ['', 'PREPARED BY:', '', '', '', 'NOTED BY:'], [],
-             ['', req.user['display_name'], '', '', '', '____________________'], ['', '', '', '', '', NOTED_BY]]
+    rows += [[], ['', 'Red: not the same as the office’s Excel sheet.'], [], ['', 'CHECKED BY:', '', '', '', 'NOTED BY:'], [],
+             ['', '____________________', '', '', '', '____________________'], ['', '', '', '', '', NOTED_BY]]
     phase_width = 10 if measure == 'm3' else 14
     book = xlsx.workbook([xlsx.Sheet(f'{sheet.year} {"CONSUMPTION" if measure == "m3" else "AMOUNT"}', rows,
                                      widths=(4, 28, *[phase_width] * len(sheet.phases), 17, 15, 20, 15, 15, 15), landscape=True)])

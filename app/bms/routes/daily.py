@@ -151,14 +151,14 @@ def print_daily(req):
 <h1>Daily collection report: {e(label)}</h1><p>{e(statements.weekday_date(day))}</p></header>
 {_print_table(fund, sheets[fund])}
 <div class="dc-foot">{_print_methods(sheets[fund])}{_print_counts(counts.get(fund))}
-<div class="dc-sign"><p>Prepared by</p><p class="dc-line">{e(req.user['display_name'])}</p><p>Received by</p><p class="dc-line">&nbsp;</p></div></div>
+<div class="dc-sign"><p>Checked by</p><p class="dc-line">&nbsp;</p><p>Received by</p><p class="dc-line">&nbsp;</p></div></div>
 </section>""")
     if paid_out:
         pages.append(f"""<section class="doc doc-page dc-sheet">
 <header class="dc-head"><p class="soa-org-name">{e(settings['association_name'])}</p>
 <h1>Cash paid out: vouchers and refunds</h1><p>{e(statements.weekday_date(day))}</p></header>
 {_print_paid_out(paid_out)}
-<div class="dc-foot"><div class="dc-sign"><p>Prepared by</p><p class="dc-line">{e(req.user['display_name'])}</p><p>Approved by</p><p class="dc-line">&nbsp;</p></div></div>
+<div class="dc-foot"><div class="dc-sign"><p>Checked by</p><p class="dc-line">&nbsp;</p><p>Approved by</p><p class="dc-line">&nbsp;</p></div></div>
 </section>""")
     toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([CASHIER_CRUMB, DAILY_CRUMB, "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'

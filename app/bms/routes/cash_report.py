@@ -68,7 +68,7 @@ def _transmittal_tab(req):
                   f'gate collection of {days}: every day since the last day with receipts, so a weekend goes with Monday. '
                   'Change "Gate collection from" to carry other days.', 'info',
                   action=ui.button_link(f'{HOME}/transmittal/print?{query}', 'Print the slip')),
-        ui.raw(f'<div class="table-wrap">{slip_html(slip, settings, req.user["display_name"])}</div>'),
+        ui.raw(f'<div class="table-wrap">{slip_html(slip, settings)}</div>'),
     ])
 
 
@@ -82,7 +82,7 @@ def print_transmittal(req):
     toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([REPORTS_CRUMB, ("Cash out", back), "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'
                f'<a class="btn btn-secondary" href="{ui.esc(back)}">Back</a></div>')
-    return Response(200, ui.document('Transmittal slip', ui.raw(toolbar + slip_html(slip, settings, req.user['display_name'])))
+    return Response(200, ui.document('Transmittal slip', ui.raw(toolbar + slip_html(slip, settings)))
                     .encode('utf-8'))
 
 
@@ -118,7 +118,7 @@ FORM_WORDS = {
 METHOD_WORDS = {'cash': 'CASH', 'check': 'CHECK', 'transfer': 'Bank Transfer/GCash', 'other': 'Other'}
 
 
-def slip_html(slip, settings, prepared_by):
+def slip_html(slip, settings):
     """The slip as printed (half a sheet, the office's form: particulars on the left, the breakdowns on the right), also
     shown on the report page. The figures are transmittal.build's; only the words and boxes follow the paper."""
     e = ui.esc
@@ -157,8 +157,7 @@ def slip_html(slip, settings, prepared_by):
 {_total('Total Water', slip.water.total)}</tbody></table>
 <table class="ts-box"><tbody>{''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.misc.rows)}
 {_total('Total Miscellaneous', slip.misc.total)}{misc_methods}</tbody></table>
-<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p class="ts-people"><span>Prepared by: <strong>{e(prepared_by)}</strong></span>
-<span>Checked by: <span class="ts-blank"></span></span></p></div>
+<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p>Checked by: <span class="ts-blank"></span></p></div>
 </div><div>{right}</div></div>
 </section>"""
 

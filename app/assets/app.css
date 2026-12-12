@@ -1342,8 +1342,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .ts-box th { -webkit-print-color-adjust: exact; print-color-adjust: exact; color: var(--ts-ink); }
 .ts-foot { font-size: 0.8rem; }
 .ts-foot p { margin: 0.15rem 0 0; }
-.ts-people { display: flex; flex-wrap: wrap; gap: 0.4rem 1.5rem; }
-.ts-blank { display: inline-block; width: 38mm; border-bottom: 1px solid var(--ts-ink); }
+.ts-blank { display: inline-block; width: 60mm; border-bottom: 1px solid var(--ts-ink); }
 .ts-batch { display: flex; justify-content: flex-end; gap: 0.6rem; }
 .ts-mark { font-size: 1.5rem; font-weight: 700; line-height: 1; padding: 0.1rem 0.35rem; border: 2px solid transparent; border-radius: 50%; }
 .ts-mark.is-circled { border-color: var(--ts-ink); }
