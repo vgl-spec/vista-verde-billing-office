@@ -38,7 +38,8 @@ _GROUPS = ((1_000_000_000, 'Billion'), (1_000_000, 'Million'), (1_000, 'Thousand
 
 def pesos_in_words(cents):
     """Centavos -> the amount as the office writes it on receipts: 112304 -> 'One Thousand One Hundred Twenty-Three
-    Pesos & 04/100'; whole pesos have no centavo part (80000 -> 'Eight Hundred Pesos')."""
+    Pesos and 04/100'; whole pesos have no centavo part (80000 -> 'Eight Hundred Pesos'). "and", never "&": the office's
+    LX-310 prints a small "&" like "%" (photo, 2026-12-12: "% 56/100 ONLY")."""
     if cents < 0:
         raise ValueError('A receipt amount is never negative.')
     whole, fraction = divmod(cents, 100)
@@ -49,7 +50,7 @@ def pesos_in_words(cents):
             parts.append(_under_thousand(group) + (f' {name}' if name else ''))
     words = ' '.join(parts) or 'Zero'
     pesos = f"{words} Peso{'' if cents // 100 == 1 else 's'}"
-    return f'{pesos} & {fraction:02d}/100' if fraction else pesos
+    return f'{pesos} and {fraction:02d}/100' if fraction else pesos
 
 
 def _under_thousand(number):

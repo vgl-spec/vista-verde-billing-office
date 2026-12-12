@@ -50,29 +50,35 @@ def _vouchers_tab(req, tab):
 
 
 def _transmittal_tab(req):
-    day, batch = _slip_query(req)
+    day, batch, gate_from = _slip_query(req)
     with db.connect() as c:
-        slip = transmittal.build(c, day, batch)
+        first_gate_day = gate_from or transmittal.gate_start(c, day)
+        slip = transmittal.build(c, day, batch, first_gate_day)
         settings = statements.office_settings(c)
-    query = urlencode({'date': day, 'batch': batch})
+    # The box stays empty unless a day was chosen, so changing only "Day" never carries an old first gate day along.
+    query = urlencode({'date': day, 'batch': batch, **({'gate_from': gate_from} if gate_from else {})})
+    days = 'that day' if first_gate_day == day else f'{statements.long_date(first_gate_day)} to {statements.long_date(day)}'
     return ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="tab" value="transmittal">'),
         ui.field('Day', 'date', type='date', value=day),
         ui.select('Batch', 'batch', list(transmittal.BATCHES.items()), value=batch),
+        ui.field('Gate collection from', 'gate_from', type='date', value=gate_from or '', required=False),
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>'),
-        ui.notice('Morning is every receipt saved before 12 noon, afternoon the rest. The gate collection is on the afternoon '
-                  'and whole day slips.', 'info', action=ui.button_link(f'{HOME}/transmittal/print?{query}', 'Print the slip')),
+        ui.notice(f'Morning is every receipt saved before 12 noon, afternoon the rest. The afternoon and whole day slips carry the '
+                  f'gate collection of {days}: every day since the last day with receipts, so a weekend goes with Monday. '
+                  'Change "Gate collection from" to carry other days.', 'info',
+                  action=ui.button_link(f'{HOME}/transmittal/print?{query}', 'Print the slip')),
         ui.raw(f'<div class="table-wrap">{slip_html(slip, settings, req.user["display_name"])}</div>'),
     ])
 
 
 @route('GET', f'{HOME}/transmittal/print', roles=REPORT_ROLES)
 def print_transmittal(req):
-    day, batch = _slip_query(req)
+    day, batch, gate_from = _slip_query(req)
     with db.connect() as c:
-        slip = transmittal.build(c, day, batch)
+        slip = transmittal.build(c, day, batch, gate_from)
         settings = statements.office_settings(c)
-    back = f"{HOME}?{urlencode({'tab': 'transmittal', 'date': day, 'batch': batch})}"
+    back = f"{HOME}?{urlencode({'tab': 'transmittal', 'date': day, 'batch': batch, **({'gate_from': gate_from} if gate_from else {})})}"
     toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([REPORTS_CRUMB, ("Cash out", back), "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'
                f'<a class="btn btn-secondary" href="{ui.esc(back)}">Back</a></div>')
@@ -81,14 +87,26 @@ def print_transmittal(req):
 
 
 def _slip_query(req):
-    day = req.query.get('date', '') or db.today()
+    """(day, batch, first gate day or None for the default)."""
+    day = _real_day(req.query.get('date', '') or db.today())
+    gate_from = req.query.get('gate_from', '').strip()
+    if gate_from:
+        gate_from = _real_day(gate_from)
+        if gate_from > day:
+            raise UserError('"Gate collection from" is after the day of the slip. Choose a day on or before it.')
+        if (date.fromisoformat(day) - date.fromisoformat(gate_from)).days >= transmittal.MAX_GATE_DAYS:
+            raise UserError(f'One slip carries the gate collection of at most {transmittal.MAX_GATE_DAYS} days.')
+    return day, req.list_filter('batch', tuple(transmittal.BATCHES), default='day'), gate_from or None
+
+
+def _real_day(text):
     try:
-        if not DATE_PATTERN.fullmatch(day):
+        if not DATE_PATTERN.fullmatch(text):
             raise ValueError
-        date.fromisoformat(day)
+        date.fromisoformat(text)
     except ValueError:
         raise UserError('Choose a real day.') from None
-    return day, req.list_filter('batch', tuple(transmittal.BATCHES), default='day')
+    return text
 
 
 # The office's own slip (Lucille, 2026-12-12: "the half of the paper in size", same layout): its printed words.
@@ -109,7 +127,10 @@ def slip_html(slip, settings, prepared_by):
     misc_methods = ''.join(_line(f'- {label}', cents, receipt=True, indent=True) for _, label, cents in _methods(slip.misc))
     right = ''.join([
         _box('Water coll. Breakdown:', 'ts-yellow', ''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.water.rows)),
-        _box('Gate Collection:', 'ts-blue', _line('Gate collection', slip.gate_cents, receipt=True)),
+        # Office, 2026-12-12: two days or more of gate money can go in one deposit, one row per day; the boxes below move down.
+        _box('Gate Collection:', 'ts-blue', (''.join(_line(statements.long_date(day), cents, receipt=True) for day, cents in slip.gate)
+                                             or _line('Gate collection', 0, receipt=True))
+             + _total('Total gate', slip.gate_cents, when=len(slip.gate) > 1)),
         _box('CASH BOND:', 'ts-orange', ''.join(_line(label, cents, receipt=True) for _, label, cents in _methods(slip.cash_bond, shown_empty=1))
              + _total('Total cash bond', slip.cash_bond.total, when=len(_methods(slip.cash_bond, shown_empty=1)) > 1)),
         # Lucille (2026-12-11): "After Cash Bond pls add Others (for deposits not income related)", on every slip.
@@ -130,18 +151,23 @@ def slip_html(slip, settings, prepared_by):
                     f'<strong>Cash to deposit {_figure(methods["cash"] - slip.paid_out_cents)}</strong></p>')
     return f"""<section class="doc ts-slip">
 <header class="ts-head"><div><p>TO : <strong>{e(transmittal.BANK)}</strong></p><p>FR : {e(settings['association_name'])}</p></div>
-<h1>TRANSMITTAL SLIP</h1><p class="ts-date">Date: <strong>{e(statements.long_date(slip.day))} · {e(BATCH_WORDS[slip.batch])}</strong></p></header>
+<h1>TRANSMITTAL SLIP</h1><div class="ts-date"><p>Date: <strong>{e(statements.long_date(slip.day))}</strong></p>{_batch_marks(slip.batch)}</div></header>
 <div class="ts-cols"><div>
 <table class="ts-box"><thead><tr><th>PARTICULARS:</th><th></th><th class="ts-rcv">Recvd by:</th></tr></thead><tbody>{water}
 {_total('Total Water', slip.water.total)}</tbody></table>
 <table class="ts-box"><tbody>{''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.misc.rows)}
 {_total('Total Miscellaneous', slip.misc.total)}{misc_methods}</tbody></table>
-<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p>Prepared by: <strong>{e(prepared_by)}</strong></p></div>
+<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p class="ts-people"><span>Prepared by: <strong>{e(prepared_by)}</strong></span>
+<span>Checked by: <span class="ts-blank"></span></span></p></div>
 </div><div>{right}</div></div>
 </section>"""
 
 
-BATCH_WORDS = {'day': 'AM & PM', 'am': 'AM', 'pm': 'PM'}   # as the office writes it beside the date
+def _batch_marks(batch):
+    """AM and PM printed large (office, 2026-12-12: "lakihan, bibilugan lang nila"): the batch chosen is circled; a whole
+    day slip circles neither, so staff circle by hand."""
+    return ('<p class="ts-batch">' + ''.join(f'<span class="ts-mark{" is-circled" if batch == key else ""}">{word}</span>'
+                                             for key, word in (('am', 'AM'), ('pm', 'PM'))) + '</p>')
 
 
 def _box(title, tone, rows):

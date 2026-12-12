@@ -3,7 +3,9 @@ and bank transfer or GCash, with water and dues money split the way she books it
 (funds.day_sheets), so it always agrees with Daily collections. Reads only.
 
 A day goes to the bank in two batches. A receipt saved before noon (office time) is in the morning batch, the rest in
-the afternoon batch. The gate collection is one amount a day, so it rides the afternoon batch and the whole day.
+the afternoon batch. The gate collection is one amount a day, so it rides the afternoon batch and the whole day. A slip
+takes the gate collection of every day since the last day with receipts (office, 2026-12-12: two days or more go to the
+bank together, a weekend with Monday), one row per day; the person can choose the first day.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -15,6 +17,7 @@ BANK = 'EASTWEST - NOVALICHES'
 BATCHES = {'day': 'Whole day', 'am': 'Morning (AM)', 'pm': 'Afternoon (PM)'}
 NOON = 12
 GATE_BATCHES = ('day', 'pm')
+MAX_GATE_DAYS = 31     # the gate days one slip can carry: a month, never a whole history by a typing slip
 # How the money came in, as the slip's rows. A bank transfer and GCash are one row on the office's slip.
 METHOD_GROUPS = {'cash': 'Cash', 'check': 'Check', 'transfer': 'Bank transfer / GCash', 'other': 'Other'}
 _GROUP_OF = {'cash': 'cash', 'check': 'check', 'bank': 'transfer', 'gcash': 'transfer'}
@@ -52,8 +55,12 @@ class Slip:
     misc: Fund
     cash_bond: Fund
     deposits: Fund          # deposits that are not income, one row per receipt: the accountant gives each back by it
-    gate_cents: int
+    gate: list              # [(business day, centavos)] of the gate collection carried by this slip, oldest first
     paid_out: list          # cash vouchers and refunds paid with the drawer's cash in this batch
+
+    @property
+    def gate_cents(self):
+        return sum(cents for _, cents in self.gate)
 
     @property
     def methods(self):
@@ -69,18 +76,30 @@ class Slip:
         return sum(row['amount_cents'] for row in self.paid_out)
 
 
-def build(c, day, batch):
-    """The slip of one day's batch ('day', 'am' or 'pm')."""
+def build(c, day, batch, gate_from=None):
+    """The slip of one day's batch ('day', 'am' or 'pm'). Its gate collection runs from `gate_from` (default:
+    gate_start) to `day`, on the afternoon and whole day slips only."""
     if batch not in BATCHES:
         raise ValueError(f'Unknown batch {batch!r}.')
     sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch)] for fund, lines in funds.day_sheets(c, day).items()}
-    standing_gate = gate.on_day(c, day) if batch in GATE_BATCHES else None
+    gate_days = []
+    if batch in GATE_BATCHES:
+        gate_days = [(row['business_date'], row['amount_cents']) for row in reversed(gate.between(c, gate_from or gate_start(c, day), day))
+                     if row['status'] == 'posted']
     current = _statement_period_on(c, day)
     bonds = [line for line in sheets['cash_bond'] if line.kind != ledger.DEPOSIT]
     return Slip(day, batch, _water(sheets['water'], current), _dues(sheets['dues']), _misc(sheets['misc']),
                 _methods_only(bonds), _deposits([line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]),
-                standing_gate['amount_cents'] if standing_gate else 0,
+                gate_days,
                 [row for row in cash_out.of_day(c, day) if row['source'] == 'drawer' and is_in_batch(row['created_at'], batch)])
+
+
+def gate_start(c, day):
+    """The first day whose gate collection rides `day`'s slip: the day after the last earlier day with a receipt (that day's
+    own slip took its gate money), or `day` itself. Never more than MAX_GATE_DAYS back."""
+    earliest = (date.fromisoformat(day) - timedelta(days=MAX_GATE_DAYS - 1)).isoformat()
+    last = c.scalar("SELECT MAX(paid_on) FROM payments WHERE status = 'posted' AND paid_on < ? AND paid_on >= ?", (day, earliest))
+    return (date.fromisoformat(last) + timedelta(days=1)).isoformat() if last else day
 
 
 def is_in_batch(recorded_at, batch):

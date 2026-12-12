@@ -1268,12 +1268,18 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .ts-box th { -webkit-print-color-adjust: exact; print-color-adjust: exact; color: var(--ts-ink); }
 .ts-foot { font-size: 0.8rem; }
 .ts-foot p { margin: 0.15rem 0 0; }
-@media screen and (max-width: 767px) { .ts-cols, .ts-head { grid-template-columns: 1fr; } .ts-head h1, .ts-date { text-align: left; } }
+.ts-people { display: flex; flex-wrap: wrap; gap: 0.4rem 1.5rem; }
+.ts-blank { display: inline-block; width: 38mm; border-bottom: 1px solid var(--ts-ink); }
+.ts-batch { display: flex; justify-content: flex-end; gap: 0.6rem; }
+.ts-mark { font-size: 1.5rem; font-weight: 700; line-height: 1; padding: 0.1rem 0.35rem; border: 2px solid transparent; border-radius: 50%; }
+.ts-mark.is-circled { border-color: var(--ts-ink); }
+@media screen and (max-width: 767px) { .ts-cols, .ts-head { grid-template-columns: 1fr; } .ts-head h1, .ts-date { text-align: left; } .ts-batch { justify-content: flex-start; } }
 @media print {
   .ts-slip { font-size: 7.5pt; line-height: 1.35; padding-bottom: 2mm; border-bottom: 1px dashed var(--ts-ink); }
   .doc .ts-box th, .doc .ts-box td { padding-top: 0; padding-bottom: 0; }
   .ts-head h1 { font-size: 11pt; }
   .ts-foot { font-size: 7pt; }
+  .ts-mark { font-size: 15pt; }
 }
 @media screen { .dc-scroll { overflow-x: auto; } }
 .letter p + p { margin-top: 0.6rem; }
