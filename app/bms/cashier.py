@@ -202,6 +202,12 @@ def last_receipt_no(c, receipt_type, purpose):
 
 # --- water ----------------------------------------------------------------------------------------------
 
+def takes_water_payment(c, account_id, owed_cents):
+    """Whether the cashier offers Water Bills for this homeowner. One who pays monthly dues only has the dues and the fees
+    (office, 2026-12-12), except while an old water bill is still owed: that money must stay payable."""
+    return owed_cents > 0 or bool(c.scalar(f'SELECT 1 FROM accounts a WHERE a.id = ? AND {billing.HAS_WATER}', (account_id,)))
+
+
 def water_owed(aging, period):
     """{part: centavos still owed} for the five boxes of a water receipt."""
     owed = dict.fromkeys(ledger.WATER_PARTS, 0)

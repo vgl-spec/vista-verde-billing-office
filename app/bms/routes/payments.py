@@ -74,7 +74,7 @@ def cashier_page(req):
             tab = req.list_filter('tab', PAY_PURPOSES, default='bill')
             return req.page('Cashier', ui.join([banner, _name_later_card(req, c, tab)]), active='payments')
         if account_id:
-            tab = req.list_filter('tab', PAY_PURPOSES, default='bill')
+            tab = req.list_filter('tab', PAY_PURPOSES, default='bill')   # _account_card: dues when there is no water tab
             account = c.one('SELECT * FROM accounts WHERE id = ? AND is_hidden = 0', (account_id,))
             if account is None:
                 raise NotFound('That homeowner was not found.')
@@ -138,8 +138,11 @@ def _account_card(req, c, account, tab):
     paid_through = max(dues_paid_through(entries, aging), prepaid)
     owed = {purpose: sum(ch.open_cents for ch in aging.open_charges if ch.purpose == purpose) for purpose in PAY_PURPOSES}
     water = cashier.water_owed(aging, current)
+    takes_water = cashier.takes_water_payment(c, account['id'], owed['bill'])
+    if tab == 'bill' and not takes_water:
+        tab = 'dues'
     tabs = ui.tabs([{'label': label, 'href': '/payments/cashier?' + urlencode({'account': account['id'], 'tab': key}),
-                     'current': key == tab, 'dot': owed[key] > 0} for key, label in PAY_PURPOSES.items()])
+                     'current': key == tab, 'dot': owed[key] > 0} for key, label in PAY_PURPOSES.items() if takes_water or key != 'bill'])
     fields = [ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'
                      f'<input type="hidden" name="purpose" value="{ui.esc(tab)}">')]
     start = cashier.dues_start(c, account['id'])
@@ -155,14 +158,16 @@ def _account_card(req, c, account, tab):
     open_charges = [ch for ch in aging.open_charges if ch.purpose == tab]
     open_rows = [[ledger.WATER_PARTS[ledger.water_part(ch, current)] if tab == 'bill' else PAY_PURPOSES[tab],
                   statements.describe_open_charge(ch), ui.money(ch.open_cents)] for ch in open_charges]
-    facts = [('Last statement', last_text), ('Status', account['status'].title()),
+    facts = [*([('Last statement', last_text)] if takes_water else [('Water from the HOA', 'No: monthly dues and misc only')]),
+             ('Status', account['status'].title()),
              ('Monthly dues paid through', statements.month_label(statements.dues_month(paid_through)) if paid_through else 'No dues paid yet')]
     return ui.join([
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}",
                    actions=ui.button_link('/payments/cashier', 'Different homeowner', kind='secondary'), crumbs=[CASHIER_CRUMB, account['name']]),
         office_notes(account), _unissued_notice(c, account),
         ui.figures([('Balance', str(ui.money(abs(balance))), balance_note)]
-                   + [(label, str(ui.money(water[part]))) for part, label in ledger.WATER_PARTS.items() if water[part] or part in ('current', 'previous', 'old')]
+                   + [(label, str(ui.money(water[part]))) for part, label in ledger.WATER_PARTS.items()
+                      if takes_water and (water[part] or part in ('current', 'previous', 'old'))]
                    + [('Monthly dues', str(ui.money(owed['dues'])))]),
         ui.facts(facts),
         tabs,
@@ -564,6 +569,9 @@ def _record_payment(req, c):
         account = c.one('SELECT id, name, account_no FROM accounts WHERE id = ? AND is_hidden = 0', (req.form.get('account_id', ''),))
         if account is None:
             raise UserError('Choose the homeowner again; that account was not found.')
+        if purpose == 'bill' and not cashier.takes_water_payment(c, account['id'], _water_still_owed(c, account['id'])):
+            raise UserError(f"{account['name']} has no water from the HOA: take the payment on Monthly Dues or Miscellaneous. If they do "
+                            'have water, set "Water from the HOA" to Yes on their page first.')
     recorded = _recorded_already(c, receipt_type, receipt_no, account, payer_name)
     if recorded:
         # A second payment would only hide the first one; show the recorded receipt instead.
@@ -606,6 +614,11 @@ def _record_payment(req, c):
         target += f'?with={dues_id}'
         message = f"{ui.money(saved)} for water and {ui.money(dues_cents)} for monthly dues saved for {account['name']}."
     return Redirect(target, ('success', message))
+
+
+def _water_still_owed(c, account_id):
+    aging = ledger.fifo_open_charges(cashier.account_entries(c, account_id))
+    return sum(charge.open_cents for charge in aging.open_charges if charge.purpose == 'bill')
 
 
 _NUMBER_SQL = ('SELECT p.id, p.account_id, p.status, p.receipt_no, p.amount_cents, p.paid_on, p.payer_name, '

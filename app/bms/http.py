@@ -195,8 +195,9 @@ class Request:
     def secure_cookies(self):
         return self.app.config.cookie_secure
 
-    def page(self, title, body, *, active='', dots=None, status=200, flash=None, live=True, layout_href=''):
-        """A full page. `live`: the tables whose changes update it in place (True = any record; False = never)."""
+    def page(self, title, body, *, active='', dots=None, status=200, flash=None, live=True, layout_href='', big_view=False):
+        """A full page. `live`: the tables whose changes update it in place (True = any record; False = never).
+        `big_view`: without the menu and the top bar, the page over the whole screen (ui.big_view_link)."""
         alert_count, live_seq = 0, None
         if self.user:
             with db.connect() as c:
@@ -204,7 +205,7 @@ class Request:
                 live_seq = db.latest_change(c) if live else None
         markup = ui.shell(title, body, user=self.user, active=active, alert_count=alert_count,
                           flash=flash or self.flash, dots=dots, path=self.path, live=live, live_seq=live_seq,
-                          layout_href=layout_href)
+                          layout_href=layout_href, big_view=big_view)
         return Response(status, markup.encode('utf-8'))
 
     # Input accessors: every one raises UserError with words the person can act on.
@@ -233,6 +234,10 @@ class Request:
         if value not in allowed:
             raise NotFound(f'That {name} filter is not valid.')
         return value
+
+    @property
+    def is_big_view(self):
+        return self.list_filter('view', ('', 'big'), default='') == 'big'
 
     def checkbox(self, name):
         """A ticked box sends 'yes'; an unticked box sends nothing. Anything else is refused (fail closed)."""

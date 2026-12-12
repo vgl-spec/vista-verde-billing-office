@@ -375,6 +375,7 @@ _NOTHING = 'Nothing was changed by this, so there is nothing to undo.'
 _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
+    'year_sheet.save': 'Read the right workbook again (Reports > Totals per phase): its figures take the place of these.',
     'reading.average': 'Correct the reading on the readings page, or bill the average again from the bill’s page.',
     'payment.excel_days': 'Done by an update: Excel had already counted this receipt. If it had not, void the payment and record it again.',
     'payment.number': 'Done by an update: only the paper name in front of the number was dropped. Nothing else changed.',

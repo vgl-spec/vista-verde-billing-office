@@ -66,6 +66,7 @@
   --ts-ink: #000000;
   --soa-dues: #FFE3C2;       /* highlight behind the monthly dues line */
   --chart-bar: #0A6B24;      /* bars of the report graphs (contrast checked on --surface) */
+  --chart-loss: #D97706;     /* the lost part of a bar; told apart from --chart-bar by colour-blind eyes too (checked) */
 
   --canvas: #FAF9F5;
   --surface: #FFFFFF;
@@ -120,6 +121,7 @@
     --soft: #1F3F28;
   --soa-month: #FF9C93;
   --chart-bar: #35A355;
+  --chart-loss: #FFC98A;
     --ink: #EEF7F0;
     --muted: #B5CDBA;
     --line: #2C4A34;
@@ -151,6 +153,7 @@
   --soft: #1F3F28;
   --soa-month: #FF9C93;
   --chart-bar: #35A355;
+  --chart-loss: #FFC98A;
   --ink: #EEF7F0;
   --muted: #B5CDBA;
   --line: #2C4A34;
@@ -772,6 +775,67 @@ html.sheet-open { overflow: hidden; }
 .bar-fill { fill: var(--chart-bar); clip-path: inset(0 round 0 4px 4px 0); }
 .bar-row:hover .bar-fill { opacity: 0.8; }
 .bar-value { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* A bar of two parts (ui.split_chart): what homeowners used and what was lost of the Maynilad water. */
+.split-first { fill: var(--chart-bar); }
+.split-second { fill: var(--chart-loss); stroke: var(--surface); stroke-width: 2; }
+.split-row:hover .bar-plot { opacity: 0.8; }
+.split-chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; }
+.split-legend { display: flex; gap: 1rem; font-weight: 400; }
+.split-key::before { content: ""; display: inline-block; width: 0.8rem; height: 0.8rem; margin-right: 0.4rem; border-radius: 2px; background: var(--chart-bar); }
+.split-key-second::before { background: var(--chart-loss); }
+.bar-note { display: block; color: var(--muted); font-size: 0.85rem; }
+.chart-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: var(--gap); }
+
+/* The office's yearly sheets (Reports > Totals per phase): a figure that is not the same in the office's Excel sheet is
+   circled in red; one only that sheet has is slanted. */
+.clash { display: inline-block; padding: 0 0.4rem; border: 2px solid var(--danger); border-radius: 999px; }
+.from-excel { font-style: italic; }
+.ys-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem; }
+.year-table .ledger th, .year-table .ledger td { padding-inline: 0.15rem; }
+.year-table .ledger { font-size: 0.78rem; }
+.year-table .grid-sub { font-size: 0.72rem; white-space: normal; }
+.year-table .clash { padding: 0 0.25rem; border-width: 1.5px; }
+/* A report over the whole screen (ui.big_view_link), for a meeting or a projector: no menu, no top bar, and the twelve
+   columns of the year grow with the screen. */
+.app-big .side, .app-big .topbar, .app-big .tabbar, .app-big .subnav { display: none; }
+.app-big .shell { display: block; }
+.app-big main { max-width: none; padding-bottom: 2rem; }
+.app-big .chart-pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+@media screen and (min-width: 900px) {
+  .app-big .year-table .ledger { font-size: max(0.78rem, 1vw); }
+  .app-big .year-table .grid-sub { font-size: 0.85em; }
+  .app-big .year-table .clash { border-width: 2px; }
+}
+.ys-sheet { max-width: 297mm; }
+.ys-head { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-bottom: 0.75rem; text-align: center; }
+.ys-head p, .ys-head h1 { margin: 0; }
+.ys-org { font-weight: 700; text-transform: uppercase; }
+.ys-unit { font-size: 1.1rem; }
+.ys-head h1 { font-size: 1.25rem; }
+.ys-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.ys-table th, .ys-table td { padding: 0.25rem 0.3rem; border: 1px solid var(--ink); }
+.ys-table td.num { text-align: right; white-space: nowrap; }
+.ys-table .ys-no { text-align: center; }
+.ys-table .ys-month { white-space: nowrap; }
+.ys-day { display: inline-block; white-space: nowrap; }
+.ys-table td.ys-loss { font-weight: 700; }
+.ys-table .ys-apart { border-left: 4px double var(--ink); }
+.ys-table .clash { padding: 0 0.2rem; border-width: 1.5px; }
+.ys-note { margin: 0.5rem 0 0; font-size: 0.8rem; }
+.ys-sign { display: flex; justify-content: space-between; gap: 2rem; margin: 1.5rem 2rem 0; }
+.ys-sign p { margin: 0; }
+.ys-line { min-width: 16rem; margin-top: 1.75rem; padding-bottom: 0.15rem; border-bottom: 1px solid var(--ink); font-weight: 700; }
+@media print {
+  .ys-sheet { max-width: none; }
+  .ys-table { font-size: 7.5pt; }
+  /* Fifteen columns of pesos with centavos on one landscape sheet: wider than that, the browser shrinks the whole page. */
+  .ys-money { font-size: 6pt; }
+  .ys-money .ys-month { white-space: normal; }
+  .ys-money th, .ys-money td { padding: 0.25rem 0.1rem; }
+  .ys-money .clash { padding: 0 0.1rem; }
+  .clash { border-color: var(--paper-clash); }
+}
+@media screen and (max-width: 767px) { .ys-sheet { overflow-x: auto; } }
 
 .figures-wrap { overflow: hidden; }
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
@@ -1009,6 +1073,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
     --line-strong: #000000;
     --link: #000000;
     --soa-month: #C62828;
+    --paper-clash: #C62828;
   }
 
   .skip, .side, .topbar, .tabbar, .sheet, .page-actions, .form-actions, .pager, .confirm-panel, .no-print, .flash, .dot, .btn,

@@ -6,7 +6,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cash_out, cashier, db, exports, funds, ledger, payment_details, receipt_numbers, receipts, statements, ui
+from .. import UserError, alerts, audit, billing, cash_out, cashier, db, exports, funds, ledger, payment_details, receipt_numbers, receipts, statements, ui, year_sheets
 from ..http import HttpError, NotFound, Redirect, Response, route
 from ..money import format_reading
 from .accounts import load_phases, phase_field, search_clause
@@ -174,7 +174,8 @@ def _cash_out_section(totals, rows, total):
 @route('GET', '/reports/maynilad', roles=REPORT_ROLES)
 def maynilad_report(req):
     """The Maynilad figures typed on Admin > Maynilad bill, January to December of one year (Jorell, 2026-12-11). Three
-    charts, one per measure, never two scales on one chart."""
+    charts, one per measure, never two scales on one chart. A month nobody typed shows the office's yearly Excel sheet,
+    slanted, when that sheet was brought in (Reports > Totals per phase)."""
     this_year = int(db.today()[:4])
     year = req.query.get('year', '') or str(this_year)
     if not year.isdigit() or not 2000 <= int(year) <= this_year + 1:
@@ -183,7 +184,8 @@ def maynilad_report(req):
         saved = {row['key'][len(billing.BULK_KEY_PREFIX):]: json.loads(row['value']) for row in c.all(
             'SELECT key, value FROM settings WHERE key >= ? AND key <= ?',
             (f'{billing.BULK_KEY_PREFIX}{year}-01', f'{billing.BULK_KEY_PREFIX}{year}-12'))}
-    months = [(f'{year}-{month:02d}', saved.get(f'{year}-{month:02d}') or None) for month in range(1, 13)]
+        excel = {period: year_sheets.maynilad_figures(month) for period, month in year_sheets.load(c, f'{year}-01', f'{year}-12').items()}
+    months = [(period, _with_excel(saved.get(period), excel.get(period))) for period in (f'{year}-{month:02d}' for month in range(1, 13))]
     entered = [(period, figures) for period, figures in months if figures]
     short = statements.short_month
     charts = ui.join([
@@ -191,29 +193,60 @@ def maynilad_report(req):
         ui.bar_chart('Maynilad bill', [(short(p), f['maynilad_bill_cents'], str(ui.money(f['maynilad_bill_cents']))) for p, f in entered]),
         ui.bar_chart('System loss', [(short(p), f['loss_cents'], str(ui.money(f['loss_cents']))) for p, f in entered]),
     ])
+    # The two mother meters have columns only in a year where someone typed them.
+    meters = billing.MOTHER_METERS if any('meters' in figures for _, figures in entered) else ()
     rows = []
     for period, figures in months:
         if not figures:
-            rows.append([statements.month_label(period), '', '', '', '', '', ''])
+            rows.append([statements.month_label(period)] + [''] * (6 + len(meters)))
             continue
         rates = billing.bulk_rates(figures)
-        rows.append([statements.month_label(period), f"{Decimal(figures['maynilad_m3']):,}", ui.money(figures['maynilad_bill_cents']),
-                     f'₱{rates.maynilad_rate}', f"{Decimal(figures['loss_m3']):,}", ui.money(figures['loss_cents']), f'₱{rates.loss_rate}'])
-    foot = ['Total', f"{sum(Decimal(f['maynilad_m3']) for _, f in entered):,}", ui.money(sum(f['maynilad_bill_cents'] for _, f in entered)), '',
+        read = figures.get('meters', {})
+        typed = saved.get(period) or {}
+        rows.append([statements.month_label(period),
+                     *(_typed_or_excel(f'{Decimal(read[key]):,}' if key in read else '', 'meters' in typed) for key, _ in meters),
+                     *(_typed_or_excel(cell, bool(typed)) for cell in (
+                         f"{Decimal(figures['maynilad_m3']):,}", ui.money(figures['maynilad_bill_cents']), f'₱{rates.maynilad_rate}',
+                         f"{Decimal(figures['loss_m3']):,}", ui.money(figures['loss_cents']), f'₱{rates.loss_rate}'))])
+    foot = ['Total', *(f"{sum(Decimal(f.get('meters', {}).get(key, 0)) for _, f in entered):,}" for key, _ in meters),
+            f"{sum(Decimal(f['maynilad_m3']) for _, f in entered):,}", ui.money(sum(f['maynilad_bill_cents'] for _, f in entered)), '',
             f"{sum(Decimal(f['loss_m3']) for _, f in entered):,}", ui.money(sum(f['loss_cents'] for _, f in entered)), ''] if entered else None
     years = ui.join([ui.raw('<form class="form filters" method="get" action="/reports/maynilad">'),
                      ui.select('Year', 'year', [str(y) for y in range(this_year + 1, this_year - 6, -1)], value=year),
+                     ui.big_view_field(req.is_big_view),
                      ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
     body = ui.join([
-        ui.heading('Maynilad bill by month', f'January to December {year}', crumbs=[REPORTS_CRUMB, 'Maynilad bill by month']),
+        ui.heading('Maynilad bill by month', f'January to December {year}', crumbs=[REPORTS_CRUMB, 'Maynilad bill by month'],
+                   actions=ui.big_view_link('/reports/maynilad', {'year': year}, req.is_big_view)),
         years,
-        ui.notice('Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill.', 'info')
-        if len(entered) < 12 else '',
-        ui.section('Charts', charts or ui.raw('<p class="muted">Two or more months are needed for a chart.</p>')),
-        ui.section('Each month', ui.table(['Billing month', 'Maynilad m³', 'Maynilad bill', 'Rate per m³', 'System loss m³', 'System loss',
-                                           'Loss per m³'], rows, foot=foot, numeric_cols=range(1, 7), fixed_order=True)),
+        ui.notice('Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill. Slanted figures '
+                  'come from the office’s yearly Excel sheet.' if any(not saved.get(period) for period, _ in entered) else
+                  'Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill.', 'info')
+        if len(saved) < 12 else '',
+        ui.section('Charts', ui.raw(f'<div class="chart-pair">{charts}</div>') if charts else
+                   ui.raw('<p class="muted">Two or more months are needed for a chart.</p>')),
+        ui.section('Each month', ui.join([
+            ui.raw('<div class="dense-table">'),
+            ui.table(['Billing month', *(f'{label} m³' for _, label in meters), 'Maynilad m³', 'Maynilad bill', 'Rate per m³',
+                      'System loss m³', 'System loss', 'Loss per m³'], rows, foot=foot, numeric_cols=range(1, 7 + len(meters)), fixed_order=True),
+            ui.raw('</div>')])),
     ])
-    return req.page('Maynilad bill by month', body, active='reports')
+    return req.page('Maynilad bill by month', body, active='reports', big_view=req.is_big_view)
+
+
+def _with_excel(typed, excel):
+    """The month as typed; the yearly sheet stands in for a month nobody typed, and for mother meters left out of the form when
+    they add up to the total that was typed."""
+    if not typed or not excel:
+        return typed or excel
+    meters = excel.get('meters', {})
+    if 'meters' not in typed and meters and sum(map(Decimal, meters.values())) == Decimal(typed['maynilad_m3']):
+        return {**typed, 'meters': meters}
+    return typed
+
+
+def _typed_or_excel(text, is_typed):
+    return text if is_typed or not text else ui.raw(f'<span class="from-excel">{ui.esc(text)}</span>')
 
 
 # --- penalties -------------------------------------------------------------------------------------------------
@@ -689,7 +722,7 @@ def _maynilad_section(bulk, loss_billed, period):
     return ui.section('Maynilad bill and system loss', ui.facts([
         ('Maynilad rate this month', f'₱{bulk.maynilad_rate} per m³'),
         ('System loss rate', f'₱{bulk.loss_rate} per m³'),
-        ('HOA subsidy', f'{bulk.subsidy_percent}%'),
+        *([('HOA subsidy', f'{bulk.subsidy_percent}%')] if bulk.subsidy_percent else []),
         ('Charged to homeowners', f'₱{bulk.charged_loss_rate} per m³'),
         ('System loss billed on issued statements', ui.money(loss_billed)),
     ]), lead=f'From Admin > Maynilad bill for {statements.month_label(period)}.')

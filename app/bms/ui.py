@@ -217,6 +217,18 @@ def button_link(href: str, label: str, *, kind: str = "primary", dot: bool = Fal
     return Safe(f'<a class="btn btn-{kind}" href="{_href(href)}">{_text(label)}{dot_html}</a>')
 
 
+def big_view_link(path: str, query: Mapping, is_big: bool) -> Safe:
+    """The button that opens a report over the whole screen, or closes it again, keeping the other choices of the page."""
+    kept = {name: value for name, value in query.items() if name != "view"} | ({} if is_big else {"view": "big"})
+    return button_link(f"{path}?{urlencode(kept)}", "Close full screen" if is_big else "Full screen",
+                       kind="primary" if is_big else "secondary")
+
+
+def big_view_field(is_big: bool) -> Safe:
+    """Keeps the big view when a filter form on it is sent."""
+    return Safe('<input type="hidden" name="view" value="big">' if is_big else "")
+
+
 def empty(text: str, action: str = "") -> Safe:
     """Empty state. `action` is trusted markup, typically a `button_link`."""
     return Safe(_empty_markup(text, action))
@@ -287,6 +299,27 @@ def bar_chart(title: str, rows: Iterable[Sequence]) -> Safe:
                     f'<rect class="bar-fill" width="{float(number * 100 / longest):.2f}%" height="16"/></svg>'
                     f'<span class="bar-value">{_text(shown)}</span></li>')
     return Safe(f'<figure class="bar-chart"><figcaption>{_text(title)}</figcaption><ul>{"".join(bars)}</ul></figure>')
+
+
+def split_chart(title: str, parts: Sequence[str], rows: Iterable[Sequence]) -> Safe:
+    """Horizontal bars of two parts that make a whole, all on one scale: (name, first, second, first as shown, second as
+    shown, note) per bar. `parts` names the two for the legend. Widths are SVG attributes (no inline styles allowed)."""
+    rows = list(rows)
+    longest = max((first + second for _, first, second, *_ in rows), default=0)
+    if len(rows) < 2 or longest <= 0:
+        return Safe('')
+    bars = []
+    for name, first, second, first_shown, second_shown, note in rows:
+        start, width = float(first * 100 / longest), float(second * 100 / longest)
+        words = f'{_text(name)}: {_text(parts[0])} {_text(first_shown)}, {_text(parts[1])} {_text(second_shown)} ({_text(note)})'
+        bars.append(f'<li class="bar-row split-row" title="{words}"><span class="bar-name">{_text(name)}</span>'
+                    f'<svg class="bar-plot" width="100%" height="16" aria-hidden="true">'
+                    f'<rect class="split-first" width="{start:.2f}%" height="16"/>'
+                    f'<rect class="split-second" x="{start:.2f}%" width="{width:.2f}%" height="16"/></svg>'
+                    f'<span class="bar-value">{_text(second_shown)}<span class="bar-note">{_text(note)}</span></span></li>')
+    legend = ''.join(f'<span class="split-key split-key-{place}">{_text(part)}</span>' for place, part in zip(('first', 'second'), parts))
+    return Safe(f'<figure class="bar-chart split-chart"><figcaption>{_text(title)}<span class="split-legend">{legend}</span></figcaption>'
+                f'<ul>{"".join(bars)}</ul></figure>')
 
 
 def tabs(items: Iterable[Mapping]) -> Safe:
@@ -866,6 +899,7 @@ def shell(
     live=False,
     live_seq: int | None = None,
     layout_href: str = "",
+    big_view: bool = False,
 ) -> Safe:
     """Full page. `active` is a nav key; `dots` is the set of nav keys that need attention; `path` picks the
     section page to mark as current. `live` (True, or the table names it shows) and `live_seq` (the change
@@ -875,6 +909,7 @@ def shell(
     message or a (kind, message) tuple. `csrf` feeds the Sign out form; if omitted it is read from
     `user['csrf']`, and without either the Sign out button posts an empty token and is rejected.
     `layout_href` adds a stylesheet the app generates itself, as for `document` (the receipt layout editor).
+    `big_view` hides the menu and the top bar so a report fills the screen; the page offers the way back (`big_view_link`).
     """
     if user is None:
         return _public_page(title, body, flash)
@@ -935,7 +970,7 @@ def shell(
 <nav class="sheet-nav" aria-label="More pages">{sheet_links}</nav>
 <div class="sheet-me">{_who(user)}<div class="sheet-actions">{_theme_toggle()}</div>{_signout(token)}
 <a class="btn btn-quiet" href="#main" data-sheet-close>Close menu</a></div></div></div>"""
-    return Safe(f'<!doctype html><html lang="en"><head>{_head(title)}{_layout_link(layout_href)}</head><body class="app"><a class="skip" href="#main">Skip to content</a>{page}</body></html>')
+    return Safe(f'<!doctype html><html lang="en"><head>{_head(title)}{_layout_link(layout_href)}</head><body class="app{' app-big' if big_view else ''}"><a class="skip" href="#main">Skip to content</a>{page}</body></html>')
 
 
 def _live_attrs(live, live_seq) -> str:

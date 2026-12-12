@@ -17,11 +17,12 @@ EXCEL_DAY_ZERO = date(1899, 12, 30)
 
 # name -> index in <cellXfs>. 0, 2 and 3 are what plain values use.
 STYLES = {'': 0, 'head': 1, 'money': 2, 'date': 3, 'title': 4, 'dues': 5, 'dues_money': 6, 'total': 7, 'total_money': 8,
-          'red': 9, 'table_head': 10}
-_MONEY, _DATE = 4, 164
+          'red': 9, 'table_head': 10, 'box': 11, 'box_money': 12, 'box_red': 13, 'box_money_red': 14}
+_THOUSANDS, _MONEY, _DATE = 3, 4, 164
 _STYLE_DETAILS = (  # (number format, font, fill, border, alignment), in the order of STYLES
     (0, 0, 0, 0, ''), (0, 1, 0, 0, ''), (_MONEY, 0, 0, 0, ''), (_DATE, 0, 0, 0, 'left'), (0, 2, 0, 0, ''),
-    (0, 1, 2, 0, ''), (_MONEY, 1, 2, 0, ''), (0, 1, 0, 1, ''), (_MONEY, 1, 0, 1, ''), (0, 3, 0, 0, ''), (0, 1, 3, 2, 'center'))
+    (0, 1, 2, 0, ''), (_MONEY, 1, 2, 0, ''), (0, 1, 0, 1, ''), (_MONEY, 1, 0, 1, ''), (0, 3, 0, 0, ''), (0, 1, 3, 2, 'center'),
+    (_THOUSANDS, 0, 0, 2, ''), (_MONEY, 0, 0, 2, ''), (_THOUSANDS, 3, 0, 2, ''), (_MONEY, 3, 0, 2, ''))
 
 
 @dataclass(frozen=True)

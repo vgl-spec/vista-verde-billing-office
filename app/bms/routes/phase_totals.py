@@ -1,5 +1,7 @@
 """Totals per phase: the office's two yearly sheets ("Total consumption per phase" and "Total amount to collect by
-phase") with every homeowner behind each total, so a person can check any figure against the workbooks.
+phase") with every homeowner behind each total, so a person can check any figure against the workbooks. The office's own
+sheets can be brought in (year_sheets.py): they fill the months the system has no readings for, and every figure that is
+not the same is circled in red.
 
 The amount to collect is the water charge only (no dues, system loss, penalties or old balances), as on the office's
 sheet. Once a draft or an issued bill exists it is that bill's own amount; before that it is worked out from the reading
@@ -8,14 +10,16 @@ who is not closed and whose type is certain).
 """
 import json
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, billing, db, statements, ui, xlsx
-from ..http import NotFound, Response, route
+from .. import UserError, billing, db, statements, ui, xlsx, year_sheets
+from ..http import MAX_BODY_UPLOAD, NotFound, Redirect, Response, route
 from .accounts import load_phases
 from .cycle import plan_for
+from .importer import workbook_problem
 from .reports import REPORT_ROLES, REPORTS_CRUMB
 
 PAGE = '/reports/phase-totals'
@@ -86,23 +90,125 @@ def _usage(row):
 
 # --- the year ---------------------------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class YearMonth:
+    """One billing month of the year's two sheets. m3, cents: {column: year_sheets.Figure}; readings: {phase code: cell of
+    the system, {'m3', 'cents', 'readings', 'without'}}; office: the workbook's figures and where they were read."""
+    period: str
+    m3: dict
+    cents: dict
+    readings: dict
+    office: dict
+
+    def figures(self, measure):
+        return self.m3 if measure == 'm3' else self.cents
+
+
+@dataclass(frozen=True)
+class YearSheet:
+    """Every figure of one year, so the page, the printout and the Excel file always agree."""
+    year: str
+    phases: list
+    months: list        # YearMonth, only the months the system or the workbook has something for
+    without: int        # readings with no amount yet
+
+    def month(self, period):
+        return next((month for month in self.months if month.period == period), None)
+
+    def has_meters(self, measure):
+        return any('meters' in month.figures(measure) for month in self.months)
+
+
 @route('GET', PAGE, roles=REPORT_ROLES)
 def phase_totals(req):
     with db.connect() as c:
-        current_year = billing.current_period(c)[:4]
-        years = sorted({row['y'] for row in c.all('SELECT DISTINCT substr(period, 1, 4) AS y FROM readings')} | {current_year},
-                       reverse=True)
-        year = req.query.get('year') or current_year
-        if year not in years:
-            raise NotFound('There are no readings for that year.')
-        periods = [f'{year}-{month:02d}' for month in range(1, 13)]
-        rows = c.all(_ROWS_SQL.format(extra='', joins='') + 'AND r.period >= ? AND r.period <= ?', (periods[0], periods[-1]))
-        plans = {period: month_plan(c, period) for period in {row['period'] for row in rows}}
-        maynilad = _maynilad_figures(c, periods)
-        phases = load_phases(c, water=True)
-    cells = defaultdict(lambda: {'m3': Decimal(0), 'cents': 0, 'readings': 0, 'without': 0})
+        year, years = _year(req, c)
+        sheet = year_sheet(c, year)
+    is_big = req.is_big_view
+    form = ui.join([
+        ui.raw(f'<form class="form filters" method="get" action="{PAGE}">'),
+        ui.select('Year', 'year', years, value=year), ui.big_view_field(is_big),
+        ui.raw('<div class="form-actions"><button class="btn btn-primary" type="submit">Show</button></div></form>'),
+    ])
+    body = ui.join([
+        ui.heading('Totals per phase', f'{year}. Press a figure to see every homeowner behind it.',
+                   actions=ui.join([ui.big_view_link(PAGE, {'year': year}, is_big),
+                                    '' if is_big else ui.button_link(PAGE + '/compare', 'Compare with an Excel workbook', kind='secondary')]),
+                   crumbs=[REPORTS_CRUMB, 'Totals per phase']),
+        form,
+        _charts(sheet),
+        ui.section('Total consumption per phase', ui.join([_sheet_buttons(year, 'm3'), _year_table(sheet, 'm3', is_big)]),
+                   lead='Cubic metres from the meter readings. Losses: Maynilad less the HOA total. A figure in a red circle is not '
+                        'the same in the office’s Excel sheet. A slanted figure comes from that sheet: the system has no readings '
+                        'for it.'),
+        ui.section('Total amount to collect per phase', ui.join([_sheet_buttons(year, 'cents'), _year_table(sheet, 'cents', is_big)]),
+                   lead='In pesos. The water charge only: no dues, system loss, penalties or old balances. A month without bills '
+                        'yet is worked out from its readings with that month’s water rates, the way its draft bills will be. '
+                        'Variance: the Maynilad bill less the HOA total.'
+                        + ('' if is_big else ' Centavos are left out here; Full screen, the printed sheet and the Excel file have them.')),
+        _meter_section(sheet),
+        ui.notice(f'{sheet.without:,} readings of {year} have no amount yet (type to check first, closed, or a present '
+                  'reading lower than the previous one). They count in the cubic metres; open a phase to see who.', 'warn')
+        if sheet.without else '',
+        _clash_section(sheet),
+        '' if is_big else _upload_section(req),
+    ])
+    return req.page('Totals per phase', body, active='reports', big_view=is_big)
+
+
+@route('POST', PAGE + '/office-sheet', roles=REPORT_ROLES, max_body=MAX_BODY_UPLOAD)
+def save_office_sheet(req, c):
+    """The office's yearly sheets read into the report. The same file again changes nothing (year_sheets.save)."""
+    upload = req.files.get('workbook')
+    if upload is None or not upload.data:
+        raise UserError('Choose the office’s yearly workbook first.')
+    problem = workbook_problem(upload)
+    if problem:
+        raise UserError(problem)
+    months, notes = year_sheets.read_workbook(upload.data, year_sheets.load(c))
+    if not months:
+        raise UserError('The yearly sheets in this workbook have no month filled in. ' + ' '.join(notes))
+    changed = year_sheets.save(c, req.user, months, (upload.filename or 'no name')[:120])
+    periods = sorted({month.period for month in months})
+    words = (f'{len(periods)} months read from the Excel sheets, {statements.month_label(periods[0])} to '
+             f'{statements.month_label(periods[-1])}; {changed} new or changed. ' + ' '.join(notes))
+    return Redirect(f'{PAGE}?' + urlencode({'year': periods[-1][:4]}), ('success', words.strip()))
+
+
+def _upload_section(req):
+    fields = ui.field('Yearly workbook', 'workbook', type='file', attrs='accept=".xlsx,.xlsm"',
+                      hint='The Excel file with the sheets "TOTAL CONSUMPTION PER PHASE" and "TOTAL AMOUNT TO COLLECT BY PHASE". An old '
+                           '.xls: open it in Excel, File, Save As, Excel Workbook (.xlsx).')
+    return ui.section('Bring in the office’s yearly Excel sheet',
+                      ui.form(PAGE + '/office-sheet', req.user['csrf'], fields, 'Read the sheet', multipart=True),
+                      lead='It fills the months the system has no readings for, and marks in red every figure that is not the same. '
+                           'Readings, bills and balances never change.')
+
+
+def _year(req, c):
+    """(the year asked for, every year with readings or a yearly Excel sheet) or 404."""
+    current_year = billing.current_period(c)[:4]
+    years = sorted({row['y'] for row in c.all('SELECT DISTINCT substr(period, 1, 4) AS y FROM readings')} | {current_year}
+                   | {period[:4] for period in year_sheets.load(c)}, reverse=True)
+    year = req.query.get('year') or current_year
+    if year not in years:
+        raise NotFound('There are no readings for that year.')
+    return year, years
+
+
+def year_sheet(c, year):
+    periods = [f'{year}-{month:02d}' for month in range(1, 13)]
+    rows = c.all(_ROWS_SQL.format(extra='', joins='') + 'AND r.period >= ? AND r.period <= ?', (periods[0], periods[-1]))
+    plans = {period: month_plan(c, period) for period in {row['period'] for row in rows}}
+    maynilad = _maynilad_figures(c, periods)
+    office = year_sheets.load(c, periods[0], periods[-1])
+    phases = year_sheets.in_office_order(load_phases(c, water=True))
+    codes = {phase['id']: phase['code'] for phase in phases}
+    readings = defaultdict(lambda: defaultdict(lambda: {'m3': Decimal(0), 'cents': 0, 'readings': 0, 'without': 0}))
     for row in rows:
-        cell = cells[(row['period'], row['phase_id'])]
+        if row['phase_id'] not in codes:
+            continue    # a phase with no HOA water has no column
+        cell = readings[row['period']][codes[row['phase_id']]]
         cell['readings'] += 1
         cell['m3'] += _usage(row)
         cents, _ = water_amount(row, plans[row['period']])
@@ -110,56 +216,158 @@ def phase_totals(req):
             cell['without'] += 1
         else:
             cell['cents'] += cents
-    without = sum(cell['without'] for cell in cells.values())
-    form = ui.join([
-        ui.raw(f'<form class="form filters" method="get" action="{PAGE}">'),
-        ui.select('Year', 'year', years, value=year),
-        ui.raw('<div class="form-actions"><button class="btn btn-primary" type="submit">Show</button></div></form>'),
-    ])
-    body = ui.join([
-        ui.heading('Totals per phase', f'{year}. Press a figure to see every homeowner behind it.',
-                   actions=ui.button_link(PAGE + '/compare', 'Compare with an Excel workbook', kind='secondary'),
-                   crumbs=[REPORTS_CRUMB, 'Totals per phase']),
-        form,
-        ui.section('Total consumption per phase', _year_table(phases, periods, cells, maynilad, year, 'm3'),
-                   lead='Cubic metres from the meter readings. Losses: the Maynilad mother meter less the HOA total.'),
-        ui.section('Total amount to collect per phase', _year_table(phases, periods, cells, maynilad, year, 'cents'),
-                   lead='In pesos. The water charge only: no dues, system loss, penalties or old balances. A month without bills '
-                        'yet is worked out from its readings with that month’s water rates, the way its draft bills will be. '
-                        'Variance: the Maynilad bill less the HOA total.'),
-        ui.notice(f'{without:,} readings of {year} have no amount yet (type to check first, closed, or a present '
-                  'reading lower than the previous one). They count in the cubic metres; open a phase to see who.', 'warn')
-        if without else '',
-    ])
-    return req.page('Totals per phase', body, active='reports')
+    months = [_year_month(period, tuple(codes.values()), readings.get(period, {}), maynilad.get(period), office.get(period, {}))
+              for period in periods if period in readings or maynilad.get(period) or period in office]
+    return YearSheet(year, phases, months, sum(cell['without'] for month in readings.values() for cell in month.values()))
 
 
-def _year_table(phases, periods, cells, maynilad, year, measure):
-    in_m3 = measure == 'm3'
+def _year_month(period, codes, readings, maynilad, office):
+    m3 = {code: cell['m3'] for code, cell in readings.items()}
+    cents = {code: cell['cents'] for code, cell in readings.items()}
+    loss_m3 = loss_cents = None
+    if maynilad:
+        m3 |= {'bulk': Decimal(maynilad['maynilad_m3']), **{key: Decimal(text) for key, text in maynilad.get('meters', {}).items()}}
+        cents['bulk'] = int(maynilad['maynilad_bill_cents'])
+        loss_m3, loss_cents = Decimal(maynilad['loss_m3']), int(maynilad['loss_cents'])
+    excel = {measure: office.get(measure, {}).get('figures', {}) for measure in year_sheets.MEASURES}
+    return YearMonth(period, year_sheets.reconcile(codes, m3, excel['m3'], typed_loss=loss_m3),
+                     year_sheets.reconcile(codes, cents, excel['cents'], typed_loss=loss_cents), readings, office)
+
+
+def _charts(sheet):
+    """Each bar is what Maynilad billed, split into what the homeowners' meters read and the rest, lost. One chart per
+    measure, never two scales on one chart."""
+    charts = []
+    for measure, title, parts in (('m3', 'Maynilad cubic metres', ('Homeowners', 'Losses')),
+                                  ('cents', 'Maynilad bill', ('Homeowners', 'Variance / losses'))):
+        sign, unit = ('', ' m³') if measure == 'm3' else ('₱', '')
+        rows = []
+        for month in sheet.months:
+            figures = month.figures(measure)
+            if 'loss' not in figures:
+                continue
+            hoa, bulk, loss = (figures[column].value for column in ('hoa', 'bulk', 'loss'))
+            rows.append((statements.short_month(month.period), hoa, max(loss, 0), f'{sign}{_shown(hoa, measure)}{unit}',
+                         f'{sign}{_shown(loss, measure)}{unit}', f'{loss * 100 / bulk:.0f}% lost'))
+        charts.append(ui.split_chart(title, parts, rows))
+    shown = ui.join(charts)
+    return ui.section('Where the Maynilad water goes', ui.raw(f'<div class="chart-pair">{shown}</div>')) if str(shown) else ''
+
+
+COLUMN_WORDS = {'hoa': 'HOA total', 'bulk': 'Maynilad', 'meters': 'Gen. Luis + Llano', **dict(billing.MOTHER_METERS)}
+
+
+def _column_words(column, measure):
+    if column == 'loss':
+        return 'Losses' if measure == 'm3' else 'Variance / losses'
+    return COLUMN_WORDS.get(column) or f'Phase {column}'
+
+
+def _clash_section(sheet):
+    """Every figure that differs, with both sides and the difference. A total that is off only because a figure it is
+    added up from is off is left out: it would say the same thing twice."""
+    phase_ids = {phase['code']: phase['id'] for phase in sheet.phases}
     rows = []
-    # Months the system holds nothing for (before it was used) would only be rows of dashes.
-    for period in (period for period in periods if period in maynilad or any((period, phase['id']) in cells for phase in phases)):
-        found = [cells[(period, phase['id'])] if (period, phase['id']) in cells else None for phase in phases]
-        row = [ui.raw(f'{ui.esc(statements.short_month(period))}<span class="grid-sub">{ui.esc(period_covered(period, with_year=False))}</span>')]
-        for phase, cell in zip(phases, found):
-            row.append(_cell_link(cell, period, phase, year, in_m3) if cell else '—')
-        hoa = [cell for cell in found if cell]
-        hoa_total = sum((cell[measure] for cell in hoa), Decimal(0) if in_m3 else 0)
-        figures = maynilad.get(period)
-        bulk = (Decimal(str(figures['maynilad_m3'])) if in_m3 else int(figures['maynilad_bill_cents'])) if figures else None
-        row.append(_shown(hoa_total, in_m3) if hoa else '—')
-        row.append(_shown(bulk, in_m3) if bulk is not None else '—')
-        row.append(_shown(bulk - hoa_total, in_m3) if bulk is not None and hoa else '—')
+    for month in sheet.months:
+        for measure in year_sheets.MEASURES:
+            figures = month.figures(measure)
+            off = {column for column, figure in figures.items() if figure.clashes}
+            for column, figure in figures.items():
+                for where, other in figure.clashes:
+                    if where == year_sheets.EXCEL and ((column == 'hoa' and off & phase_ids.keys())
+                                                       or (column == 'loss' and off - {'loss', 'meters'})):
+                        continue
+                    words = _column_words(column, measure)
+                    if column in month.readings:
+                        href = f'{PAGE}/detail?' + urlencode({'period': month.period, 'phase': phase_ids[column], 'year': sheet.year})
+                        words = ui.raw(f'<a href="{ui.esc(href)}">{ui.esc(words)}</a>')
+                    rows.append([statements.short_month(month.period), 'Cubic metres' if measure == 'm3' else 'Pesos', words,
+                                 _shown(figure.value, measure), f'{where}: {_shown(other, measure)}', _shown(figure.value - other, measure)])
+    if not rows:
+        return ''
+    return ui.section(f'Figures that are not the same ({len(rows):,})', ui.table(
+        ['Billing month', 'Sheet', 'Figure', 'Here', 'The other says', 'Difference'], rows, numeric_cols=(3, 4, 5)),
+        lead='Open a phase to see every homeowner behind it and find the one that differs.')
+
+
+def _sheet_buttons(year, measure):
+    query = urlencode({'year': year, 'measure': measure})
+    return ui.join([ui.raw('<div class="ys-actions">'),
+                    ui.button_link(f'{PAGE}/print?{query}', 'Print this sheet', kind='secondary'),
+                    ui.button_link(f'{PAGE}/sheet.xlsx?{query}', 'Download Excel', kind='secondary'), ui.raw('</div>')])
+
+
+def _year_table(sheet, measure, exact):
+    columns = ('hoa', 'bulk', 'loss')
+    rows = []
+    for month in sheet.months:
+        figures = month.figures(measure)
+        row = [ui.raw(f'{ui.esc(statements.short_month(month.period))}'
+                      f'<span class="grid-sub">{ui.esc(period_covered(month.period, with_year=False))}</span>')]
+        row += [_phase_cell(month, phase, sheet.year, measure, exact) for phase in sheet.phases]
+        row += [_figure_cell(figures.get(column), measure, href=_total_href(month, column, sheet.year), exact=exact)
+                for column in columns]
         rows.append(row)
-    headers = ['Billing month', *[f"Ph {phase['code']}" for phase in phases], 'HOA total', 'Maynilad',
-               'Losses' if in_m3 else 'Variance / losses']
+    headers = ['Billing month', *[f"Ph {phase['code']}" for phase in sheet.phases], 'HOA total', 'Maynilad',
+               _column_words('loss', measure)]
     table = ui.table(headers, rows, numeric_cols=range(1, len(headers)), fixed_order=True,
-                     empty=f'No readings and no Maynilad bill for {year} yet.')
-    return ui.join([ui.raw('<div class="dense-table">'), table, ui.raw('</div>')])
+                     empty=f'No readings and no Maynilad bill for {sheet.year} yet.')
+    return ui.join([ui.raw('<div class="dense-table year-table">'), table, ui.raw('</div>')])
 
 
-def _shown(value, in_m3):
-    return f'{value:,}' if in_m3 else _pesos(value)
+def _meter_section(sheet):
+    """What each mother meter brought in, beside their sum. A table of its own: on the yearly sheets its columns would be
+    off a laptop screen."""
+    if not any(sheet.has_meters(measure) for measure in year_sheets.MEASURES):
+        return ''
+    columns = [(measure, column) for measure in year_sheets.MEASURES for column in (*year_sheets.METERS, 'meters')]
+    names = [*dict(billing.MOTHER_METERS).values(), 'Both']
+    rows = [[statements.short_month(month.period), *(_figure_cell(month.figures(measure).get(column), measure, exact=True)
+                                                     for measure, column in columns)]
+            for month in sheet.months if any(column in month.figures(measure) for measure, column in columns)]
+    return ui.section('The two Maynilad mother meters', ui.table(
+        ['Billing month', *(f'{name} (m³)' for name in names), *(f'{name} (₱)' for name in names)], rows,
+        numeric_cols=range(1, 7), fixed_order=True),
+        lead='Both must add up to the Maynilad figure of the month. A red circle: they do not.')
+
+
+def _phase_cell(month, phase, year, measure, exact):
+    href = f'{PAGE}/detail?' + urlencode({'period': month.period, 'phase': phase['id'], 'year': year})
+    cell = month.readings.get(phase['code'])
+    note = f'{cell["without"]:,} left out' if cell and cell['without'] and measure == 'cents' else ''
+    return _figure_cell(month.figures(measure).get(phase['code']), measure, href=href if cell else '', note=note, exact=exact)
+
+
+def _total_href(month, column, year):
+    """Where a total comes from: the month per phase, or the Maynilad figures of the year."""
+    if column in ('hoa', 'loss') and month.readings:
+        return '/reports/consumption?' + urlencode({'period': month.period})
+    if column == 'bulk' and 'bulk' in month.m3 and month.m3['bulk'].is_system:
+        return '/reports/maynilad?' + urlencode({'year': year})
+    return ''
+
+
+def _figure_cell(figure, measure, *, href='', note='', exact=False):
+    """Whole pesos unless `exact`: twelve columns with centavos do not fit a laptop screen."""
+    if figure is None:
+        return '—'
+
+    def shown(value):
+        return _shown(value, measure) if exact or measure == 'm3' else f'{Decimal(value) / 100:,.0f}'
+
+    text = ui.esc(shown(figure.value))
+    if href:
+        text = f'<a href="{ui.esc(href)}">{text}</a>'
+    elif not figure.is_system:
+        text = f'<span class="from-excel">{text}</span>'
+    if figure.clashes:
+        text = f'<span class="clash">{text}</span>'
+    notes = [*(f'{where}: {shown(other)}' for where, other in figure.clashes), *([note] if note else [])]
+    return ui.raw(text + ''.join(f'<span class="grid-sub">{ui.esc(words)}</span>' for words in notes))
+
+
+def _shown(value, measure):
+    return f'{value:,}' if measure == 'm3' else _pesos(value)
 
 
 def _pesos(cents):
@@ -169,11 +377,115 @@ def _pesos(cents):
     return ('-' if cents < 0 else '') + f'{whole:,}' + (f'.{centavos:02d}' if centavos else '')
 
 
-def _cell_link(cell, period, phase, year, in_m3):
-    href = f'{PAGE}/detail?' + urlencode({'period': period, 'phase': phase['id'], 'year': year})
-    text = ui.esc(_shown(cell['m3'] if in_m3 else cell['cents'], in_m3))
-    note = '' if in_m3 or not cell['without'] else f'<span class="grid-sub">{cell["without"]:,} left out</span>'
-    return ui.raw(f'<a href="{ui.esc(href)}">{text}</a>{note}')
+# --- the year on paper and in Excel ---------------------------------------------------------------------------
+
+SHEET_TITLES = {'m3': 'TOTAL CONSUMPTION PER PHASE', 'cents': 'TOTAL AMOUNT TO COLLECT BY PHASE'}
+# The office writes the months this way on its sheets ("SEPT. 12 - OCT. 11, 2026").
+OFFICE_MONTHS = ('JAN.', 'FEB.', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUG.', 'SEPT.', 'OCT.', 'NOV.', 'DEC.')
+NOTED_BY = 'Chairman, Water Committee'
+
+
+def office_months(period):
+    """'2026-11' -> 'OCT. 12 - NOV. 11, 2026'; "DEC. 12'25 - JAN. 11, 2026" across the new year, as on the office's sheet."""
+    end = statements.day_in(period, READING_DAY)
+    start = (statements.day_in(period, 1) - timedelta(days=1)).replace(day=READING_DAY + 1)
+    first = f'{OFFICE_MONTHS[start.month - 1]} {start.day}' + (f"'{start.year % 100:02d}" if start.year != end.year else '')
+    return f'{first} - {OFFICE_MONTHS[end.month - 1]} {end.day}, {end.year}'
+
+
+def _office_grid(sheet, measure):
+    """(headings, twelve rows of (number, month, [Figure or None per column])) in the office's columns."""
+    columns = [*(phase['code'] for phase in sheet.phases), 'hoa', 'bulk', 'loss']
+    heads = [*(f"PH {phase['code']}" for phase in sheet.phases),
+             *(('HOA TOTAL CU.M', 'MAYNILAD', 'LOSSES') if measure == 'm3' else ('HOA TOTAL', 'MAYNILAD', 'VARIANCE / LOSSES'))]
+    if sheet.has_meters(measure):
+        columns += [*year_sheets.METERS, 'meters']
+        heads += [*(label.upper() for _, label in billing.MOTHER_METERS), 'TOTAL']
+    rows = []
+    for number in range(1, 13):
+        period = f'{sheet.year}-{number:02d}'
+        month = sheet.month(period)
+        figures = month.figures(measure) if month else {}
+        rows.append((number, office_months(period), [figures.get(column) for column in columns]))
+    return heads, rows
+
+
+def _sheet_request(req):
+    measure = req.list_filter('measure', year_sheets.MEASURES, default='m3')
+    with db.connect() as c:
+        year, _ = _year(req, c)
+        return measure, year_sheet(c, year), statements.office_settings(c)
+
+
+@route('GET', PAGE + '/print', roles=REPORT_ROLES)
+def print_year_sheet(req):
+    """The office's yearly sheet on paper: its letterhead, columns, twelve numbered months and signatures."""
+    measure, sheet, settings = _sheet_request(req)
+    with_marks = req.list_filter('marks', ('on', 'off'), default='on') == 'on'
+    heads, grid = _office_grid(sheet, measure)
+    e = ui.esc
+    first_meter = len(sheet.phases) + 3     # the mother meters stand apart from the sheet, as on the office's own
+
+    def days(months):
+        """'OCT. 12 - NOV. 11, 2026' that may break only after the dash."""
+        first, last = months.split(' - ')
+        return f'<span class="ys-day">{e(first)} -</span> <span class="ys-day">{e(last)}</span>'
+
+    def cell(index, figure):
+        css = 'num' + (' ys-loss' if index == first_meter - 1 else '') + (' ys-apart' if index == first_meter else '')
+        text = e(_shown(figure.value, measure)) if figure else ''
+        if with_marks and figure and figure.clashes:
+            text = f'<span class="clash">{text}</span>'
+        return f'<td class="{css}">{text}</td>'
+
+    rows = ''.join(f'<tr><td class="ys-no">{number}</td><td class="ys-month">{days(months)}</td>'
+                   + ''.join(cell(index, figure) for index, figure in enumerate(figures)) + '</tr>' for number, months, figures in grid)
+    headings = ''.join(f'<th{" class=ys-apart" if index == first_meter else ""}>{e(text)}</th>' for index, text in enumerate(heads))
+    has_clash = any(figure and figure.clashes for _, _, figures in grid for figure in figures)
+    note = '<p class="ys-note">In a circle: not the same as the office’s Excel sheet.</p>' if with_marks and has_clash else ''
+    page = f"""<section class="doc doc-page ys-sheet">
+<header class="ys-head"><img class="ys-logo" src="/assets/vistaverde-logo.png" alt="" width="64" height="64">
+<div><p class="ys-org">{e(settings['association_name'])}</p><p class="ys-unit">Water Management</p>
+<h1>{e(SHEET_TITLES[measure])} {e(sheet.year)}</h1></div></header>
+<table class="ys-table{' ys-money' if measure == 'cents' else ''}"><thead><tr><th></th><th>MONTH</th>{headings}</tr></thead><tbody>{rows}</tbody></table>
+{note}
+<div class="ys-sign"><div><p>PREPARED BY:</p><p class="ys-line">{e(req.user['display_name'])}</p></div>
+<div><p>NOTED BY:</p><p class="ys-line">&nbsp;</p><p>{e(NOTED_BY)}</p></div></div>
+</section>"""
+    back = f'{PAGE}?' + urlencode({'year': sheet.year})
+    other = f'{PAGE}/print?' + urlencode({'year': sheet.year, 'measure': measure, 'marks': 'off' if with_marks else 'on'})
+    marks_button = (f'<a class="btn btn-secondary" href="{e(other)}">{"Without the red circles" if with_marks else "With the red circles"}</a>'
+                    if has_clash else '')
+    toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([REPORTS_CRUMB, ("Totals per phase", back), "Print"])}'
+               f'<button class="btn btn-primary" type="button" data-print>Print</button>{marks_button}'
+               f'<a class="btn btn-secondary" href="{e(back)}">Back</a></div>')
+    return Response(200, ui.document(f'{SHEET_TITLES[measure].capitalize()} {sheet.year}', ui.raw(toolbar + page),
+                                     stylesheet='print-landscape.css').encode('utf-8'))
+
+
+@route('GET', PAGE + '/sheet.xlsx', roles=REPORT_ROLES)
+def year_sheet_download(req):
+    """The same sheet as an Excel file, in the office's own layout (office, 2026-12-12). Red: not the same as their sheet."""
+    measure, sheet, settings = _sheet_request(req)
+    heads, grid = _office_grid(sheet, measure)
+    kind = 'box' if measure == 'm3' else 'box_money'
+
+    def cell(figure):
+        if figure is None:
+            return xlsx.Cell(None, 'box')
+        value = figure.value if measure == 'm3' else Decimal(figure.value) / 100
+        return xlsx.Cell(value, kind + ('_red' if figure.clashes else ''))
+
+    rows = [['', '', xlsx.Cell(settings['association_name'], 'head')], ['', '', 'Water Management'],
+            ['', '', xlsx.Cell(f'{SHEET_TITLES[measure]} {sheet.year}', 'title')], [],
+            [xlsx.Cell(text, 'table_head') for text in ('', 'MONTH', *heads)]]
+    rows += [[xlsx.Cell(number, 'box'), xlsx.Cell(months, 'box'), *map(cell, figures)] for number, months, figures in grid]
+    rows += [[], ['', 'Red: not the same as the office’s Excel sheet.'], [], ['', 'PREPARED BY:', '', '', '', 'NOTED BY:'], [],
+             ['', req.user['display_name'], '', '', '', '____________________'], ['', '', '', '', '', NOTED_BY]]
+    phase_width = 10 if measure == 'm3' else 14
+    book = xlsx.workbook([xlsx.Sheet(f'{sheet.year} {"CONSUMPTION" if measure == "m3" else "AMOUNT"}', rows,
+                                     widths=(4, 28, *[phase_width] * len(sheet.phases), 17, 15, 20, 15, 15, 15), landscape=True)])
+    return Response.download(book, EXCEL_TYPE, f'{"consumption" if measure == "m3" else "amount"}-per-phase-{sheet.year}.xlsx')
 
 
 # --- one phase, one month -----------------------------------------------------------------------------------
@@ -202,7 +514,7 @@ def phase_month(req):
                    crumbs=[REPORTS_CRUMB, ('Totals per phase', f'{PAGE}?' + urlencode({'year': year})), f"{phase['name']}, {month}"]),
         ui.facts([('Homeowners with a reading', f'{len(lines):,}'), ('Total consumption', f'{total_m3:,} m³'),
                   ('Total amount to collect (water)', ui.money(total_cents)),
-                  ('Readings without an amount', f'{without:,}'),
+                  ('Readings without an amount', f'{without:,}'), *_excel_facts(period, phase['code'], total_m3, total_cents),
                   ('Rates of the month (every row unless the row names others)', _rates_words(plan) if plan else 'None saved')]),
         ui.raw('<div class="dense-table">'),
         ui.table(['Account no.', 'Homeowner', 'Type', 'Previous', 'Present', 'Used (m³)', 'How it is worked out', 'Amount',
@@ -233,6 +545,23 @@ def phase_month_download(req):
     sheet = xlsx.Sheet(f"{phase['code']} {period}", rows, widths=(12, 30, 12, 10, 18, 10, 18, 9, 13, 60, 22, 18, 40, 50, 30),
                        frozen_rows=1, landscape=True)
     return Response.download(xlsx.workbook([sheet]), EXCEL_TYPE, f"water-{phase['code']}-{period}.xlsx")
+
+
+def _excel_facts(period, code, total_m3, total_cents):
+    """What the office's yearly sheets say for this phase and month, the difference, and the sheet and row it was read from."""
+    with db.connect() as c:
+        office = year_sheets.load(c, period, period).get(period, {})
+    facts = []
+    for measure, ours in (('m3', total_m3), ('cents', total_cents)):
+        kept = office.get(measure, {})
+        theirs = kept.get('figures', {}).get(code)
+        if theirs is None:
+            continue
+        unit = ' m³' if measure == 'm3' else ' pesos'
+        gap = 'the same' if ours == theirs else f"here {_shown(abs(ours - theirs), measure)} {'more' if ours > theirs else 'less'}"
+        shown = ui.esc(f'{_shown(theirs, measure)}{unit}, {gap}')
+        facts.append((f"Excel sheet \"{kept['sheet']}\", row {kept['row']}", shown if ours == theirs else ui.raw(f'<span class="clash">{shown}</span>')))
+    return facts
 
 
 def _month_lines(req):

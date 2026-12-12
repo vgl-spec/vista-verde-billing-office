@@ -176,6 +176,9 @@ def set_setting(c, key, value, user):
 # Rates are rounded to the centavo once, the way the office writes them on the statement.
 
 BULK_KEY_PREFIX = 'bulk_water:'
+# The village's two Maynilad mother meters, as the office names them on its "Total consumption per phase" sheet
+# (gen. luis + llano = MAYNILAD). Typing them is optional; when typed they must add up to the month's Maynilad m³.
+MOTHER_METERS = (('gen_luis', 'Gen. Luis'), ('llano', 'Llano'))
 CENTAVO = Decimal('0.01')
 
 

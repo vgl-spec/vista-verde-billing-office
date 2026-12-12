@@ -1,6 +1,7 @@
 """Homeowner accounts: search, add, edit and the account page with its ledger."""
 import json
 import math
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -17,7 +18,7 @@ CATEGORY_OPTIONS = (('residential', 'Residential'), ('commercial', 'Commercial')
 TYPE_TO_CHECK = 'check'  # list filter: the type is not certain (accounts.type_check)
 STATUS_OPTIONS = (('active', 'Active'), ('disconnected', 'Disconnected'), ('closed', 'Closed'))
 # accounts.has_water: a homeowner who pays only monthly dues gets no reading, no water bill and no dues charge (office, 2026-12-12).
-WATER_OPTIONS = (('yes', 'Yes: meter reading and water bill'), ('no', 'No: monthly dues only'))
+WATER_OPTIONS = (('yes', 'Yes: meter reading and water bill'), ('no', 'No: monthly dues and misc only'))
 # The edit form's fields, for locking, versions and the merge (editing.py).
 EDIT_FIELDS = {'account_no': 'Account number', 'name': 'Name', 'address': 'Address', 'category': 'Type',
                'has_water': 'Water from the HOA', 'water_source': 'Water source', 'former_owner': 'Former owner', 'notes': 'Notes',
@@ -287,6 +288,88 @@ def update_account(req, c):
     return Redirect(target, ('success', 'Changes saved.' + discarded + editing.kept_note(kept, EDIT_FIELDS, who)))
 
 
+# --- water connection: one press and a reason, without the edit form (office, 2026-12-12) ------------------------
+
+@dataclass(frozen=True)
+class Connection:
+    button: str
+    changes: dict       # the account columns it sets
+    what: str           # what happens, before it is saved
+    done: str
+
+
+CONNECTIONS = {
+    'disconnected': Connection('Disconnect water', {'status': 'disconnected'},
+                               'No more meter reading and no new water bill. What is owed stays owed and can be paid. A draft bill already '
+                               'made stays, so the water used before today can still be billed.', 'Water disconnected.'),
+    'active': Connection('Reconnect water', {'status': 'active'},
+                         'The homeowner is active again: back on the reading sheet and the water bills.', 'Water reconnected.'),
+    'dues_only': Connection('Switch to monthly dues only', {'has_water': 0, 'status': 'active'},
+                            'The homeowner stays active with monthly dues and misc fees only: no meter reading, no notice, no water bill, and '
+                            'no dues are charged by a statement. A draft water bill is discarded. What is owed stays owed and can be paid.',
+                            'Now monthly dues and misc only.'),
+    'water': Connection('Give HOA water', {'has_water': 1, 'status': 'active'},
+                        'The homeowner gets HOA water: on the reading sheet and the water bills from now on.', 'Now with HOA water.'),
+}
+
+
+def connection_choices(account):
+    """The changes that make sense from where the homeowner is now."""
+    if account['phase_dues_only'] or account['status'] == 'closed':
+        return ()
+    if not account['has_water']:
+        return ('water',)
+    return ('active' if account['status'] == 'disconnected' else 'disconnected', 'dues_only')
+
+
+@route('GET', '/accounts/{id}/connection', roles=EDIT_ROLES)
+def connection_page(req):
+    with db.connect() as c:
+        account = _load_account(c, req.params['id'])
+    refuse_archived(account)
+    target = f"/accounts/{account['id']}"
+    key = req.query.get('to', '')
+    if key not in CONNECTIONS:
+        raise NotFound('That change is not known.')
+    change = CONNECTIONS[key]
+    if key not in connection_choices(account):
+        raise UserError('This homeowner is already changed. Open the homeowner again to see it.')
+    fields = ui.join([ui.raw(f'<input type="hidden" name="to" value="{ui.esc(key)}">'), editing.version_fields(account['version'], {}),
+                      ui.reason('Why?', hint='Required. For example: moved out; unpaid 3 months; uses own deep well.')])
+    body = ui.join([
+        ui.heading(f"{change.button}: {account['name']}", f"Account {account['account_no']} · {account['address']}",
+                   crumbs=[('Homeowners', '/accounts'), (account['name'], target), change.button]),
+        ui.notice(change.what, 'warn'),
+        ui.well(ui.form(f'{target}/connection', req.user['csrf'], fields, change.button,
+                        secondary=ui.button_link(target, 'Cancel', kind='secondary')))])
+    return req.page(change.button, body, active='accounts', live=False)
+
+
+@route('POST', '/accounts/{id}/connection', roles=EDIT_ROLES, reason=True)
+def change_connection(req, c):
+    """The version the page was opened with is the once-only guard: a second press, or a page another person has passed,
+    changes nothing."""
+    account = _load_account(c, req.params['id'])
+    refuse_archived(account)
+    target = f"/accounts/{account['id']}"
+    key = req.choice('to', list(CONNECTIONS), 'change')
+    change = CONNECTIONS[key]
+    other = editing.holder_other_than(c, 'accounts', account['id'], req.user)
+    if other:
+        raise UserError(f"{other['user_name']} is editing this homeowner now. Try again when they are done.")
+    if key not in connection_choices(account):
+        return Redirect(target, ('info', 'Nothing was changed: this homeowner is already like that.'))
+    changes = {name: value for name, value in change.changes.items() if account[name] != value}
+    if editing.posted_version(req) != account['version'] or not c.update(
+            'accounts', account['id'], {**changes, 'updated_at': db.now(), 'updated_by': req.user['id']}, expected_version=account['version']):
+        raise UserError('Someone saved this homeowner after you opened this page. Open it again to see their change.')
+    reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
+    dropped = _drop_water_drafts(c, account['id'], reason) if changes.get('has_water') == 0 else 0
+    audit.log(c, req.user, 'account.update', 'account', account['id'], {name: account[name] for name in changes},
+              {**changes, **({'drafts_discarded': dropped} if dropped else {})})
+    return Redirect(target, ('success', change.done + (' Its draft water bill was discarded.' if dropped else '')))
+
+
 def _drop_water_drafts(c, account_id, reason):
     """A homeowner set to monthly dues only keeps no water bill waiting to be issued. Returns how many were discarded."""
     dropped = 0
@@ -317,7 +400,7 @@ def _water_field(account):
     else:
         options, value = WATER_OPTIONS, 'yes' if account['has_water'] else 'no'
     return ui.select('Water from the HOA', 'has_water', options, value=value,
-                     hint='No: the homeowner pays monthly dues only. No reading, no water bill, no notice, and no dues are charged. '
+                     hint='No: the homeowner pays monthly dues and misc fees only. No reading, no water bill, no notice, and no dues are charged. '
                           'Phase 2A is always No.')
 
 
@@ -383,6 +466,8 @@ def account_detail(req):
         '' if is_archived or not on_water else ui.button_link(f'/cycle/bills?account={account_id}', 'Make bill', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/balance', 'How the balance was reached', kind='secondary'),
         ui.button_link(f'/accounts/{account_id}/edit', 'Edit details', kind='secondary') if can_edit else '',
+        *([ui.button_link(f'/accounts/{account_id}/connection?to={key}', CONNECTIONS[key].button, kind='secondary')
+           for key in connection_choices(account)] if can_edit else []),
         ui.button_link(f'/activity?record=account:{account_id}', 'History', kind='secondary') if req.user['role'] == 'admin' else '',
     ])
     body = ui.join([
@@ -394,7 +479,7 @@ def account_detail(req):
         ui.facts([
             ('Account no.', ui.copyable(account['account_no'])), ('Phase', account['phase_name']),
             ('Type', ui.pill('To check', 'warn') if account['type_check'] else account['category'].title()), ('Status', account['status'].title()),
-            ('Water from the HOA', 'Yes' if on_water else 'No, monthly dues only'),
+            ('Water from the HOA', 'Yes' if on_water else 'No, monthly dues and misc only'),
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
         ui.figures([_balance_figure(balance)]),
