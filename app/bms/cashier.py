@@ -540,7 +540,7 @@ def plan_dues_months(entries, periods, rate, prepaid=''):
     one ₱100 line of earlier months with no month named. A receipt for August and September then charged both months
     again and left that ₱100 owing, though it was the same August."""
     open_by_period, charged = _dues_open_by_period(entries), charged_dues_periods(entries, prepaid)
-    balances = _excel_dues_balances(entries)
+    balances = excel_dues_balances(entries)
     left = {balance.entry_id: balance.open_cents for balance in balances}
     covered, new_periods, from_excel = [], [], []
     for period in periods:
@@ -685,7 +685,7 @@ def _dues_open_by_period(entries):
     return open_by_period
 
 
-def _excel_dues_balances(entries):
+def excel_dues_balances(entries):
     """Unpaid dues balances brought from Excel as one line, oldest first (the import tags them 'dues', kind 'opening')."""
     return [charge for charge in ledger.fifo_open_charges(entries).open_charges
             if charge.purpose == 'dues' and charge.kind == 'opening' and charge.open_cents > 0]

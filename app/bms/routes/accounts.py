@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Optional
 from urllib.parse import urlencode
 
 from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
@@ -301,7 +302,8 @@ class Connection:
 CONNECTIONS = {
     'disconnected': Connection('Disconnect water', {'status': 'disconnected'},
                                'No more meter reading and no new water bill. What is owed stays owed and can be paid. A draft bill already '
-                               'made stays, so the water used before today can still be billed.', 'Water disconnected.'),
+                               'made stays, so the water used before today can still be billed. Monthly dues go on: they are charged when '
+                               'you press Reconnect water.', 'Water disconnected.'),
     'active': Connection('Reconnect water', {'status': 'active'},
                          'The homeowner is active again: back on the reading sheet and the water bills.', 'Water reconnected.'),
     'dues_only': Connection('Switch to monthly dues only', {'has_water': 0, 'status': 'active'},
@@ -324,23 +326,26 @@ def connection_choices(account):
 
 @route('GET', '/accounts/{id}/connection', roles=EDIT_ROLES)
 def connection_page(req):
+    key = req.query.get('to', '')
     with db.connect() as c:
         account = _load_account(c, req.params['id'])
+        dues_off = dues_while_off(c, account['id']) if key == 'active' else None
     refuse_archived(account)
     target = f"/accounts/{account['id']}"
-    key = req.query.get('to', '')
     if key not in CONNECTIONS:
         raise NotFound('That change is not known.')
     change = CONNECTIONS[key]
     if key not in connection_choices(account):
         raise UserError('This homeowner is already changed. Open the homeowner again to see it.')
     fields = ui.join([ui.raw(f'<input type="hidden" name="to" value="{ui.esc(key)}">'), editing.version_fields(account['version'], {}),
+                      _dues_while_off_fields(dues_off) if dues_off else '',
                       ui.reason('Why?', hint='Required. For example: moved out; unpaid 3 months; uses own deep well.')])
+    # data-sum: app.js shows and sends the months only while their box is ticked (data-if).
     body = ui.join([
         ui.heading(f"{change.button}: {account['name']}", f"Account {account['account_no']} · {account['address']}",
                    crumbs=[('Homeowners', '/accounts'), (account['name'], target), change.button]),
         ui.notice(change.what, 'warn'),
-        ui.well(ui.form(f'{target}/connection', req.user['csrf'], fields, change.button,
+        ui.well(ui.form(f'{target}/connection', req.user['csrf'], fields, change.button, attrs='data-sum',
                         secondary=ui.button_link(target, 'Cancel', kind='secondary')))])
     return req.page(change.button, body, active='accounts', live=False)
 
@@ -367,7 +372,69 @@ def change_connection(req, c):
     dropped = _drop_water_drafts(c, account['id'], reason) if changes.get('has_water') == 0 else 0
     audit.log(c, req.user, 'account.update', 'account', account['id'], {name: account[name] for name in changes},
               {**changes, **({'drafts_discarded': dropped} if dropped else {})})
-    return Redirect(target, ('success', change.done + (' Its draft water bill was discarded.' if dropped else '')))
+    dues = _charge_dues_while_off(req, c, account, reason) if key == 'active' and req.form.get('with_dues') == 'yes' else ''
+    return Redirect(target, ('success', change.done + dues + (' Its draft water bill was discarded.' if dropped else '')))
+
+
+DUES_WHILE_OFF_MEMO = 'Monthly dues while the water was off'
+
+
+@dataclass(frozen=True)
+class DuesWhileOff:
+    offered: list           # billing months the person may name, up to this month's dues
+    costs: dict             # {dues month: a month's dues, or None when it is already charged, paid or in an Excel balance}
+    first: Optional[str]    # the billing month From starts on; None when the records cannot tell
+
+
+def dues_while_off(c, account_id):
+    """The dues a reconnected homeowner may still owe (owner, 2026-12-12: cut in January and reconnected in December, the
+    dues of January to December are paid). Dues ride the water bill, so nothing charged them while there was no bill.
+    From starts after the last dues a statement, an Excel balance or a payment before the system covered; To is the dues of
+    this month. A statement made later leaves these months out (cycle.dues_paid_ahead). None when no dues are charged."""
+    rate = cashier.dues_rate(c)
+    if rate <= 0:
+        return None
+    entries, prepaid = cashier.account_entries(c, account_id), cashier.prepaid_through(c, account_id)
+    last = statements.add_months(db.today()[:7], 1)     # the statement that would collect this month's dues
+    offered = [period for period in cashier.dues_periods_offered(c) if period <= last]
+    in_excel = max((charge.period or '' for charge in cashier.excel_dues_balances(entries)), default='')
+    charged = cashier.charged_dues_periods(entries, prepaid)
+    taken = charged | {period for period in offered if period <= in_excel}
+    on_statements = max((entry['period'] for entry in entries if entry['kind'] == 'dues' and entry['bill_id'] and entry['period'] in charged),
+                        default='')
+    covered_to = max(on_statements, in_excel, prepaid)
+    first = next((period for period in offered if period > covered_to and period not in taken), '') if covered_to else None
+    return DuesWhileOff(offered, {statements.dues_month(period): None if period in taken else rate for period in offered}, first)
+
+
+def _dues_while_off_fields(dues_off):
+    if dues_off.first == '' or all(cost is None for cost in dues_off.costs.values()):
+        return ui.notice('Monthly dues: every month up to this month is already charged or paid. Nothing to add.', 'info')
+    unknown = ' The records do not show the last month charged, so choose From.' if dues_off.first is None else ''
+    return ui.join([
+        ui.checkbox('Charge the monthly dues of the months the water was off', 'with_dues', checked=True,
+                    hint='They are added to the balance and paid at the cashier, Monthly Dues tab.'),
+        ui.raw(f"<div class=\"pay-parts\" data-if=\"with_dues\" data-dues-range data-dues-skip data-dues-costs='{json.dumps(dues_off.costs)}'>"),
+        *dues_month_fields(dues_off.offered, dues_off.first, dues_off.offered[-1],
+                           'Both months are counted. A month already charged or paid is left out.' + unknown, one_year=False),
+        ui.raw('<p class="pay-total">Dues to charge: <output data-dues-summary>—</output></p></div>')])
+
+
+def _charge_dues_while_off(req, c, account, reason):
+    """Charge the months named, skipping those already charged or paid; returns the words for the saved message."""
+    dues_off = dues_while_off(c, account['id'])
+    if dues_off is None:
+        raise UserError('The monthly dues rate is not set. Set it in Admin first, or untick the monthly dues.')
+    named = cashier.dues_range(c, req.form.get('dues_from', '').strip(), req.form.get('dues_to', '').strip(), one_year=False)
+    if named[-1] > dues_off.offered[-1]:
+        raise UserError(f'Choose months up to {_dues_words(dues_off.offered[-1])}. Later months come with the water bill.')
+    periods = [period for period in named if dues_off.costs[statements.dues_month(period)] is not None]
+    if not periods:
+        raise UserError('Those months of dues are already charged or paid. Choose other months, or untick the monthly dues.')
+    rate = cashier.dues_rate(c)
+    _post_dues_months(c, req.user, account, periods, rate, DUES_WHILE_OFF_MEMO, reason)
+    months = 'month' if len(periods) == 1 else 'months'
+    return f' Monthly dues charged: {len(periods)} {months}, {ui.money(rate * len(periods))}.'
 
 
 def _drop_water_drafts(c, account_id, reason):
@@ -623,8 +690,7 @@ def add_old_balance(req, c):
 
 def _add_old_dues(req, c, account):
     """One dues charge per month named, as a statement charges them (office, 2026-12-10: an old dues balance typed as one
-    amount had no months, so a receipt for those months at the cashier charged them again and left the old balance owed).
-    One activity entry per month, so each can be taken back by itself."""
+    amount had no months, so a receipt for those months at the cashier charged them again and left the old balance owed)."""
     periods = cashier.dues_range(c, req.form.get('dues_from', '').strip(), req.form.get('dues_to', '').strip(), one_year=False)
     reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
     offered, costs = old_dues_months(c, account['id'])
@@ -637,12 +703,17 @@ def _add_old_dues(req, c, account):
     rate = cashier.dues_rate(c)
     if rate <= 0:
         raise UserError('The monthly dues rate is not set. Set it in Admin first.')
-    for period in periods:
-        entry_id = ledger.post(c, account['id'], 'dues', rate, period=period, memo=OLD_DUES_MEMO, user=req.user, applies_to='dues')
-        audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
-                  {'amount_cents': rate, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': f'Monthly dues, {_dues_words(period)}'})
+    _post_dues_months(c, req.user, account, periods, rate, OLD_DUES_MEMO, reason)
     months = _dues_words(periods[0]) if len(periods) == 1 else f'{_dues_words(periods[0])} to {_dues_words(periods[-1])}'
     return Redirect(f"/accounts/{account['id']}", ('success', f'Old dues added: {months}, {ui.money(rate * len(periods))}.'))
+
+
+def _post_dues_months(c, user, account, periods, rate, memo, reason):
+    """One charge and one activity entry per month, so each can be taken back by itself."""
+    for period in periods:
+        entry_id = ledger.post(c, account['id'], 'dues', rate, period=period, memo=memo, user=user, applies_to='dues')
+        audit.log(c, user, 'account.adjust', 'account', account['id'], None,
+                  {'amount_cents': rate, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': f'Monthly dues, {_dues_words(period)}'})
 
 
 def _dues_words(period):
@@ -654,7 +725,7 @@ def dues_month_fields(offered, first, last, hint='', *, one_year=True):
     in From's year (cashier.dues_range)."""
     bounds = (f'min="{statements.dues_month(offered[0])}" max="{statements.dues_month(offered[-1])}"')
     same_year = ' data-same-year' if one_year else ''
-    return [ui.field('From', 'dues_from', type='month', value=statements.dues_month(first), attrs=bounds),
+    return [ui.field('From', 'dues_from', type='month', value=statements.dues_month(first) if first else '', attrs=bounds),
             ui.field('To', 'dues_to', type='month', value=statements.dues_month(last), hint=hint, attrs=bounds + same_year)]
 
 

@@ -406,7 +406,7 @@
         output.textContent = 'From and To must be in the same year';
         return;
       }
-      const chosen = monthsBetween(from.value, to.value);
+      let chosen = monthsBetween(from.value, to.value);
       // Changing the months of a receipt: as many months as it paid, checked while the person picks (and on save).
       const needed = Number(block.dataset.duesCount || 0);
       if (needed) {
@@ -419,6 +419,8 @@
         return;
       }
       const costs = JSON.parse(block.dataset.duesCosts);
+      // Reconnecting water: months already charged or paid are left out instead of refused.
+      if (block.hasAttribute('data-dues-skip')) chosen = chosen.filter((month) => costs[month]);
       if (chosen.some((month) => costs[month] === null || costs[month] === undefined)) {
         output.textContent = 'A month here is already paid or is on a water statement';
         return;
