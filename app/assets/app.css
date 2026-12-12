@@ -806,7 +806,18 @@ html.sheet-open { overflow: hidden; }
   .app-big .year-table .grid-sub { font-size: 0.85em; }
   .app-big .year-table .clash { border-width: 2px; }
 }
-.ys-sheet { max-width: 297mm; }
+/* On screen the white sheet grows with its fifteen columns. Two classes, because `.doc` (210mm) comes later in this file. */
+@media screen {
+  .doc.ys-sheet { width: fit-content; min-width: min(100%, 297mm); max-width: 100%; overflow-x: auto; }
+  .doc-toolbar:has(+ .ys-sheet) { max-width: 297mm; }
+}
+/* Pesos with centavos in every column must still fit a 1366px office laptop without scrolling. */
+@media screen and (min-width: 900px) and (max-width: 1799.98px) {
+  .doc.ys-sheet { padding-inline: 5mm; }
+  .doc .ys-money { font-size: 0.72rem; }
+  .doc .ys-money th, .doc .ys-money td { padding-inline: 0.15rem; }
+  .doc .ys-money .ys-month { white-space: normal; }
+}
 .ys-head { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-bottom: 0.75rem; text-align: center; }
 .ys-head p, .ys-head h1 { margin: 0; }
 .ys-org { font-weight: 700; text-transform: uppercase; }
@@ -826,7 +837,6 @@ html.sheet-open { overflow: hidden; }
 .ys-sign p { margin: 0; }
 .ys-line { min-width: 16rem; margin-top: 1.75rem; padding-bottom: 0.15rem; border-bottom: 1px solid var(--ink); font-weight: 700; }
 @media print {
-  .ys-sheet { max-width: none; }
   .ys-table { font-size: 7.5pt; }
   /* Fifteen columns of pesos with centavos on one landscape sheet: wider than that, the browser shrinks the whole page. */
   .ys-money { font-size: 6pt; }
@@ -835,7 +845,6 @@ html.sheet-open { overflow: hidden; }
   .ys-money .clash { padding: 0 0.1rem; }
   .clash { border-color: var(--paper-clash); }
 }
-@media screen and (max-width: 767px) { .ys-sheet { overflow-x: auto; } }
 
 .figures-wrap { overflow: hidden; }
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
