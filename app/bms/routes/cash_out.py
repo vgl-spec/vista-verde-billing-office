@@ -16,6 +16,7 @@ FOUND_AT_MOST = 10
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 VOUCHER_FIELDS = ('voucher_no', 'paid_on', 'source', 'fund', 'paid_to', 'particulars', 'amount')
 REFUND_FIELDS = ('payment_id', 'voucher_no', 'paid_on', 'source', 'particulars', 'amount')
+QUESTIONS = ('earlier_day', 'refund_owes')   # what cash_out asks before saving (NeedsConfirm codes)
 
 
 @route('GET', HOME, roles=CASHIER_ROLES)
@@ -42,7 +43,7 @@ def _voucher_body(req, values=None, problem=''):
                  attrs=f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'),
         ui.field('Amount', 'amount', value=values.get('amount', ''), attrs='inputmode="decimal" autocomplete="off"'),
     ]), 'Save cash/check voucher', confirm='Save this cash/check voucher? The money is recorded as paid out.')
-    return ui.join([ui.notice(f'Problem: {problem}', 'danger') if problem else '',
+    return ui.join([ui.notice(problem, 'danger') if problem else '',
                     ui.section('Cash/check voucher', ui.well(form), lead='An office expense paid in cash.')])
 
 
@@ -51,15 +52,16 @@ def _common_fields(values):
         ui.field('CV number', 'voucher_no', value=values.get('voucher_no', ''), hint='The number printed on the Cash Voucher.',
                  attrs=f'maxlength="{cash_out.MAX_VOUCHER_NO}" autocomplete="off" autofocus'),
         ui.field('Date', 'paid_on', type='date', value=values.get('paid_on', '') or db.today()),
-        ui.select('Where does the money come from?', 'source', list(cash_out.SOURCES.items()), value=values.get('source', 'drawer'),
-                  hint='Today’s cash drawer: the drawer should then hold that much less at closing. Petty cash: the drawer is not touched.'),
+        ui.select('Where does the money come from?', 'source', list(cash_out.CHOSEN_SOURCES.items()), value=values.get('source', 'drawer'),
+                  hint='Today’s cash drawer: the drawer should then hold that much less at closing. Petty cash: the drawer is not touched. '
+                       'An old voucher: type its own date and keep the first choice.'),
     ]
 
 
 def _refund_body(req, values=None, problem=''):
     values = values or {}
     payment_id = values.get('payment_id') or req.query.get('payment', '')
-    parts = [ui.notice(f'Problem: {problem}', 'danger') if problem else '']
+    parts = [ui.notice(problem, 'danger') if problem else '']
     if not payment_id:
         return ui.join(parts + [_find_receipt(req)])
     with db.connect() as c:
@@ -122,9 +124,11 @@ def save_voucher(req, c):
     try:
         cash_out_id = cash_out.record_voucher(
             c, req.user, voucher_no=req.text('voucher_no', 'CV number', limit=cash_out.MAX_VOUCHER_NO), paid_on=req.date('paid_on', 'Date'),
-            source=req.choice('source', cash_out.SOURCES, 'source of the money'), fund=req.choice('fund', cash_out.VOUCHER_FUNDS, 'fund'),
+            source=req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'), fund=req.choice('fund', cash_out.VOUCHER_FUNDS, 'fund'),
             paid_to=req.text('paid_to', 'Paid to', limit=cash_out.MAX_TEXT), particulars=req.text('particulars', 'What for', limit=cash_out.MAX_TEXT),
-            amount_cents=req.pesos('amount', 'Amount'))
+            amount_cents=req.pesos('amount', 'Amount'), confirmed=_confirmed(req))
+    except NeedsConfirm as question:
+        raise ShowPage('Check this first', _confirm_body(req, question, 'voucher', VOUCHER_FIELDS), active='payments', status=200) from None
     except UserError as error:
         # Never a dead end: the voucher comes back with what was typed (rolled back, key unused).
         raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values, str(error))), active='payments', status=400) from None
@@ -138,11 +142,11 @@ def save_refund(req, c):
     try:
         cash_out_id = cash_out.record_refund(
             c, req.user, payment, voucher_no=req.text('voucher_no', 'CV number', limit=cash_out.MAX_VOUCHER_NO), paid_on=req.date('paid_on', 'Date'),
-            source=req.choice('source', cash_out.SOURCES, 'source of the money'),
+            source=req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'),
             particulars=req.text('particulars', 'Why is it given back', limit=cash_out.MAX_TEXT), amount_cents=req.pesos('amount', 'Amount given back'),
-            confirmed=('refund_owes',) if req.form.get('ok_refund_owes') == 'yes' else ())
+            confirmed=_confirmed(req))
     except NeedsConfirm as question:
-        raise ShowPage('Check this first', _confirm_body(req, question), active='payments', status=200) from None
+        raise ShowPage('Check this first', _confirm_body(req, question, 'refund', REFUND_FIELDS), active='payments', status=200) from None
     except UserError as error:
         raise ShowPage('Cash out', _again(req, 'refund', _refund_body(req, values, str(error))), active='payments', status=400) from None
     return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Refund CV {values['voucher_no'].strip()} of {receipts.receipt_label(payment)} is saved."))
@@ -152,15 +156,19 @@ def _again(req, kind, body):
     return ui.join([ui.heading('Cash out', crumbs=[CASHIER_CRUMB, HOME_CRUMB, cash_out.KINDS[kind]]), body])
 
 
-def _confirm_body(req, question):
-    """Nothing is saved yet; the same entry comes back with the answer."""
-    carried = [(name, req.form.get(name, '')) for name in REFUND_FIELDS] + [(f'ok_{question.code}', 'yes')]
+def _confirmed(req):
+    return tuple(code for code in QUESTIONS if req.form.get(f'ok_{code}') == 'yes')
+
+
+def _confirm_body(req, question, kind, fields):
+    """Nothing is saved yet; the same entry comes back with this answer and the ones given before it."""
+    carried = [(name, req.form.get(name, '')) for name in fields] + [(f'ok_{code}', 'yes') for code in (*_confirmed(req), question.code)]
+    back = {'kind': kind, **({'payment': req.form.get('payment_id', '')} if kind == 'refund' else {})}
     return ui.join([
         ui.heading('Check this first', 'Nothing is saved yet.', crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Check this first']),
         ui.notice(str(question), 'warn'),
-        ui.well(ui.form(f'{HOME}/refund', req.user['csrf'], ui.join(hidden(name, value) for name, value in carried), 'It is right, save it',
-                        secondary=ui.button_link(f"{HOME}?{urlencode({'kind': 'refund', 'payment': req.form.get('payment_id', '')})}",
-                                                 'Go back and change it', kind='secondary')))])
+        ui.well(ui.form(f'{HOME}/{kind}', req.user['csrf'], ui.join(hidden(name, value) for name, value in carried), 'It is right, save it',
+                        secondary=ui.button_link(f'{HOME}?{urlencode(back)}', 'Go back and change it', kind='secondary')))])
 
 
 @route('GET', LIST, roles=CASHIER_ROLES)

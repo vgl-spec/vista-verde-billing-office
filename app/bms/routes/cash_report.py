@@ -12,7 +12,7 @@ REPORT_ROLES = ('admin', 'staff')
 HOME = '/reports/cash-out'
 REPORTS_CRUMB = ('Reports', '/reports')
 TABS = {'vouchers': 'Cash/check vouchers', 'petty': 'Petty cash', 'transmittal': 'Transmittal slip'}
-SOURCE_OF_TAB = {'vouchers': 'drawer', 'petty': 'petty'}
+SOURCES_OF_TAB = {'vouchers': ('drawer', 'earlier'), 'petty': ('petty',)}
 SHOWN = 500
 
 
@@ -27,7 +27,7 @@ def cash_out_report(req):
 def _vouchers_tab(req, tab):
     start, end = exports.date_range(req.query)
     with db.connect() as c:
-        rows = cash_out.between(c, start, end, SHOWN + 1, source=SOURCE_OF_TAB[tab])
+        rows = cash_out.between(c, start, end, SHOWN + 1, sources=SOURCES_OF_TAB[tab])
     shown = rows[:SHOWN]
     standing = [r for r in shown if r['status'] == 'posted']
     table = ui.table(
@@ -38,7 +38,7 @@ def _vouchers_tab(req, tab):
           ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Paid out', 'success')] for r in shown],
         empty='Nothing paid out in these dates.', numeric_cols=(6,), keys=[r['id'] for r in shown],
         foot=['Total paid out', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in standing)), ''] if standing else None)
-    lead = ('Cash/check vouchers and refunds paid with the cash drawer’s money.' if tab == 'vouchers'
+    lead = ('Cash/check vouchers and refunds paid with the cash drawer’s money, and old ones typed in late.' if tab == 'vouchers'
             else 'Vouchers paid out of the petty cash fund. The cash drawer is not touched.')
     return ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="tab" value="{ui.esc(tab)}">'),
