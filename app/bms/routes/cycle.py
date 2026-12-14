@@ -1211,6 +1211,7 @@ def bills_page(req):
         scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
         unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
+        maynilad = billing.get_bulk_water(c, period)
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
@@ -1234,6 +1235,8 @@ def bills_page(req):
                                '(Name to follow). The homeowner who paid is still shown owing that money on the statement. '
                                'Choose the homeowners before issuing.', 'warn',
                                action=ui.button_link('/payments/to-settle', 'Choose the homeowners', kind='secondary')))
+    if summary['drafts'] and billing.bulk_missing(maynilad):
+        parts.append(_no_system_loss_notice(maynilad, period, req.user))
     if summary['to_make']:
         parts.append(ui.section('Step 1 · Make draft bills', make_form))
     if not account:
@@ -1248,6 +1251,17 @@ def bills_page(req):
     parts.append(ui.pagination(page, pages, '/cycle/bills?' + urlencode(query), total=total, noun='bill'))
     return req.page('Bills', ui.join(parts), active='cycle', dots={'cycle'} if summary['to_make'] or summary['drafts'] else None,
                     live=('bills', 'readings', 'ledger_entries', 'accounts'))
+
+
+def _no_system_loss_notice(maynilad, period, user):
+    """Issuing is final, and a month saved with figures missing (or not saved) puts no system loss on its bills."""
+    month = statements.month_label(period)
+    why = (f'The Maynilad figures of {month} are not complete. Still missing: {", ".join(billing.bulk_missing(maynilad))}.' if maynilad
+           else f'The Maynilad bill of {month} is not entered yet.')
+    return ui.notice(f'{why} These drafts have no system loss, and a bill already issued does not get it later. '
+                     'Complete the figures before issuing.', 'warn',
+                     action=ui.button_link(f'/admin/maynilad?period={period}', 'Open the Maynilad bill', kind='secondary')
+                     if user['role'] == 'admin' else '')
 
 
 def _issue_form(req, bills, period, sort, scopes, query):

@@ -636,8 +636,10 @@ def field(
     required: bool = True,
     hint: str = "",
     attrs: str = "",
+    optional_tag: str = "optional",
 ) -> Safe:
-    """Labelled input. Optional fields say "optional" so required is the quiet default.
+    """Labelled input. Optional fields say "optional" so required is the quiet default (`optional_tag` says it in other
+    words, for a box that may wait but must be filled in some day).
 
     `attrs` is trusted markup placed inside the tag (e.g. `inputmode="decimal" data-grid="reading"`).
     A password value is never written back into the page.
@@ -656,7 +658,7 @@ def field(
             f'<input id="{control_id}" type="{type}" name="{_text(name)}" value="{shown}"'
             f"{required_attr}{described} {attrs}>"
         )
-    optional = "" if required else '<span class="opt">optional</span>'
+    optional = "" if required else f'<span class="opt">{_text(optional_tag)}</span>'
     hint_html = f'<span class="hint" id="{hint_id}">{_text(hint)}</span>' if hint else ""
     # Older staff mistype long passwords; js-only keeps the button out of no-JS pages where it would do nothing.
     reveal = (

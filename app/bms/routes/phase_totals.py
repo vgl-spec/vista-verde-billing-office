@@ -225,10 +225,12 @@ def _year_month(period, codes, readings, maynilad, office):
     m3 = {code: cell['m3'] for code, cell in readings.items()}
     cents = {code: cell['cents'] for code, cell in readings.items()}
     loss_m3 = loss_cents = None
-    if maynilad:
-        m3 |= {'bulk': Decimal(maynilad['maynilad_m3']), **{key: Decimal(text) for key, text in maynilad.get('meters', {}).items()}}
-        cents['bulk'] = int(maynilad['maynilad_bill_cents'])
-        loss_m3, loss_cents = Decimal(maynilad['loss_m3']), int(maynilad['loss_cents'])
+    if maynilad:    # a figure the office has not typed yet stays out, so the yearly workbook's stands in for it
+        m3 |= {key: Decimal(text) for key, text in {'bulk': maynilad.get('maynilad_m3'), **maynilad.get('meters', {})}.items() if text is not None}
+        if maynilad.get('maynilad_bill_cents') is not None:
+            cents['bulk'] = int(maynilad['maynilad_bill_cents'])
+        loss_m3 = Decimal(maynilad['loss_m3']) if maynilad.get('loss_m3') is not None else None
+        loss_cents = maynilad.get('loss_cents')
     excel = {measure: office.get(measure, {}).get('figures', {}) for measure in year_sheets.MEASURES}
     return YearMonth(period, year_sheets.reconcile(codes, m3, excel['m3'], typed_loss=loss_m3),
                      year_sheets.reconcile(codes, cents, excel['cents'], typed_loss=loss_cents), readings, office)

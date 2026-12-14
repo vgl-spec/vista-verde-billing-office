@@ -174,8 +174,8 @@ def _cash_out_section(totals, rows, total):
 @route('GET', '/reports/maynilad', roles=REPORT_ROLES)
 def maynilad_report(req):
     """The Maynilad figures typed on Admin > Maynilad bill, January to December of one year (Jorell, 2026-12-11). Three
-    charts, one per measure, never two scales on one chart. A month nobody typed shows the office's yearly Excel sheet,
-    slanted, when that sheet was brought in (Reports > Totals per phase)."""
+    charts, one per measure, never two scales on one chart. A figure nobody typed shows the office's yearly Excel sheet,
+    slanted, when that sheet was brought in (Reports > Totals per phase), and is blank otherwise."""
     this_year = int(db.today()[:4])
     year = req.query.get('year', '') or str(this_year)
     if not year.isdigit() or not 2000 <= int(year) <= this_year + 1:
@@ -189,9 +189,9 @@ def maynilad_report(req):
     entered = [(period, figures) for period, figures in months if figures]
     short = statements.short_month
     charts = ui.join([
-        ui.bar_chart('Maynilad cubic metres', [(short(p), Decimal(f['maynilad_m3']), f"{Decimal(f['maynilad_m3']):,} m³") for p, f in entered]),
-        ui.bar_chart('Maynilad bill', [(short(p), f['maynilad_bill_cents'], str(ui.money(f['maynilad_bill_cents']))) for p, f in entered]),
-        ui.bar_chart('System loss', [(short(p), f['loss_cents'], str(ui.money(f['loss_cents']))) for p, f in entered]),
+        ui.bar_chart('Maynilad cubic metres', [(short(p), Decimal(f['maynilad_m3']), f"{Decimal(f['maynilad_m3']):,} m³") for p, f in entered if 'maynilad_m3' in f]),
+        ui.bar_chart('Maynilad bill', [(short(p), f['maynilad_bill_cents'], str(ui.money(f['maynilad_bill_cents']))) for p, f in entered if 'maynilad_bill_cents' in f]),
+        ui.bar_chart('System loss', [(short(p), f['loss_cents'], str(ui.money(f['loss_cents']))) for p, f in entered if 'loss_cents' in f]),
     ])
     # The two mother meters have columns only in a year where someone typed them.
     meters = billing.MOTHER_METERS if any('meters' in figures for _, figures in entered) else ()
@@ -200,17 +200,20 @@ def maynilad_report(req):
         if not figures:
             rows.append([statements.month_label(period)] + [''] * (6 + len(meters)))
             continue
-        rates = billing.bulk_rates(figures)
         read = figures.get('meters', {})
         typed = saved.get(period) or {}
+        bill, loss = ('maynilad_m3', 'maynilad_bill_cents'), ('loss_m3', 'loss_cents')
         rows.append([statements.month_label(period),
                      *(_typed_or_excel(f'{Decimal(read[key]):,}' if key in read else '', 'meters' in typed) for key, _ in meters),
-                     *(_typed_or_excel(cell, bool(typed)) for cell in (
-                         f"{Decimal(figures['maynilad_m3']):,}", ui.money(figures['maynilad_bill_cents']), f'₱{rates.maynilad_rate}',
-                         f"{Decimal(figures['loss_m3']):,}", ui.money(figures['loss_cents']), f'₱{rates.loss_rate}'))])
+                     *(cell for m3, cents in (bill, loss) for cell in (
+                         _typed_or_excel(f'{Decimal(figures[m3]):,}' if m3 in figures else '', m3 in typed),
+                         _typed_or_excel(ui.money(figures[cents]) if cents in figures else '', cents in typed),
+                         _typed_or_excel(_peso_rate(figures.get(cents), figures.get(m3)), m3 in typed and cents in typed)))])
     foot = ['Total', *(f"{sum(Decimal(f.get('meters', {}).get(key, 0)) for _, f in entered):,}" for key, _ in meters),
-            f"{sum(Decimal(f['maynilad_m3']) for _, f in entered):,}", ui.money(sum(f['maynilad_bill_cents'] for _, f in entered)), '',
-            f"{sum(Decimal(f['loss_m3']) for _, f in entered):,}", ui.money(sum(f['loss_cents'] for _, f in entered)), ''] if entered else None
+            f"{sum(Decimal(f.get('maynilad_m3', 0)) for _, f in entered):,}", ui.money(sum(f.get('maynilad_bill_cents', 0) for _, f in entered)), '',
+            f"{sum(Decimal(f.get('loss_m3', 0)) for _, f in entered):,}", ui.money(sum(f.get('loss_cents', 0) for _, f in entered)), ''] if entered else None
+    from_excel = any(key not in (saved.get(period) or {}) for period, figures in entered for key in figures)
+    missing = [statements.month_label(period) for period, figures in entered if billing.bulk_missing(figures)]
     years = ui.join([ui.raw('<form class="form filters" method="get" action="/reports/maynilad">'),
                      ui.select('Year', 'year', [str(y) for y in range(this_year + 1, this_year - 6, -1)], value=year),
                      ui.big_view_field(req.is_big_view),
@@ -219,8 +222,9 @@ def maynilad_report(req):
         ui.heading('Maynilad bill by month', f'January to December {year}', crumbs=[REPORTS_CRUMB, 'Maynilad bill by month'],
                    actions=ui.big_view_link('/reports/maynilad', {'year': year}, req.is_big_view)),
         years,
+        ui.notice(f'Not complete yet: {", ".join(missing)}. The totals count only what is filled in.', 'warn') if missing else '',
         ui.notice('Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill. Slanted figures '
-                  'come from the office’s yearly Excel sheet.' if any(not saved.get(period) for period, _ in entered) else
+                  'come from the office’s yearly Excel sheet.' if from_excel else
                   'Months with nothing entered are blank. The figures are typed each month on Admin > Maynilad bill.', 'info')
         if len(saved) < 12 else '',
         ui.section('Charts', ui.raw(f'<div class="chart-pair">{charts}</div>') if charts else
@@ -235,14 +239,20 @@ def maynilad_report(req):
 
 
 def _with_excel(typed, excel):
-    """The month as typed; the yearly sheet stands in for a month nobody typed, and for mother meters left out of the form when
-    they add up to the total that was typed."""
+    """The month as typed; the yearly sheet stands in for each figure nobody typed, and for mother meters left out of the form
+    when they add up to the month's total."""
     if not typed or not excel:
         return typed or excel
+    month = {**{key: excel[key] for key in billing.BULK_FIGURES}, **typed}
     meters = excel.get('meters', {})
-    if 'meters' not in typed and meters and sum(map(Decimal, meters.values())) == Decimal(typed['maynilad_m3']):
-        return {**typed, 'meters': meters}
-    return typed
+    if 'meters' not in typed and meters and sum(map(Decimal, meters.values())) == Decimal(month['maynilad_m3']):
+        month['meters'] = meters
+    return month
+
+
+def _peso_rate(cents, m3):
+    rate = billing.rate_per_m3(cents, m3)
+    return '' if rate is None else f'₱{rate}'
 
 
 def _typed_or_excel(text, is_typed):
@@ -718,7 +728,7 @@ def consumption_report(req):
 
 def _maynilad_section(bulk, loss_billed, period):
     if bulk is None:
-        return ui.notice("No Maynilad bill saved for this month yet. Add it in Admin > Maynilad bill to get the month's rates.")
+        return ui.notice("The Maynilad bill of this month is not saved or not complete yet. Fill it in on Admin > Maynilad bill to get the month's rates.")
     return ui.section('Maynilad bill and system loss', ui.facts([
         ('Maynilad rate this month', f'₱{bulk.maynilad_rate} per m³'),
         ('System loss rate', f'₱{bulk.loss_rate} per m³'),

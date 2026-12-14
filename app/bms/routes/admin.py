@@ -630,6 +630,31 @@ def _peso_text(value):
 
 # --- Maynilad bill and system loss ------------------------------------------------------------------------------
 
+# The form's boxes by name: one person types the bill, another the system loss later, so a save from a page opened before
+# the other's is merged box by box (editing.merge_form) and never wipes what they added.
+MAYNILAD_LABELS = {'maynilad_bill': 'Total Maynilad bill', **{f'{key}_m3': f'{label} mother meter' for key, label in billing.MOTHER_METERS},
+                   'maynilad_m3': 'Total Maynilad cubic metres', 'loss_amount': 'System loss amount', 'loss_m3': 'System loss cubic metres',
+                   'has_subsidy': 'The HOA pays part of the system loss', 'subsidy_percent': 'HOA subsidy'}
+MAYNILAD_CANONICAL = {'maynilad_bill': parse_pesos, 'loss_amount': parse_pesos, 'subsidy_percent': int,
+                      **{name: lambda text: billing.parse_cubic_meters(text, 'Cubic metres')
+                         for name in ('maynilad_m3', 'loss_m3', *(f'{key}_m3' for key, _ in billing.MOTHER_METERS))}}
+LATER = 'can be added later'
+
+
+def _maynilad_text(figures):
+    """A month's saved figures as the form shows them."""
+    meters, subsidy = figures.get('meters') or {}, int(figures.get('subsidy_percent', 0))
+    return {'maynilad_bill': _money_text(figures.get('maynilad_bill_cents')),
+            **{f'{key}_m3': _cubic_text(meters.get(key)) for key, _ in billing.MOTHER_METERS},
+            'maynilad_m3': _cubic_text(figures.get('maynilad_m3')), 'loss_amount': _money_text(figures.get('loss_cents')),
+            'loss_m3': _cubic_text(figures.get('loss_m3')), 'has_subsidy': 'yes' if subsidy else '',
+            'subsidy_percent': str(subsidy) if subsidy else ''}
+
+
+def _maynilad_version(c, period):
+    return c.scalar('SELECT version FROM settings WHERE key = ?', (billing.bulk_key(period),)) or 0
+
+
 @route('GET', '/admin/maynilad', roles=ADMIN)
 def maynilad_page(req):
     with db.connect() as c:
@@ -637,106 +662,150 @@ def maynilad_page(req):
         if not billing.PERIOD_PATTERN.fullmatch(period):
             raise NotFound('That billing month is not valid.')
         figures = billing.get_bulk_water(c, period) or {}
+        version = _maynilad_version(c, period)
         saved = c.all('SELECT key, value FROM settings WHERE key LIKE ? ORDER BY key DESC LIMIT 24',
                       (billing.BULK_KEY_PREFIX + '%',))
     month = statements.month_label(period)
-    rates = billing.bulk_rates(figures) if figures else None
+    rates = billing.bulk_rates(figures)
+    text = _maynilad_text(figures)
     result = ''
+    if figures and not rates:
+        result = ui.notice(f'{month} is saved but not complete. Still missing: {", ".join(billing.bulk_missing(figures))}. '
+                           'No system loss is charged until these are filled in.', 'warn')
     if rates:
         result = ui.section(f'Rates for {month}', ui.facts([
             ('Maynilad rate', f"{format_pesos(figures['maynilad_bill_cents'])} ÷ {figures['maynilad_m3']} m³ = ₱{rates.maynilad_rate} per m³"),
             ('System loss', f"{format_pesos(figures['loss_cents'])} ÷ {figures['loss_m3']} m³ = ₱{rates.loss_rate} per m³"),
             *([('HOA subsidy', f'{rates.subsidy_percent}%')] if rates.subsidy_percent else []),
-            *([('Mother meters', ' + '.join(f"{label} {Decimal(figures['meters'][key]):,} m³" for key, label in billing.MOTHER_METERS))]
+            *([('Mother meters', ' + '.join(f"{label} {Decimal(figures['meters'][key]):,} m³" for key, label in billing.MOTHER_METERS
+                                             if key in figures['meters']))]
               if figures.get('meters') else []),
             ('Charged to homeowners', f'₱{rates.charged_loss_rate} per m³ of water used, as a separate "System loss" line'),
         ]))
     fields = ui.join([
         ui.raw(f'<input type="hidden" name="period" value="{ui.esc(period)}">'),
-        ui.field('Total Maynilad bill (₱)', 'maynilad_bill', value=_money_text(figures.get('maynilad_bill_cents')),
+        editing.version_fields(version, text),
+        ui.field('Total Maynilad bill (₱)', 'maynilad_bill', value=text['maynilad_bill'], required=False, optional_tag=LATER,
                  attrs='inputmode="decimal"', hint='Both mother meters together, for example 3,215,356.84'),
         # Office, 2026-12-12: the village has two mother meters, Gen. Luis and Llano; the bill's m³ is both together.
-        *[ui.field(f'{label} mother meter cubic metres', f'{key}_m3', value=_cubic_text((figures.get('meters') or {}).get(key)),
+        *[ui.field(f'{label} mother meter cubic metres', f'{key}_m3', value=text[f'{key}_m3'],
                    attrs='inputmode="decimal"', required=False) for key, label in billing.MOTHER_METERS],
-        ui.field('Total Maynilad cubic metres', 'maynilad_m3', value=_cubic_text(figures.get('maynilad_m3')), attrs='inputmode="decimal"',
-                 required=False, hint='Leave empty to add the two mother meters. For example 55,619'),
-        ui.field('System loss amount (₱)', 'loss_amount', value=_money_text(figures.get('loss_cents')), attrs='inputmode="decimal"',
-                 hint='For example 439,773.24'),
-        ui.field('System loss cubic metres', 'loss_m3', value=_cubic_text(figures.get('loss_m3')), attrs='inputmode="decimal"',
-                 hint='For example 21,692'),
+        ui.field('Total Maynilad cubic metres', 'maynilad_m3', value=text['maynilad_m3'], attrs='inputmode="decimal"',
+                 required=False, optional_tag=LATER, hint='Leave empty to add the two mother meters. For example 55,619'),
+        ui.field('System loss amount (₱)', 'loss_amount', value=text['loss_amount'], attrs='inputmode="decimal"',
+                 required=False, optional_tag=LATER, hint='For example 439,773.24'),
+        ui.field('System loss cubic metres', 'loss_m3', value=text['loss_m3'], attrs='inputmode="decimal"',
+                 required=False, optional_tag=LATER, hint='For example 21,692'),
         # Office, 2026-12-12: a subsidy is decided now and then; unticked, the box is hidden (and not sent) and it is 0.
-        ui.checkbox('The HOA pays part of the system loss (subsidy)', 'has_subsidy', checked=bool(int(figures.get('subsidy_percent', 0)))),
+        ui.checkbox('The HOA pays part of the system loss (subsidy)', 'has_subsidy', checked=bool(text['has_subsidy'])),
         ui.raw('<div data-if="has_subsidy">'),
-        ui.field('HOA subsidy (% of system loss the HOA pays)', 'subsidy_percent', value=figures.get('subsidy_percent', 0),
+        ui.field('HOA subsidy (% of system loss the HOA pays)', 'subsidy_percent', value=text['subsidy_percent'] or '0',
                  attrs='inputmode="numeric"', hint='June 2026 was 50.'),
         ui.raw('</div>'),
-        ui.reason('Where are these figures from?', hint='Required. For example: Maynilad bill received November 20.'),
+        ui.reason('Where are these figures from?', required=False, hint='For example: Maynilad bill received November 20.'),
     ])
     pick = ui.join([ui.raw('<form class="form filters" method="get" action="/admin/maynilad">'),
                     ui.field('Billing month', 'period', type='month', value=period),
                     ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
-    saved_rates = [(row['key'][len(billing.BULK_KEY_PREFIX):], billing.bulk_rates(json.loads(row['value'])))
-                   for row in saved if json.loads(row['value'])]
+    saved_months = [(row['key'][len(billing.BULK_KEY_PREFIX):], json.loads(row['value'])) for row in saved if json.loads(row['value'])]
     # The subsidy column only while some month has one (office: "para wala na sa reporting" when there is none).
-    with_subsidy = any(rates.subsidy_percent for _, rates in saved_rates)
-    history = [[statements.month_label(period), *_rate_cells(rates, with_subsidy)] for period, rates in saved_rates]
+    with_subsidy = any(int(kept.get('subsidy_percent', 0)) for _, kept in saved_months)
+    with_missing = any(billing.bulk_missing(kept) for _, kept in saved_months)
+    history = [[_link(f'/admin/maynilad?period={saved_period}', statements.month_label(saved_period)), *_rate_cells(kept, with_subsidy),
+                *([', '.join(billing.bulk_missing(kept)) or '—'] if with_missing else [])]
+               for saved_period, kept in saved_months]
     body = ui.join([
         ui.notice('From the Maynilad bill each month. The system works out the rate per m³ the way the office does: '
                   'total bill ÷ cubic metres, and system loss amount ÷ its cubic metres.'),
         pick, result,
         ui.section(f'Figures for {month}', ui.form('/admin/maynilad', req.user['csrf'], fields, 'Save and update draft bills',
                                                            confirm='Save the Maynilad bill? The system loss of every draft bill of this month is worked out again.', attrs='data-sum'),
-                   lead="Saving also recalculates this month's draft bills. Issued bills never change."),
+                   lead="Save what you have now and add the rest later. Saving also recalculates this month's draft bills. "
+                        'Issued bills never change.'),
         ui.section('Saved months', ui.table(['Billing month', 'Maynilad rate', 'System loss', *(['Subsidy'] if with_subsidy else []),
-                                             'Charged per m³'], history,
+                                             'Charged per m³', *(['Still missing'] if with_missing else [])], history,
                                             empty='Nothing saved yet.', numeric_cols=range(1, 5 if with_subsidy else 4))),
     ])
     return _page(req, 'Maynilad bill and system loss', body, 'maynilad')
 
 
-@route('POST', '/admin/maynilad', roles=ADMIN, reason=True)
+@route('POST', '/admin/maynilad', roles=ADMIN)
 def save_maynilad(req, c):
+    """Saves what is typed; a figure left empty can be added later (Jorell, 2026-12-14). What is typed must still be right."""
     period = req.period('period')
+    before = billing.get_bulk_water(c, period)
+    kept, who = _merge_maynilad(req, c, period, before or {})
+    figures = _typed_maynilad(req)
+    month = statements.month_label(period)
+    target = f'/admin/maynilad?period={period}'
+    if not figures and not before:
+        raise UserError('Nothing is typed yet. Type at least one figure of the Maynilad bill, then save.')
+    drafts = set_bulk_water(c, req.user, period, before, figures or None)
+    note = editing.kept_note(kept, MAYNILAD_LABELS, who)
+    updated = f'{drafts} draft bill{"s" if drafts != 1 else ""} updated.{note}'
+    if not figures:
+        return Redirect(target, ('warn', f'The Maynilad figures of {month} were taken out: every box was empty. {updated}'))
+    rates = billing.bulk_rates(figures)
+    if rates is None:
+        return Redirect(target, ('warn', f'Saved. Still missing for {month}: {", ".join(billing.bulk_missing(figures))}. '
+                                         f'No system loss is charged until these are filled in. {updated}'))
+    return Redirect(target, ('success', (
+        f'Saved. Maynilad rate ₱{rates.maynilad_rate}, system loss ₱{rates.loss_rate}, charged ₱{rates.charged_loss_rate} per m³. {updated}')))
+
+
+def _merge_maynilad(req, c, period, saved):
+    """(boxes kept from another person's save, their name). Both changed the same box: the page that asks which to keep."""
+    version = editing.posted_version(req)
+    if version is None or version == _maynilad_version(c, period):
+        return [], ''
+    text = _maynilad_text(saved)
+    conflicts, kept = editing.merge_form(req, text, MAYNILAD_LABELS, MAYNILAD_CANONICAL)
+    who, when = editing.last_change(c, 'settings', billing.bulk_key(period))
+    if conflicts:
+        raise ShowPage('Maynilad bill', editing.resolver_page(
+            req, title='Maynilad bill: choose what to keep', crumbs=[('Admin', '/admin'), ('Maynilad bill', '/admin/maynilad'), 'Choose what to keep'],
+            action='/admin/maynilad', labels=MAYNILAD_LABELS, conflicts=conflicts, saved_text=text,
+            version=_maynilad_version(c, period), who=who, when=when, cancel=f'/admin/maynilad?period={period}'), active='admin')
+    return kept, who
+
+
+def _typed_maynilad(req):
+    """The month's figures as typed, without those left empty; {} when no figure is typed."""
     meters = _mother_meters(req)
     total = req.text('maynilad_m3', 'Maynilad cubic metres', limit=20, required=False)
-    if not total and not meters:
-        raise UserError('Type the total Maynilad cubic metres, or the cubic metres of both mother meters.')
-    total_m3 = billing.parse_cubic_meters(total, 'Maynilad cubic metres') if total else sum(meters.values())
-    if meters and sum(meters.values()) != total_m3:
+    both_meters = len(meters) == len(billing.MOTHER_METERS)
+    total_m3 = billing.parse_cubic_meters(total, 'Maynilad cubic metres') if total else sum(meters.values()) if both_meters else None
+    if both_meters and sum(meters.values()) != total_m3:
         both = ' + '.join(f'{label} {meters[key]:,}' for key, label in billing.MOTHER_METERS)
         raise UserError(f'{both} = {sum(meters.values()):,} m³, but the total Maynilad cubic metres is {total_m3:,}. '
                         'Correct one of them, or leave the total empty to add the two meters.')
-    figures = {
-        'maynilad_bill_cents': req.pesos('maynilad_bill', 'Total Maynilad bill'),
-        'maynilad_m3': format_reading(total_m3),
-        'loss_cents': req.pesos('loss_amount', 'System loss amount'),
-        'loss_m3': format_reading(billing.parse_cubic_meters(req.text('loss_m3', 'System loss cubic metres', limit=20),
-                                                             'System loss cubic metres')),
-        # The box is sent only while "subsidy" is ticked (a hidden box is not sent): no box, no subsidy.
-        'subsidy_percent': _whole(req, 'subsidy_percent', 'HOA subsidy', 0, 100) if req.form.get('subsidy_percent') is not None else 0,
-    }
+    if total_m3 is not None and sum(meters.values()) > total_m3:
+        raise UserError(f'One mother meter alone has {sum(meters.values()):,} m³, more than the total Maynilad cubic metres ({total_m3:,}). Correct one of them.')
+    figures = {}
+    if req.form.get('maynilad_bill', '').strip():
+        figures['maynilad_bill_cents'] = req.pesos('maynilad_bill', 'Total Maynilad bill')
+        if figures['maynilad_bill_cents'] <= 0:
+            raise UserError('The Maynilad bill must be more than zero.')
+    if total_m3 is not None:
+        figures['maynilad_m3'] = format_reading(total_m3)
+    if req.form.get('loss_amount', '').strip():
+        figures['loss_cents'] = req.pesos('loss_amount', 'System loss amount')
+    loss_m3 = req.text('loss_m3', 'System loss cubic metres', limit=20, required=False)
+    if loss_m3:
+        figures['loss_m3'] = format_reading(billing.parse_cubic_meters(loss_m3, 'System loss cubic metres'))
     if meters:
         figures['meters'] = {key: format_reading(m3) for key, m3 in meters.items()}
-    if figures['maynilad_bill_cents'] <= 0:
-        raise UserError('The Maynilad bill must be more than zero.')
-    before = billing.get_bulk_water(c, period)
-    drafts = set_bulk_water(c, req.user, period, before, figures)
-    rates = billing.bulk_rates(figures)
-    return Redirect(f'/admin/maynilad?period={period}', ('success', (
-        f'Saved. Maynilad rate ₱{rates.maynilad_rate}, system loss ₱{rates.loss_rate}, charged ₱{rates.charged_loss_rate} per m³. '
-        f'{drafts} draft bill{"s" if drafts != 1 else ""} updated.')))
+    # The subsidy box is sent only while it is ticked (a hidden box is not sent): no box, no subsidy. Ticked and empty is
+    # refused: it would charge the homeowners the whole loss.
+    subsidy = _whole(req, 'subsidy_percent', 'HOA subsidy', 0, 100) if req.checkbox('has_subsidy') or req.form.get('subsidy_percent', '').strip() else 0
+    return {**figures, 'subsidy_percent': subsidy} if figures else {}
 
 
 def _mother_meters(req):
-    """{meter key: m³} of the two mother meters, or {} when neither is typed; one without the other is refused."""
+    """{meter key: m³} of the mother meters typed; one may come before the other."""
     typed = {key: req.text(f'{key}_m3', f'{label} cubic metres', limit=20, required=False) for key, label in billing.MOTHER_METERS}
-    if not any(typed.values()):
-        return {}
     labels = dict(billing.MOTHER_METERS)
-    if not all(typed.values()):
-        missing = next(labels[key] for key, text in typed.items() if not text)
-        raise UserError(f'Type the {missing} mother meter too, or leave both meters empty.')
-    return {key: billing.parse_cubic_meters(text, f'{labels[key]} cubic metres') for key, text in typed.items()}
+    return {key: billing.parse_cubic_meters(text, f'{labels[key]} cubic metres') for key, text in typed.items() if text}
 
 
 def set_bulk_water(c, user, period, before, figures, *, reason='', reverts_id=None):
@@ -760,9 +829,13 @@ def _cubic_text(m3):
     return f'{Decimal(m3):,}' if m3 else ''
 
 
-def _rate_cells(rates, with_subsidy):
-    return [f'₱{rates.maynilad_rate}', f'₱{rates.loss_rate}', *([f'{rates.subsidy_percent}%'] if with_subsidy else []),
-            f'₱{rates.charged_loss_rate}']
+def _rate_cells(figures, with_subsidy):
+    """A saved month's rates; the rate whose figures are not both in yet is a dash."""
+    rates = billing.bulk_rates(figures)
+    shown = [billing.rate_per_m3(figures.get('maynilad_bill_cents'), figures.get('maynilad_m3')),
+             billing.rate_per_m3(figures.get('loss_cents'), figures.get('loss_m3'))]
+    return [*(f'₱{rate}' if rate is not None else '—' for rate in shown),
+            *([f"{int(figures.get('subsidy_percent', 0))}%"] if with_subsidy else []), f'₱{rates.charged_loss_rate}' if rates else '—']
 
 
 # --- backup ----------------------------------------------------------------------------------------------------

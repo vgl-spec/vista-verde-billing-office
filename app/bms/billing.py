@@ -194,17 +194,35 @@ def bulk_key(period):
 
 
 def get_bulk_water(c, period):
-    """The saved Maynilad figures for a billing month, or None."""
+    """The saved Maynilad figures for a billing month (some may still be missing: bulk_missing), or None."""
     raw = c.scalar('SELECT value FROM settings WHERE key = ?', (bulk_key(period),))
     return json.loads(raw) if raw is not None else None
 
 
-def bulk_rates(figures):
-    """Per-m³ rates from saved figures; None when nothing is saved for the month."""
-    if not figures:
+# The figures a month needs before anybody is charged system loss. The office saves what it has and adds the rest later
+# (Jorell, 2026-12-14), so a saved month may lack any of them.
+BULK_FIGURES = {'maynilad_bill_cents': 'total Maynilad bill', 'maynilad_m3': 'total Maynilad cubic metres',
+                'loss_cents': 'system loss amount', 'loss_m3': 'system loss cubic metres'}
+
+
+def bulk_missing(figures):
+    """The figures a month still lacks, in words; every one of them when nothing is saved."""
+    return [label for key, label in BULK_FIGURES.items() if (figures or {}).get(key) is None]
+
+
+def rate_per_m3(cents, m3):
+    """Pesos per m³, rounded to the centavo once; None while either figure is missing."""
+    if cents is None or m3 is None:
         return None
-    maynilad = (Decimal(figures['maynilad_bill_cents']) / 100 / Decimal(figures['maynilad_m3'])).quantize(CENTAVO, 'ROUND_HALF_UP')
-    loss = (Decimal(figures['loss_cents']) / 100 / Decimal(figures['loss_m3'])).quantize(CENTAVO, 'ROUND_HALF_UP')
+    return (Decimal(cents) / 100 / Decimal(m3)).quantize(CENTAVO, 'ROUND_HALF_UP')
+
+
+def bulk_rates(figures):
+    """Per-m³ rates from saved figures; None until the month is complete, so no bill is made from half of them."""
+    if bulk_missing(figures):
+        return None
+    maynilad = rate_per_m3(figures['maynilad_bill_cents'], figures['maynilad_m3'])
+    loss = rate_per_m3(figures['loss_cents'], figures['loss_m3'])
     subsidy = int(figures.get('subsidy_percent', 0))
     charged = (loss * (100 - subsidy) / 100).quantize(CENTAVO, 'ROUND_HALF_UP')
     return BulkRates(maynilad, loss, charged, subsidy)
