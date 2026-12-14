@@ -472,7 +472,7 @@ def day_report(req):
         not_in_drawer = _not_in_drawer(c, day)
         takeouts = c.all('SELECT * FROM cash_drawer_takeouts WHERE drawer_id = ? ORDER BY taken_at', (drawer['id'],))
         payouts = c.all("SELECT id, kind, voucher_no, paid_to, particulars, amount_cents FROM cash_outs WHERE drawer_id = ? "
-                        "AND status = 'posted' ORDER BY created_at", (drawer['id'],))
+                        "AND status = 'posted' ORDER BY created_at, line_no", (drawer['id'],))
         names = _user_names(c, [t['taken_by'] for t in takeouts] + [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
     is_admin = req.user['role'] == 'admin'
     crumbs = [CASHIER_CRUMB, DAYS_CRUMB if is_admin else DRAWER_CRUMB, _day_text(day)]

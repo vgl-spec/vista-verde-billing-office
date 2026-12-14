@@ -6,9 +6,12 @@ the CV number, and both say where the cash came from:
 
     'drawer'  the day's cash drawer: the drawer should then hold that much less (cash_drawer.summarize)
     'petty'   a separate petty cash fund: listed, the drawer is not touched
-    'earlier' cash of an earlier day whose drawer was never opened or is already counted and closed (an old voucher typed
-              in late): listed on its day, no count changes. Never chosen on the form: 'drawer' becomes this once the
+    'earlier' cash of a day whose drawer was never opened or is already counted and closed (mostly an old voucher typed in
+              late): listed on its day, no count changes. Never chosen on the form: 'drawer' becomes this once the
               person confirms (`NeedsConfirm('earlier_day')`)
+
+One voucher can have several lines (its words, fund and amount each): one row of `cash_outs` a line, the same CV number
+and `created_at`, `line_no` from 1. They are saved together and voided together.
 
 A refund never changes the receipt it refunds: the receipt stays posted on its day, so that day's collections and
 closing stay as they were counted. What the refund does to the homeowner depends on what the receipt paid:
@@ -23,6 +26,7 @@ closing stay as they were counted. What the refund does to the homeowner depends
 A receipt with a standing refund cannot be voided (payments.void_posted): the void would take the money off its day
 while the refund already paid it out.
 """
+from dataclasses import dataclass
 from datetime import date
 
 from . import NeedsConfirm, UserError, audit, billing, cash_drawer, cashier, db, ledger, receipts
@@ -31,22 +35,61 @@ from .money import format_pesos
 
 KINDS = {'voucher': 'Cash/check voucher', 'refund': 'Refund'}
 CHOSEN_SOURCES = {'drawer': 'Today’s cash drawer', 'petty': 'Petty cash'}   # what the form offers
-SOURCES = {**CHOSEN_SOURCES, 'earlier': 'Cash of an earlier day'}
+SOURCES = {**CHOSEN_SOURCES, 'earlier': 'Cash, drawer not changed'}
 VOUCHER_FUNDS = {fund: FUNDS[fund] for fund in ('water', 'dues', 'misc')}
 MAX_VOUCHER_NO = 20
 MAX_TEXT = 200
 COLUMNS = ('c.id, c.kind, c.voucher_no, c.paid_on, c.source, c.fund, c.paid_to, c.particulars, c.amount_cents, c.payment_id, '
-           'c.ledger_entry_id, c.drawer_id, c.status, c.created_by, c.created_at, c.void_reason, c.voided_by, c.voided_at')
+           'c.ledger_entry_id, c.drawer_id, c.line_no, c.status, c.created_by, c.created_at, c.void_reason, c.voided_by, c.voided_at')
 
 
-def record_voucher(c, user, *, voucher_no, paid_on, source, fund, paid_to, particulars, amount_cents, confirmed=()):
-    """Save one cash/check voucher; returns its id."""
-    if fund not in VOUCHER_FUNDS:
-        raise UserError('Choose the fund the money comes from.')
-    if not paid_to or not particulars:
+@dataclass(frozen=True)
+class Line:
+    fund: str
+    particulars: str
+    amount_cents: int
+
+
+@dataclass(frozen=True)
+class Voucher:
+    voucher_no: str
+    paid_on: str
+    paid_to: str
+    lines: tuple    # of Line, at least one
+
+    @property
+    def amount_cents(self):
+        return sum(line.amount_cents for line in self.lines)
+
+
+def record_vouchers(c, user, vouchers, source, confirmed=()):
+    """Save cash/check vouchers together, all or none; returns the id of each one's first line. The days whose drawer is not
+    counted again are asked about once for all of them."""
+    if 'earlier_day' not in confirmed and source == 'drawer':
+        days = sorted({voucher.paid_on for voucher in vouchers})
+        uncounted = [(day, drawer) for day in days for drawer in [cash_drawer.drawer_on(c, day)] if _is_uncounted(day, drawer)]
+        if uncounted:
+            raise NeedsConfirm(_uncounted_question(uncounted), 'earlier_day')
+    first_ids = []
+    for voucher in vouchers:
+        try:
+            first_ids.append(_record_voucher(c, user, voucher, source, confirmed))
+        except UserError as error:
+            raise UserError(f'CV {voucher.voucher_no}: {error}' if len(vouchers) > 1 else str(error)) from None
+    return first_ids
+
+
+def _record_voucher(c, user, voucher, source, confirmed):
+    if not voucher.paid_to or not voucher.lines or not all(line.particulars for line in voucher.lines):
         raise UserError('Type who is paid and what for.')
-    source, drawer = _check(c, voucher_no, paid_on, source, amount_cents, confirmed)
-    return _insert(c, user, 'voucher', voucher_no, paid_on, source, fund, paid_to, particulars, amount_cents, drawer)
+    if not all(line.fund in VOUCHER_FUNDS for line in voucher.lines):
+        raise UserError('Choose the fund the money comes from.')
+    if not all(line.amount_cents > 0 for line in voucher.lines):
+        raise UserError('The amount must be more than zero.')
+    source, drawer = _check(c, voucher.voucher_no, voucher.paid_on, source, voucher.amount_cents, confirmed)
+    saved_at = db.now()
+    return [_insert(c, user, 'voucher', voucher.voucher_no, voucher.paid_on, source, line.fund, voucher.paid_to, line.particulars,
+                    line.amount_cents, drawer, line_no=number, saved_at=saved_at) for number, line in enumerate(voucher.lines, start=1)][0]
 
 
 def record_refund(c, user, payment, *, voucher_no, paid_on, source, particulars, amount_cents, confirmed=()):
@@ -79,24 +122,32 @@ def record_refund(c, user, payment, *, voucher_no, paid_on, source, particulars,
 
 
 def void(c, user, cash_out, reason):
-    """Take back one voucher or refund; False when it already was. A refund's balance line goes back with it."""
+    """Take back one voucher (every line of it) or refund; False when it already was. A refund's balance line goes back with it."""
     if cash_out['drawer_id'] and cash_out['status'] == 'posted':
         drawer = cash_drawer.load_drawer(c, cash_out['drawer_id'])
         if drawer['status'] == 'closed':
             raise UserError('The cash drawer of that day is closed. Void its closing first, then this, then count and close the day again.')
-    if not c.transition('cash_outs', cash_out['id'], 'status', 'posted', 'voided',
-                        {'void_reason': reason, 'voided_by': user['id'], 'voided_at': db.now()}):
-        return False
+    lines, voided_at = lines_of(c, cash_out), db.now()
+    for line in lines:
+        if not c.transition('cash_outs', line['id'], 'status', 'posted', 'voided',
+                            {'void_reason': reason, 'voided_by': user['id'], 'voided_at': voided_at}):
+            return False
     if cash_out['ledger_entry_id']:
         ledger.reverse(c, cash_out['ledger_entry_id'], f"Void of refund CV {cash_out['voucher_no']}: {reason}", user)
     audit.log(c, user, 'cash_out.void', 'cash_out', cash_out['id'], {'status': 'posted'},
-              {'status': 'voided', 'amount_cents': cash_out['amount_cents']}, reason=reason)
+              {'status': 'voided', 'amount_cents': sum(line['amount_cents'] for line in lines)}, reason=reason)
     return True
 
 
 def load(c, cash_out_id):
     return c.one(f'SELECT {COLUMNS}, COALESCE(u.display_name, \'\') AS made_by FROM cash_outs c '
                  'LEFT JOIN users u ON u.id = c.created_by WHERE c.id = ?', (cash_out_id,))
+
+
+def lines_of(c, cash_out):
+    """Every line saved with this one on the same voucher, in order (a refund has one)."""
+    return c.all(f'SELECT {COLUMNS} FROM cash_outs c WHERE c.voucher_no = ? AND c.created_at = ? ORDER BY c.line_no',
+                 (cash_out['voucher_no'], cash_out['created_at']))
 
 
 def of_payment(c, payment_id):
@@ -127,7 +178,7 @@ def fund_of_payment(c, payment_id):
 def of_day(c, day):
     """The day's standing vouchers and refunds, in the order they were written."""
     return c.all(f"SELECT {COLUMNS}, COALESCE(p.receipt_type || ' ' || p.receipt_no, '') AS receipt FROM cash_outs c "
-                 "LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on = ? AND c.status = 'posted' ORDER BY c.created_at", (day,))
+                 "LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on = ? AND c.status = 'posted' ORDER BY c.created_at, c.line_no", (day,))
 
 
 def between(c, first, last, limit, *, sources=()):
@@ -137,19 +188,19 @@ def between(c, first, last, limit, *, sources=()):
     only = f"AND c.source IN ({', '.join('?' * len(sources))}) " if sources else ''
     return c.all(f"SELECT {COLUMNS}, COALESCE(p.receipt_type || ' ' || p.receipt_no, '') AS receipt FROM cash_outs c "
                  f'LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on BETWEEN ? AND ? {only}'
-                 'ORDER BY c.paid_on DESC, c.created_at DESC LIMIT ?', (first, last, *sources, limit))
+                 'ORDER BY c.paid_on DESC, c.created_at DESC, c.line_no LIMIT ?', (first, last, *sources, limit))
 
 
 def standing_between(c, first, last, limit):
     """Standing vouchers and refunds of a date range, oldest first, at most `limit` (Reports > Collections)."""
     return c.all(f"SELECT {COLUMNS}, COALESCE(p.receipt_type || ' ' || p.receipt_no, '') AS receipt FROM cash_outs c "
                  "LEFT JOIN payments p ON p.id = c.payment_id WHERE c.paid_on BETWEEN ? AND ? AND c.status = 'posted' "
-                 'ORDER BY c.paid_on, c.created_at LIMIT ?', (first, last, limit))
+                 'ORDER BY c.paid_on, c.created_at, c.line_no LIMIT ?', (first, last, limit))
 
 
 def totals_between(c, first, last):
     """Standing vouchers and refunds of a date range: one row per kind and where the cash came from, with n and total."""
-    return c.all("SELECT kind, source, COUNT(*) AS n, SUM(amount_cents) AS total FROM cash_outs WHERE status = 'posted' "
+    return c.all("SELECT kind, source, COUNT(DISTINCT voucher_no) AS n, SUM(amount_cents) AS total FROM cash_outs WHERE status = 'posted' "
                  'AND paid_on >= ? AND paid_on <= ? GROUP BY kind, source ORDER BY kind, source', (first, last))
 
 
@@ -182,15 +233,15 @@ def _check(c, voucher_no, paid_on, source, amount_cents, confirmed):
     if source == 'petty':
         return source, None
     drawer = cash_drawer.drawer_on(c, paid_on)
-    if paid_on < db.today() and (drawer is None or drawer['status'] == 'closed'):
+    if _is_uncounted(paid_on, drawer):
         if 'earlier_day' not in confirmed:
-            raise NeedsConfirm(_earlier_day_question(paid_on, drawer), 'earlier_day')
+            raise NeedsConfirm(_uncounted_question([(paid_on, drawer)]), 'earlier_day')
         return 'earlier', None
     if drawer is None:
         raise UserError('Today’s cash drawer is not opened yet. Open it first (Cashier > Cash drawer), or choose Petty cash.')
     # Holds the day's row until this is saved, so two payouts are counted one after the other and never past a closing.
     if not c.update('cash_drawers', drawer['id'], {'status': 'open'}, only_if={'status': 'open'}):
-        raise UserError('The cash drawer of that day is already closed. An administrator voids the closing first, or choose Petty cash.')
+        raise UserError('The cash drawer of that day was closed just now. Save again.')
     expected = cash_drawer.summarize(c, drawer).expected_in_drawer_cents
     if amount_cents > expected:
         raise UserError(f'Only {format_pesos(expected)} should be in the drawer, so {format_pesos(amount_cents)} cannot come out of it. '
@@ -198,14 +249,20 @@ def _check(c, voucher_no, paid_on, source, amount_cents, confirmed):
     return source, drawer
 
 
-def _earlier_day_question(paid_on, drawer):
-    day = db.spoken_date(date.fromisoformat(paid_on))
-    if drawer is None:
-        return (f'No cash drawer was opened on {day}. This will be saved as cash of an earlier day: it is listed on {day}, '
-                'and today’s drawer does not change. If the money was paid out today, go back and change the date.')
-    return (f'The cash drawer of {day} is already counted and closed. This will be saved as cash of an earlier day: it is listed on '
-            f'{day}, and that closing and today’s drawer do not change. If that day was short because of this money, an '
-            'administrator voids its closing first, then this is saved.')
+def _is_uncounted(paid_on, drawer):
+    """Whether nobody will count this day's drawer (again): it is closed, or an earlier day never had one."""
+    return paid_on < db.today() if drawer is None else drawer['status'] == 'closed'
+
+
+def _uncounted_question(days):
+    """`days` is [(day, drawer or None)]."""
+    listed = ', '.join(f"{db.spoken_date(date.fromisoformat(day))} ({'already counted and closed' if drawer else 'no cash drawer was opened'})"
+                       for day, drawer in days)
+    words = (f'No cash drawer will be counted again for {listed}. What was paid out is listed on its own date, and no drawer or closing '
+             'changes. If the money comes out of today’s open drawer, go back and change the date to today.')
+    if any(drawer for _, drawer in days):
+        words += ' If a closed day was short because of this money, an administrator voids its closing first, then this is saved.'
+    return words
 
 
 def _credit_for(c, account_id, purpose):
@@ -215,12 +272,13 @@ def _credit_for(c, account_id, purpose):
     return aging.credit_by_purpose.get(purpose, 0) + general
 
 
-def _insert(c, user, kind, voucher_no, paid_on, source, fund, paid_to, particulars, amount_cents, drawer, *, payment=None, entry_id=None):
+def _insert(c, user, kind, voucher_no, paid_on, source, fund, paid_to, particulars, amount_cents, drawer, *, payment=None, entry_id=None,
+            line_no=1, saved_at=None):
     cash_out_id = c.insert('cash_outs', {
         'kind': kind, 'voucher_no': voucher_no, 'paid_on': paid_on, 'source': source, 'fund': fund, 'paid_to': paid_to,
         'particulars': particulars, 'amount_cents': amount_cents, 'payment_id': payment['id'] if payment else None,
-        'ledger_entry_id': entry_id, 'drawer_id': drawer['id'] if drawer else None, 'status': 'posted',
-        'created_by': user['id'], 'created_at': db.now()})
+        'ledger_entry_id': entry_id, 'drawer_id': drawer['id'] if drawer else None, 'line_no': line_no, 'status': 'posted',
+        'created_by': user['id'], 'created_at': saved_at or db.now()})
     audit.log(c, user, f'cash_out.{kind}', 'cash_out', cash_out_id, None,
               {'voucher_no': voucher_no, 'paid_on': paid_on, 'source': source, 'fund': fund, 'paid_to': paid_to,
                'amount_cents': amount_cents, 'payment_id': payment['id'] if payment else None}, reason=particulars)

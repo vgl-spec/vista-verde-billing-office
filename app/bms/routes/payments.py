@@ -28,6 +28,10 @@ PAYMENTS_CRUMB = ('Payments', '/payments')
 # The cashier's three tabs (office request 2026-11-24): water bills, monthly dues and miscellaneous are separate
 # transactions, each with its own receipt. Keys are ledger purposes: the money pays only that kind of charge.
 PAY_PURPOSES = {'bill': 'Water Bills', 'dues': 'Monthly Dues', 'misc': 'Miscellaneous'}
+# What the homeowner's card offers (Jorell, 2026-12-14: "need din ng water lang na option"): the water receipt alone, or
+# with its dues receipt in one save. The two water tabs both pay purpose 'bill'.
+CASHIER_TABS = {'bill': 'Water Bills only', 'both': 'Water Bills and Monthly Dues', 'dues': 'Monthly Dues only', 'misc': 'Miscellaneous'}
+WATER_TABS = ('bill', 'both')
 # The papers offered on each tab, the first one chosen. Water bills always get the pre-printed Water Management Official
 # Receipt. Dues and fees (Jorell, 2026-12-04): the Acknowledgement Receipt first (his choice on 2026-12-05), the OR or
 # the handwritten Service Invoice; the AR is no longer our A4 page but printed with the water receipt's layout, like the OR.
@@ -74,7 +78,7 @@ def cashier_page(req):
             tab = req.list_filter('tab', PAY_PURPOSES, default='bill')
             return req.page('Cashier', ui.join([banner, _name_later_card(req, c, tab)]), active='payments')
         if account_id:
-            tab = req.list_filter('tab', PAY_PURPOSES, default='bill')   # _account_card: dues when there is no water tab
+            tab = req.list_filter('tab', ('', *CASHIER_TABS), default='')   # '': _account_card opens the one for what is owed
             account = c.one('SELECT * FROM accounts WHERE id = ? AND is_hidden = 0', (account_id,))
             if account is None:
                 raise NotFound('That homeowner was not found.')
@@ -139,24 +143,31 @@ def _account_card(req, c, account, tab):
     owed = {purpose: sum(ch.open_cents for ch in aging.open_charges if ch.purpose == purpose) for purpose in PAY_PURPOSES}
     water = cashier.water_owed(aging, current)
     takes_water = cashier.takes_water_payment(c, account['id'], owed['bill'])
-    if tab == 'bill' and not takes_water:
+    if not takes_water and tab in ('', *WATER_TABS):
         tab = 'dues'
+    tab = tab or ('both' if owed['dues'] > 0 else 'bill')
+    purpose = 'bill' if tab in WATER_TABS else tab
+    owes = {**owed, 'both': min(owed['bill'], owed['dues'])}
     tabs = ui.tabs([{'label': label, 'href': '/payments/cashier?' + urlencode({'account': account['id'], 'tab': key}),
-                     'current': key == tab, 'dot': owed[key] > 0} for key, label in PAY_PURPOSES.items() if takes_water or key != 'bill'])
+                     'current': key == tab, 'dot': owes[key] > 0} for key, label in CASHIER_TABS.items() if takes_water or key not in WATER_TABS])
     fields = [ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'
-                     f'<input type="hidden" name="purpose" value="{ui.esc(tab)}">')]
+                     f'<input type="hidden" name="purpose" value="{ui.esc(purpose)}">')]
     start = cashier.dues_start(c, account['id'])
     if tab == 'bill':
+        fields += [_water_fields(water, current), _receipt_fields(c, purpose)]
+    elif tab == 'both':
         dues = _dues_select(entries, aging, rate, start, paid_through, prepaid)
-        fields += [_water_fields(water, current), _receipt_fields(c, tab), _dues_with_water(c, dues, owed['dues'])]
+        fields += [_water_fields(water, current), _receipt_fields(c, purpose), _dues_with_water(c, dues)]
     elif tab == 'dues':
         fields += [_dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid), _dues_amount_field(), _receipt_fields(c, tab)]
     else:
         fields += [_misc_fields(), _receipt_fields(c, tab)]
     prefill = _check_prefill(req)
-    fields += [_check_left_notice(c, prefill), _paid_fields(prefill), _total_line() if tab == 'bill' else '']
-    open_charges = [ch for ch in aging.open_charges if ch.purpose == tab]
-    open_rows = [[ledger.WATER_PARTS[ledger.water_part(ch, current)] if tab == 'bill' else PAY_PURPOSES[tab],
+    fields += [_check_left_notice(c, prefill), _paid_fields(prefill), _total_line() if purpose == 'bill' else '']
+    paid_here = ('bill', 'dues') if tab == 'both' else (purpose,)
+    what = ' and '.join(PAY_PURPOSES[key] for key in paid_here)
+    open_charges = [ch for ch in aging.open_charges if ch.purpose in paid_here]
+    open_rows = [[ledger.WATER_PARTS[ledger.water_part(ch, current)] if ch.purpose == 'bill' else PAY_PURPOSES[ch.purpose],
                   statements.describe_open_charge(ch), ui.money(ch.open_cents)] for ch in open_charges]
     facts = [*([('Last statement', last_text)] if takes_water else [('Water from the HOA', 'No: monthly dues and misc only')]),
              ('Status', account['status'].title()),
@@ -171,11 +182,11 @@ def _account_card(req, c, account, tab):
                    + [('Monthly dues', str(ui.money(owed['dues'])))]),
         ui.facts(facts),
         tabs,
-        ui.well(ui.form('/payments/cashier', req.user['csrf'], ui.join(fields), f'Save {PAY_PURPOSES[tab].lower()} payment', attrs='data-sum')),
-        ui.section(f'{PAY_PURPOSES[tab]}: still unpaid (oldest first)',
+        ui.well(ui.form('/payments/cashier', req.user['csrf'], ui.join(fields), f'Save {what.lower()} payment', attrs='data-sum')),
+        ui.section(f'{what}: still unpaid (oldest first)',
                    ui.table(['Column', 'Charge', 'Unpaid'], open_rows, empty='Nothing is unpaid here.', numeric_cols=(2,),
                             keys=[ch.entry_id for ch in open_charges]),
-                   lead='Each box pays only the charges of its own column, oldest first.' if tab == 'bill'
+                   lead='Each box pays only the charges of its own column, oldest first.' if purpose == 'bill'
                         else 'This payment pays only these charges, oldest first.'),
         ui.section('Leave a note for the office', note_form(req, account_id=account['id']),
                    lead='Something to put right later. It stays on Cashier > To settle until it is done.'),
@@ -224,11 +235,11 @@ def _water_fields(owed, current, *, with_owed=True):
     return ui.join([ui.raw('<div class="pay-parts">'), *boxes, ui.raw('</div>')])
 
 
-def _dues_with_water(c, dues_select, owed_dues):
+def _dues_with_water(c, dues_select):
     return ui.join([
-        ui.checkbox('Monthly dues are paid too', 'with_dues', checked=owed_dues > 0,
-                    hint='Untick when no dues are paid. Dues have their own handwritten receipt, saved together with this one.'),
-        ui.raw('<div class="pay-parts" data-if="with_dues">'), dues_select, _dues_amount_field(),
+        hidden('with_dues', 'yes'),
+        ui.raw('<h2 class="grid-title">Monthly dues</h2><p class="hint">Dues have their own handwritten receipt, saved together with the '
+               'water receipt.</p><div class="pay-parts">'), dues_select, _dues_amount_field(),
         ui.field('Dues receipt number (handwritten)', 'dues_receipt_no', hint=_last_used(c, HANDWRITTEN, 'dues'),
                  attrs=f'maxlength="{MAX_RECEIPT_LENGTH}" autocomplete="off"'),
         ui.raw('</div>')])
@@ -739,7 +750,7 @@ def _boxes(req):
         text = req.text(f'amount_{part}', label, limit=32, required=False)
         amounts[part] = parse_pesos(text) if text else 0
     if not any(amounts.values()):
-        raise UserError('Type how much was paid for water. For dues alone, use the Monthly Dues tab.')
+        raise UserError('Type how much was paid for water. For dues alone, use Monthly Dues only.')
     return amounts
 
 

@@ -146,7 +146,7 @@ def slip_html(slip, settings):
     funds_line += f' · All funds {_figure(sum(methods.values()))}'
     paid_out = ''
     if slip.paid_out:
-        listed = ', '.join(f"CV {row['voucher_no']}" for row in slip.paid_out)
+        listed = ', '.join(dict.fromkeys(f"CV {row['voucher_no']}" for row in slip.paid_out))   # once, however many lines
         paid_out = (f'<p>Less cash paid out from the drawer ({e(listed)}): {_figure(slip.paid_out_cents)} · '
                     f'<strong>Cash to deposit {_figure(methods["cash"] - slip.paid_out_cents)}</strong></p>')
     return f"""<section class="doc ts-slip">

@@ -14,7 +14,8 @@ HOME_CRUMB = ('Cash out', HOME)
 SHOWN = 500   # a few a day at most; a longer range is narrowed by its dates
 FOUND_AT_MOST = 10
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
-VOUCHER_FIELDS = ('voucher_no', 'paid_on', 'source', 'fund', 'paid_to', 'particulars', 'amount')
+ROW_FIELDS = ('voucher_no', 'paid_on', 'paid_to', 'particulars', 'fund', 'amount')
+VOUCHER_ROWS = 10
 REFUND_FIELDS = ('payment_id', 'voucher_no', 'paid_on', 'source', 'particulars', 'amount')
 QUESTIONS = ('earlier_day', 'refund_owes')   # what cash_out asks before saving (NeedsConfirm codes)
 
@@ -31,20 +32,75 @@ def cash_out_page(req):
         tabs, body]), active='payments', live=False)
 
 
+def _row_name(field, index):
+    """Numbered names, not a repeated field: a refused save and the question page bring every box back."""
+    return f'{field}_{index}'
+
+
+def _voucher_names():
+    return ['source'] + [_row_name(field, index) for index in range(VOUCHER_ROWS) for field in ROW_FIELDS]
+
+
 def _voucher_body(req, values=None, problem=''):
-    values = values or {}
+    values = values or {_row_name('paid_on', 0): db.today()}
     form = ui.form(f'{HOME}/voucher', req.user['csrf'], ui.join([
-        *_common_fields(values),
-        ui.select('Paid from which fund', 'fund', [('', 'Choose ...')] + list(cash_out.VOUCHER_FUNDS.items()), value=values.get('fund', ''),
-                  hint='The fund whose money pays it, as on the daily collections report.'),
-        ui.field('Paid to', 'paid_to', value=values.get('paid_to', ''), hint='The person or store paid, as on the voucher.',
-                 attrs=f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'),
-        ui.field('What for', 'particulars', value=values.get('particulars', ''), hint='As written on the voucher, for example: plumbing repair at the pump house.',
-                 attrs=f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'),
-        ui.field('Amount', 'amount', value=values.get('amount', ''), attrs='inputmode="decimal" autocomplete="off"'),
-    ]), 'Save cash/check voucher', confirm='Save this cash/check voucher? The money is recorded as paid out.')
-    return ui.join([ui.notice(problem, 'danger') if problem else '',
-                    ui.section('Cash/check voucher', ui.well(form), lead='An office expense paid in cash.')])
+        _source_field(values),
+        ui.table(['Row', 'CV number', 'Date', 'Paid to', 'What for', 'Fund', 'Amount'],
+                 [_voucher_row(index, values) for index in range(VOUCHER_ROWS)], numeric_cols=(6,), fixed_order=True)]),
+        'Save cash/check vouchers', confirm='Save these cash/check vouchers? The money is recorded as paid out.')
+    return ui.join([
+        ui.notice(problem, 'danger') if problem else '',
+        ui.section('Cash/check vouchers', ui.well(ui.join([ui.raw('<div class="wide">'), form, ui.raw('</div>')])),
+                   lead=f'Up to {VOUCHER_ROWS} rows in one save: one row for each voucher. When one voucher has several lines, leave the CV '
+                        'number empty on its next rows. An empty date or fund is the same as the row above. Unused rows stay empty.')])
+
+
+def _voucher_row(index, values):
+    def box(field, label, attrs, css='grid-text', kind='text'):
+        name = _row_name(field, index)
+        return ui.raw(f'<input class="{css}" type="{kind}" name="{name}" value="{ui.esc(values.get(name, ""))}" {attrs} '
+                      f'aria-label="Row {index + 1} {label}">')
+    text = f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'
+    fund_name = _row_name('fund', index)
+    funds = [('', 'Same' if index else 'Choose ...'), *cash_out.VOUCHER_FUNDS.items()]
+    options = ''.join(f'<option value="{key}"{" selected" if key == values.get(fund_name, "") else ""}>{ui.esc(label)}</option>' for key, label in funds)
+    return [str(index + 1), box('voucher_no', 'CV number', f'maxlength="{cash_out.MAX_VOUCHER_NO}" autocomplete="off"' + (' autofocus' if index == 0 else ''), 'grid-text grid-short'),
+            box('paid_on', 'date', '', kind='date'), box('paid_to', 'paid to', text), box('particulars', 'what for', text, 'grid-text grid-long'),
+            ui.raw(f'<select name="{fund_name}" aria-label="Row {index + 1} fund">{options}</select>'),
+            box('amount', 'amount', 'inputmode="decimal" maxlength="14" autocomplete="off"', 'grid-input')]
+
+
+def _typed_vouchers(req):
+    """The rows of the voucher form as vouchers; UserError names the row. An empty CV number is another line of the voucher
+    above it; an empty date or fund is the row above's."""
+    typed, day, fund = [], '', ''
+    for index in range(VOUCHER_ROWS):
+        row = {field: req.form.get(_row_name(field, index), '').strip() for field in ROW_FIELDS}
+        if not any(row[field] for field in ROW_FIELDS if field not in ('paid_on', 'fund')):
+            continue   # the first row's date is filled in by the page, so a date or fund alone is an empty row
+        try:
+            number = req.text(_row_name('voucher_no', index), 'CV number', limit=cash_out.MAX_VOUCHER_NO, required=not typed)
+            paid_to = req.text(_row_name('paid_to', index), 'Paid to', limit=cash_out.MAX_TEXT, required=bool(number))
+            if row['paid_on'] or not day:
+                row_day = req.date(_row_name('paid_on', index), 'Date')
+            else:
+                row_day = day
+            if not number and ((paid_to and paid_to != typed[-1]['paid_to']) or row_day != day):
+                raise UserError('this row is paid to somebody else or on another date than the row above, so it needs its own CV number.')
+            if number in [voucher['voucher_no'] for voucher in typed]:
+                raise UserError(f'CV {number} is already on a row above. Leave the CV number empty for another line of that voucher.')
+            fund = req.choice(_row_name('fund', index), cash_out.VOUCHER_FUNDS, 'fund') if row['fund'] or not fund else fund
+            line = cash_out.Line(fund, req.text(_row_name('particulars', index), 'What for', limit=cash_out.MAX_TEXT),
+                                 req.pesos(_row_name('amount', index), 'Amount'))
+        except UserError as error:
+            raise UserError(f'Row {index + 1}: {error}') from None
+        day = row_day
+        if number:
+            typed.append({'voucher_no': number, 'paid_on': day, 'paid_to': paid_to, 'lines': []})
+        typed[-1]['lines'].append(line)
+    if not typed:
+        raise UserError('Type at least one cash/check voucher.')
+    return [cash_out.Voucher(**{**voucher, 'lines': tuple(voucher['lines'])}) for voucher in typed]
 
 
 def _common_fields(values):
@@ -52,10 +108,14 @@ def _common_fields(values):
         ui.field('CV number', 'voucher_no', value=values.get('voucher_no', ''), hint='The number printed on the Cash Voucher.',
                  attrs=f'maxlength="{cash_out.MAX_VOUCHER_NO}" autocomplete="off" autofocus'),
         ui.field('Date', 'paid_on', type='date', value=values.get('paid_on', '') or db.today()),
-        ui.select('Where does the money come from?', 'source', list(cash_out.CHOSEN_SOURCES.items()), value=values.get('source', 'drawer'),
-                  hint='Today’s cash drawer: the drawer should then hold that much less at closing. Petty cash: the drawer is not touched. '
-                       'An old voucher: type its own date and keep the first choice.'),
+        _source_field(values),
     ]
+
+
+def _source_field(values):
+    return ui.select('Where does the money come from?', 'source', list(cash_out.CHOSEN_SOURCES.items()), value=values.get('source', 'drawer'),
+                     hint='Today’s cash drawer: the drawer should then hold that much less at closing. Petty cash: the drawer is not touched. '
+                          'An old voucher: type its own date and keep the first choice.')
 
 
 def _refund_body(req, values=None, problem=''):
@@ -119,20 +179,30 @@ def _find_receipt(req):
 
 
 @route('POST', f'{HOME}/voucher', roles=CASHIER_ROLES)
-def save_voucher(req, c):
-    values = {name: req.form.get(name, '') for name in VOUCHER_FIELDS}
+def save_vouchers(req, c):
+    if 'voucher_no' in req.form:   # a page opened before the rows (2026-12-14) sends one voucher: it is the first row
+        req.form.update({_row_name(field, 0): req.form.get(field, '') for field in ROW_FIELDS})
+    values = {name: req.form.get(name, '') for name in _voucher_names()}
+    if req.form.get('change') == 'yes':   # "Go back and change it" on the question page: nothing saved, every box kept
+        raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values)), active='payments', status=200)
     try:
-        cash_out_id = cash_out.record_voucher(
-            c, req.user, voucher_no=req.text('voucher_no', 'CV number', limit=cash_out.MAX_VOUCHER_NO), paid_on=req.date('paid_on', 'Date'),
-            source=req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'), fund=req.choice('fund', cash_out.VOUCHER_FUNDS, 'fund'),
-            paid_to=req.text('paid_to', 'Paid to', limit=cash_out.MAX_TEXT), particulars=req.text('particulars', 'What for', limit=cash_out.MAX_TEXT),
-            amount_cents=req.pesos('amount', 'Amount'), confirmed=_confirmed(req))
+        vouchers = _typed_vouchers(req)
+        first_ids = cash_out.record_vouchers(c, req.user, vouchers, req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'),
+                                             confirmed=_confirmed(req))
     except NeedsConfirm as question:
-        raise ShowPage('Check this first', _confirm_body(req, question, 'voucher', VOUCHER_FIELDS), active='payments', status=200) from None
+        raise ShowPage('Check this first', _confirm_body(
+            req, question, 'voucher', [name for name, value in values.items() if value],
+            ui.raw('<button class="btn btn-secondary" type="submit" name="change" value="yes">Go back and change it</button>')),
+            active='payments', status=200) from None
     except UserError as error:
-        # Never a dead end: the voucher comes back with what was typed (rolled back, key unused).
+        # Never a dead end: the vouchers come back with what was typed (rolled back, key unused).
         raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values, str(error))), active='payments', status=400) from None
-    return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Cash/check voucher CV {values['voucher_no'].strip()} is saved."))
+    if len(vouchers) == 1:
+        return Redirect(f'{HOME}/{first_ids[0]}', ('success', f'Cash/check voucher CV {vouchers[0].voucher_no} is saved.'))
+    days = [voucher.paid_on for voucher in vouchers]
+    total = sum(voucher.amount_cents for voucher in vouchers)
+    return Redirect(f"{LIST}?{urlencode({'from': min(days), 'to': max(days)})}",
+                    ('success', f"{len(vouchers)} cash/check vouchers are saved, {ui.money(total)}: CV {', '.join(voucher.voucher_no for voucher in vouchers)}."))
 
 
 @route('POST', f'{HOME}/refund', roles=CASHIER_ROLES)
@@ -146,7 +216,10 @@ def save_refund(req, c):
             particulars=req.text('particulars', 'Why is it given back', limit=cash_out.MAX_TEXT), amount_cents=req.pesos('amount', 'Amount given back'),
             confirmed=_confirmed(req))
     except NeedsConfirm as question:
-        raise ShowPage('Check this first', _confirm_body(req, question, 'refund', REFUND_FIELDS), active='payments', status=200) from None
+        raise ShowPage('Check this first', _confirm_body(
+            req, question, 'refund', REFUND_FIELDS,
+            ui.button_link(f"{HOME}?{urlencode({'kind': 'refund', 'payment': payment['id']})}", 'Go back and change it', kind='secondary')),
+            active='payments', status=200) from None
     except UserError as error:
         raise ShowPage('Cash out', _again(req, 'refund', _refund_body(req, values, str(error))), active='payments', status=400) from None
     return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Refund CV {values['voucher_no'].strip()} of {receipts.receipt_label(payment)} is saved."))
@@ -160,15 +233,14 @@ def _confirmed(req):
     return tuple(code for code in QUESTIONS if req.form.get(f'ok_{code}') == 'yes')
 
 
-def _confirm_body(req, question, kind, fields):
-    """Nothing is saved yet; the same entry comes back with this answer and the ones given before it."""
+def _confirm_body(req, question, kind, fields, back):
+    """Nothing is saved yet; the same entry comes back with this answer and the ones given before it. `back` leads to the form."""
     carried = [(name, req.form.get(name, '')) for name in fields] + [(f'ok_{code}', 'yes') for code in (*_confirmed(req), question.code)]
-    back = {'kind': kind, **({'payment': req.form.get('payment_id', '')} if kind == 'refund' else {})}
     return ui.join([
         ui.heading('Check this first', 'Nothing is saved yet.', crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Check this first']),
         ui.notice(str(question), 'warn'),
         ui.well(ui.form(f'{HOME}/{kind}', req.user['csrf'], ui.join(hidden(name, value) for name, value in carried), 'It is right, save it',
-                        secondary=ui.button_link(f'{HOME}?{urlencode(back)}', 'Go back and change it', kind='secondary')))])
+                        secondary=back))])
 
 
 @route('GET', LIST, roles=CASHIER_ROLES)
@@ -207,9 +279,12 @@ def cash_out_detail(req):
         if row is None:
             raise NotFound('That cash/check voucher was not found.')
         payment = load_payment(c, row['payment_id']) if row['payment_id'] else None
+        lines = cash_out.lines_of(c, row)
     facts = [('CV number', row['voucher_no']), ('Kind', cash_out.KINDS[row['kind']]), ('Date', statements.long_date(row['paid_on'])),
-             ('Paid to', row['paid_to']), ('What for' if row['kind'] == 'voucher' else 'Why given back', row['particulars']),
-             ('Amount', ui.money(row['amount_cents'])), ('Money from', cash_out.SOURCES[row['source']]), ('Fund', FUNDS[row['fund']]),
+             ('Paid to', row['paid_to']),
+             *([('What for' if row['kind'] == 'voucher' else 'Why given back', row['particulars'])] if len(lines) == 1 else []),
+             ('Amount', ui.money(sum(line['amount_cents'] for line in lines))), ('Money from', cash_out.SOURCES[row['source']]),
+             *([('Fund', FUNDS[row['fund']])] if len(lines) == 1 else []),
              ('Saved by', f"{row['made_by'] or 'Unknown'}, {db.office_minute(row['created_at'])}"),
              ('Status', ui.pill('Voided', 'neutral') if row['status'] == 'voided' else ui.pill('Paid out', 'success'))]
     if payment:
@@ -221,6 +296,10 @@ def cash_out_detail(req):
     parts = [ui.heading(f"CV {row['voucher_no']}", crumbs=[CASHIER_CRUMB, HOME_CRUMB, f"CV {row['voucher_no']}"],
                         actions=ui.button_link(f"/activity?record=cash_out:{row['id']}", 'History', kind='secondary') if req.user['role'] == 'admin' else ''),
              ui.facts(facts)]
+    if len(lines) > 1:
+        parts.append(ui.section('Lines of this voucher', ui.table(
+            ['What for', 'Fund', 'Amount'], [[line['particulars'], FUNDS[line['fund']], ui.money(line['amount_cents'])] for line in lines],
+            numeric_cols=(2,), fixed_order=True, foot=['Total', '', ui.money(sum(line['amount_cents'] for line in lines))])))
     if row['status'] == 'posted' and req.user['role'] == 'admin':
         parts.append(ui.section('Void this', ui.form(
             f"{HOME}/{row['id']}/void", req.user['csrf'],
