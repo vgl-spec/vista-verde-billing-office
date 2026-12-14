@@ -782,28 +782,51 @@ def dues_label(covered, new_periods, from_excel=()):
 
 # --- miscellaneous -------------------------------------------------------------------------------------------
 
-def record_misc(c, user, account, kind, details, amount_cents, receipt, *, imported_from=''):
-    """Save one miscellaneous payment (or cash bond); returns its id. The fee is charged and paid by the same receipt."""
-    if kind not in ledger.MISC_KINDS:
-        raise UserError('Choose what the miscellaneous payment is for.')
-    if kind == ledger.GATE:
-        raise UserError('The gate collection is not taken at the cashier: the admin enters it once a day under Admin > Gate collection.')
-    if amount_cents <= 0:
-        raise UserError('The amount paid must be more than zero.')
-    if kind in MISC_NEEDS_DETAILS and not details:
-        raise UserError(MISC_NEEDS_DETAILS[kind])
-    words = details if kind == 'others' else ledger.MISC_KINDS[kind] + (f', {details}' if details else '')
-    label = f'Miscellaneous: {words}'
-    payment_id = _insert_payment(c, user, account, amount_cents, receipt)
-    _post_misc(c, user, account, payment_id, receipt, kind, details, label, amount_cents)
-    _log(c, user, account, payment_id, receipt, amount_cents, 'misc', label, imported_from)
+@dataclass(frozen=True)
+class Fee:
+    """One kind of miscellaneous payment on a receipt; a receipt has each kind at most once."""
+    kind: str           # ledger.MISC_KINDS
+    details: str        # what exactly: the penalty's name, the rental
+    amount_cents: int
+
+
+def record_misc(c, user, account, fees, receipt, *, imported_from=''):
+    """Save one miscellaneous receipt, for one kind of fee or several (Jorell, 2026-12-14: "tig box"); returns its id.
+    Each fee is charged and paid by the same receipt, on lines of its own, so every report still counts it by its kind."""
+    if not fees:
+        raise UserError('Type the amount beside what is paid.')
+    for fee in fees:
+        _check_fee(fee)
+    if len({fee.kind for fee in fees}) != len(fees):
+        raise UserError('One kind of payment is on this receipt twice. Type its total once.')
+    total, labels = sum(fee.amount_cents for fee in fees), [_fee_label(fee) for fee in fees]
+    payment_id = _insert_payment(c, user, account, total, receipt)
+    for fee, label in zip(fees, labels):
+        _post_misc(c, user, account, payment_id, receipt, fee, label)
+    _log(c, user, account, payment_id, receipt, total, 'misc', '; '.join(labels), imported_from)
     return payment_id
 
 
-def _post_misc(c, user, account, payment_id, receipt, kind, details, label, amount_cents):
-    charge_id = ledger.post(c, account['id'], 'other', amount_cents, period=billing.current_period(c), memo=label, user=user,
-                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=kind, detail=details)
-    _post_line(c, user, account, payment_id, receipt, amount_cents, 'misc', kind, charge_id, label, detail=details)
+def _check_fee(fee):
+    if fee.kind not in ledger.MISC_KINDS:
+        raise UserError('Choose what the miscellaneous payment is for.')
+    if fee.kind == ledger.GATE:
+        raise UserError('The gate collection is not taken at the cashier: it is entered once a day under Accounting > Gate collection.')
+    if fee.amount_cents <= 0:
+        raise UserError(f'{ledger.MISC_KINDS[fee.kind]}: the amount paid must be more than zero.')
+    if fee.kind in MISC_NEEDS_DETAILS and not fee.details:
+        raise UserError(MISC_NEEDS_DETAILS[fee.kind])
+
+
+def _fee_label(fee):
+    kind = ledger.MISC_KINDS[fee.kind]
+    return 'Miscellaneous: ' + (fee.details if fee.kind == 'others' else f'{kind}, {fee.details}' if fee.details else kind)
+
+
+def _post_misc(c, user, account, payment_id, receipt, fee, label):
+    charge_id = ledger.post(c, account['id'], 'other', fee.amount_cents, period=billing.current_period(c), memo=label, user=user,
+                            payment_id=payment_id, posted_on=receipt.paid_on, applies_to='misc', part=fee.kind, detail=fee.details)
+    _post_line(c, user, account, payment_id, receipt, fee.amount_cents, 'misc', fee.kind, charge_id, label, detail=fee.details)
 
 
 # --- payers without a homeowner account -------------------------------------------------------------------
@@ -837,23 +860,26 @@ def _hidden_account(c, user, account_id):
     return {'id': account_id, 'name': name, 'account_no': account_no}
 
 
-def record_name_later(c, user, purpose, parts, receipt, *, details='', imported_from=''):
-    """Save a water or dues receipt, or a fee, whose homeowner is not known yet; returns its id. `parts` is {column or
-    kind of fee: centavos}. It counts in the day's collections at once; nothing is paid on any account until assign()."""
+def record_name_later(c, user, purpose, parts, receipt, *, imported_from=''):
+    """Save a water or dues receipt whose homeowner is not known yet; returns its id. `parts` is {column: centavos}. It
+    counts in the day's collections at once; nothing is paid on any account until assign()."""
     total = sum(parts.values())
     if total <= 0 or any(cents < 0 for cents in parts.values()):
         raise UserError('The amount paid must be more than zero.')
     account = name_later_account(c, user)
-    if purpose == 'misc':
-        [kind] = parts
-        payment_id = record_misc(c, user, account, kind, details, total, receipt, imported_from=imported_from)
-    else:
-        label = WATER_MEMO if purpose == 'bill' else 'Monthly dues'
-        payment_id = _insert_payment(c, user, account, total, receipt)
-        for part, cents in parts.items():
-            if cents:
-                _post_line(c, user, account, payment_id, receipt, cents, purpose, part, None, label)
-        _log(c, user, account, payment_id, receipt, total, purpose, label, imported_from)
+    label = WATER_MEMO if purpose == 'bill' else 'Monthly dues'
+    payment_id = _insert_payment(c, user, account, total, receipt)
+    for part, cents in parts.items():
+        if cents:
+            _post_line(c, user, account, payment_id, receipt, cents, purpose, part, None, label)
+    _log(c, user, account, payment_id, receipt, total, purpose, label, imported_from)
+    alerts.sync_to_settle(c)
+    return payment_id
+
+
+def record_misc_name_later(c, user, fees, receipt, *, imported_from=''):
+    """record_misc for a receipt whose homeowner is not known yet."""
+    payment_id = record_misc(c, user, name_later_account(c, user), fees, receipt, imported_from=imported_from)
     alerts.sync_to_settle(c)
     return payment_id
 
@@ -905,8 +931,9 @@ def assign(c, user, payment, account, *, payer_name='', reason='', named_until='
         covered, new_periods = _plan_dues_amount(c, account, total, rate, True, dues_start(c, account['id']))
         _post_dues(c, user, account, payment['id'], receipt, covered, new_periods, total, rate)
     else:
-        [charge] = [line for line in lines if line['kind'] == 'other']
-        _post_misc(c, user, account, payment['id'], receipt, charge['part'], charge['detail'], charge['memo'], total)
+        for charge in lines:
+            if charge['kind'] == 'other':
+                _post_misc(c, user, account, payment['id'], receipt, Fee(charge['part'], charge['detail'], charge['amount_cents']), charge['memo'])
     for note in c.all("SELECT id FROM cashier_notes WHERE payment_id = ? AND status = 'open'", (payment['id'],)):
         settle_note(c, user, note['id'])  # what was written to find the homeowner by
     audit.log(c, user, 'payment.assign', 'payment', payment['id'], {'account_id': NAME_LATER_ID, 'payer': payment['payer_name']},

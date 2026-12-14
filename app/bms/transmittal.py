@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from . import billing, cash_out, cashier, db, funds, gate, ledger
+from . import billing, cashier, db, funds, gate, ledger
 
 BANK = 'EASTWEST - NOVALICHES'
 BATCHES = {'day': 'Whole day', 'am': 'Morning (AM)', 'pm': 'Afternoon (PM)'}
@@ -56,7 +56,6 @@ class Slip:
     cash_bond: Fund
     deposits: Fund          # deposits that are not income, one row per receipt: the accountant gives each back by it
     gate: list              # [(business day, centavos)] of the gate collection carried by this slip, oldest first
-    paid_out: list          # cash vouchers and refunds paid with the drawer's cash in this batch
 
     @property
     def gate_cents(self):
@@ -70,10 +69,6 @@ class Slip:
                 totals[group] += cents
         totals['cash'] += self.gate_cents
         return totals
-
-    @property
-    def paid_out_cents(self):
-        return sum(row['amount_cents'] for row in self.paid_out)
 
 
 def build(c, day, batch, gate_from=None):
@@ -90,8 +85,7 @@ def build(c, day, batch, gate_from=None):
     bonds = [line for line in sheets['cash_bond'] if line.kind != ledger.DEPOSIT]
     return Slip(day, batch, _water(sheets['water'], current), _dues(sheets['dues']), _misc(sheets['misc']),
                 _methods_only(bonds), _deposits([line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]),
-                gate_days,
-                [row for row in cash_out.of_day(c, day) if row['source'] == 'drawer' and is_in_batch(row['created_at'], batch)])
+                gate_days)
 
 
 def gate_start(c, day):
@@ -121,7 +115,7 @@ def _statement_period_on(c, day):
 
 
 def _methods_only(lines):
-    fund = Fund(receipts=len(lines))
+    fund = Fund(receipts=funds.receipt_count(lines))
     for line in lines:
         fund.methods[method_group(line.method)] += line.cents
     return fund

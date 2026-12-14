@@ -12,7 +12,7 @@ from .money import format_pesos
 
 GROUPS = {
     'payments': 'Payments', 'bills': 'Bills and statements', 'readings': 'Readings and meters', 'homeowners': 'Homeowners',
-    'drawer': 'Cash drawer', 'settings': 'Settings and rates', 'people': 'Users and sign-in', 'import': 'Excel import',
+    'drawer': 'Cash drawer', 'accounting': 'Accounting', 'settings': 'Settings and rates', 'people': 'Users and sign-in', 'import': 'Excel import',
     'other': 'Backup, downloads and other',
 }
 
@@ -62,11 +62,11 @@ ACTIONS = {
     'cash_drawer.void_closing': ('Closing voided', 'drawer'),
     'cash_drawer.take_out': ('Cash taken to the bank', 'drawer'),
     'cash_drawer.void_take_out': ('Cash taken to the bank voided', 'drawer'),
-    'cash_out.voucher': ('Cash/check voucher paid out', 'drawer'),
-    'cash_out.refund': ('Money of a receipt given back (refund)', 'drawer'),
-    'cash_out.void': ('Cash/check voucher or refund voided', 'drawer'),
-    'gate.record': ('Gate collection entered', 'drawer'),
-    'gate.void': ('Gate collection voided', 'drawer'),
+    'cash_out.voucher': ('Cash/check voucher paid out', 'accounting'),
+    'cash_out.refund': ('Money of a receipt given back (refund)', 'accounting'),
+    'cash_out.void': ('Cash/check voucher or refund voided', 'accounting'),
+    'gate.record': ('Gate collection entered', 'accounting'),
+    'gate.void': ('Gate collection voided', 'accounting'),
     'deposit.count': ('Cash counted for the bank', 'drawer'),
     'payment.assign': ('Homeowner named for a payment', 'payments'),
     'cashier_note.add': ('Note left for the office', 'payments'),

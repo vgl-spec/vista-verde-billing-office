@@ -427,8 +427,9 @@ def _ledger_twin(c, row_id, v, aliased):
         return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'dues' AND period = ? AND id <> ?",
                      (v['payment_id'], v.get('period'), row_id))
     if v.get('applies_to') == 'misc' and 'payment_id' in aliased:
-        return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'other' AND applies_to = 'misc' AND id <> ?",
-                     (v['payment_id'], row_id))
+        # One receipt can charge several kinds of fees: the twin is the charge of the same kind.
+        return c.one("SELECT * FROM ledger_entries WHERE payment_id = ? AND kind = 'other' AND applies_to = 'misc' AND part = ? AND id <> ?",
+                     (v['payment_id'], v.get('part', ''), row_id))
     if 'bill_id' in aliased:
         return c.one('SELECT * FROM ledger_entries WHERE bill_id = ? AND kind = ? AND memo = ? AND amount_cents = ? '
                      'AND reverses_id IS NULL AND id <> ?',

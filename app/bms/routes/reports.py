@@ -50,7 +50,7 @@ def reports_home(req):
         ('/reports/collections', 'Collections', 'Money received in a date range, by payment method and by cashier, and the cash paid out.'),
         ('/reports/payment-methods', 'Payments by method', 'Cash, checks, GCash and bank transfers of a date range, each payment with its '
                                                           'bank, account and check or reference number, adding up to the total received.'),
-        ('/reports/cash-out', 'Cash out', 'Cash/check vouchers and refunds paid from the drawer, petty cash, and the transmittal '
+        ('/reports/cash-out', 'Cash out', 'Cash/check vouchers and refunds, petty cash, and the transmittal '
                                           'slip to the bank (morning and afternoon).'),
         ('/reports/penalties', 'Penalties paid', 'Penalties taken at the cashier (water tampering and the rest), sorted by '
                                                  'penalty, and the late payment penalties of water bills.'),
@@ -165,8 +165,7 @@ def _cash_out_section(totals, rows, total):
     more = ui.notice(f'Only the first {MAX_LISTED_PAID_OUT:,} are listed. Choose fewer days to see the rest.', 'info') \
         if len(rows) > MAX_LISTED_PAID_OUT else ''
     return ui.section(f'Cash out: {ui.money(total)}', ui.join([summary, lines, more]),
-                      lead='Cash/check vouchers and refunds. Not taken off Total received: what came from the drawer left the drawer, '
-                           'petty cash is its own fund.')
+                      lead='Cash/check vouchers and refunds recorded by the accounting. Not taken off Total received.')
 
 
 # --- Maynilad bill by month -------------------------------------------------------------------------------------

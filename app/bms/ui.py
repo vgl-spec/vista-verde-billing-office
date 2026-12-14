@@ -87,6 +87,7 @@ _ICON_PATHS = {
     "cycle": "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z",
     "payments": "M3 7h18v10H3zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
     "reports": "M5 20V10M12 20V4M19 20v-7",
+    "accounting": "M6 3h12v18H6zM9 7h6M9 12h.01M12 12h.01M15 12h.01M9 16h.01M12 16h.01M15 16h.01",
     "import": "M12 16V4m0 0L7 9m5-5l5 5M4 20h16",
     "admin": "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M6 15v4",
     "activity": "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 8v4l3 2",
@@ -132,21 +133,25 @@ _NAV = (
     ("payments", "/payments/cashier", "Cashier", EVERYONE, True, (
         ("/payments/cashier", "Take a payment", EVERYONE), ("/payments", "Payments", EVERYONE),
         ("/payments/daily", "Daily collections", EVERYONE), ("/payments/excel", "Excel receipts", EVERYONE),
-        ("/payments/to-settle", "To settle", EVERYONE), ("/payments/cash-out", "Cash out (vouchers, refunds)", EVERYONE),
+        ("/payments/to-settle", "To settle", EVERYONE),
         ("/cash-drawer", "Cash drawer", EVERYONE), ("/cash-drawer/days", "Drawer days", ADMIN_ONLY),
         ("/account/signature", "My signature", EVERYONE))),
+    # Not the cashier's work and never in the cash drawer (Jorell, 2026-12-14). The addresses stayed where they were.
+    ("accounting", "/payments/cash-out", "Accounting", OFFICE, False, (
+        ("/payments/cash-out", "Cash out (vouchers, refunds)", OFFICE), ("/admin/gate-collection", "Gate collection", OFFICE),
+        ("/reports/cash-out", "Transmittal slip and cash out", OFFICE))),
     ("reports", "/reports", "Reports", OFFICE, False, (
         ("/reports", "All reports", OFFICE), ("/reports/collections", "Collections", OFFICE),
         ("/reports/payment-methods", "Payments by method", OFFICE), ("/reports/receipt-numbers", "Receipt numbers", OFFICE),
         ("/reports/aging", "Unpaid balances", OFFICE), ("/reports/disconnections", "Disconnection list", OFFICE),
-        ("/reports/cash-out", "Cash out and transmittal", OFFICE), ("/reports/penalties", "Penalties paid", OFFICE),
+        ("/reports/penalties", "Penalties paid", OFFICE),
         ("/reports/consumption", "Water use and system loss", OFFICE), ("/reports/maynilad", "Maynilad bill by month", OFFICE),
         ("/reports/usage", "3-month comparison", OFFICE))),
     ("activity", "/activity", "Activity log", ADMIN_ONLY, False, ()),
     ("import", "/import", "Import Excel", ADMIN_ONLY, False, ()),
     ("admin", "/admin", "Admin", ADMIN_ONLY, False, (
         ("/admin", "Settings", ADMIN_ONLY), ("/admin/users", "Users", ADMIN_ONLY), ("/admin/rates", "Water rates", ADMIN_ONLY),
-        ("/admin/maynilad", "Maynilad bill", ADMIN_ONLY), ("/admin/gate-collection", "Gate collection", ADMIN_ONLY),
+        ("/admin/maynilad", "Maynilad bill", ADMIN_ONLY),
         ("/admin/receipts", "Receipt printing", ADMIN_ONLY),
         ("/admin/backup", "Backup", ADMIN_ONLY), ("/admin/sync", "Sync", ADMIN_ONLY))),
 )

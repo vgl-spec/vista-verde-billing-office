@@ -322,14 +322,14 @@
     });
   }
 
-  // Cashier: the total of the boxes as the cashier types, and the dues boxes only while "dues are paid too" is ticked.
+  // Cashier: the total of the boxes as the cashier types, and the boxes of only what is ticked under "What is being paid?".
   // A guide only: the server works out every amount again on save.
   function setupPaySum() {
     const pesosPattern = /^(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$/;
     const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const refresh = (form) => {
       form.querySelectorAll('[data-if]').forEach((block) => {
-        // data-if="with_dues": shown while that box is ticked. data-if="method=check,bank": shown while that list holds one of the values.
+        // data-if="pay_dues": shown while that box is ticked. data-if="method=check,bank": shown while that list holds one of the values.
         const [name, values] = block.dataset.if.split('=');
         if (values !== undefined) {
           const list = form.querySelector(`select[name="${name}"]`);
@@ -341,25 +341,26 @@
         // A hidden required box would stop the save without a word; a disabled one is not checked and not sent.
         block.querySelectorAll('input').forEach((input) => { input.disabled = block.hidden; });
       });
+      const ticks = [...form.querySelectorAll('[data-tick-one] input[type="checkbox"]')];
+      if (ticks.length) ticks[0].setCustomValidity(ticks.some((tick) => tick.checked) ? '' : 'Tick what is being paid.');
       const output = form.querySelector('[data-sum-total]');
       if (!output) return;
-      let water = 0;
       let valid = true;
-      form.querySelectorAll('input[data-sum-pesos]').forEach((box) => {
-        const text = box.value.trim().replace(/^₱\s*/, '');
-        if (text === '') return;
-        if (pesosPattern.test(text)) water += Math.round(parseFloat(text.replace(/,/g, '')) * 100); else valid = false;
-      });
-      const select = form.querySelector('select[data-sum-map]');
-      const counted = select && !(select.closest('[data-if]') || {}).hidden;
-      let dues = counted ? JSON.parse(select.dataset.sumMap)[select.value] || 0 : 0;
-      const other = form.querySelector('input[data-sum-dues]');
-      const otherText = counted && other ? other.value.trim().replace(/^₱\s*/, '') : '';
-      if (otherText !== '') {
-        if (pesosPattern.test(otherText)) dues = Math.round(parseFloat(otherText.replace(/,/g, '')) * 100); else valid = false;
-      }
+      const centsOf = (box) => {
+        const text = box && !box.disabled ? box.value.trim().replace(/^₱\s*/, '') : '';
+        if (text === '') return 0;
+        if (pesosPattern.test(text)) return Math.round(parseFloat(text.replace(/,/g, '')) * 100);
+        valid = false;
+        return 0;
+      };
+      const sum = (selector) => [...form.querySelectorAll(selector)].reduce((total, box) => total + centsOf(box), 0);
+      // An amount of dues typed instead of months wins over From and To, as it does on save.
+      const dues = centsOf(form.querySelector('input[data-sum-dues]')) || duesRangeCents(form);
+      const parts = [['water', sum('input[data-sum-pesos]:not([data-fee])')], ['dues', dues], ['miscellaneous', sum('input[data-fee]')]]
+        .filter(([, cents]) => cents > 0);
+      const total = parts.reduce((all, [, cents]) => all + cents, 0);
       if (!valid) output.textContent = 'Check the amounts above';
-      else output.textContent = peso(water + dues) + (dues ? ` (water ${peso(water)}, dues ${peso(dues)})` : '');
+      else output.textContent = peso(total) + (parts.length > 1 ? ` (${parts.map(([name, cents]) => `${name} ${peso(cents)}`).join(', ')})` : '');
     };
     const onChange = (event) => {
       const form = event.target instanceof Element ? event.target.closest('form[data-sum]') : null;
@@ -370,10 +371,17 @@
     document.querySelectorAll('form[data-sum]').forEach(refresh);
   }
 
-  // Cashier, monthly dues: how many months From and To make and what they cost, and the receipt number box of each later
-  // year (one receipt per year), filled with the next number until the cashier types one. A guide only: the server works
-  // out the months, the amount and the receipts again on save.
-  // The dues tab's From and To (month calendars, YYYY-MM): the summary of months and amount, and To kept in From's year
+  // What the months in From and To cost, 0 while the dues are not being paid or a month there cannot be.
+  function duesRangeCents(form) {
+    const block = form.querySelector('[data-dues-range][data-dues-costs]');
+    const from = block && block.querySelector('input[name="dues_from"]');
+    const to = block && block.querySelector('input[name="dues_to"]');
+    if (!from || !to || from.disabled || !from.value || !to.value) return 0;
+    const chosen = Object.entries(JSON.parse(block.dataset.duesCosts)).filter(([month]) => month >= from.value && month <= to.value);
+    return chosen.some(([, cost]) => cost === null) ? 0 : chosen.reduce((total, [, cost]) => total + cost, 0);
+  }
+
+  // The cashier's From and To of dues (month calendars, YYYY-MM): the summary of months and amount, and To kept in From's year
   // (one receipt covers one year, Jorell 2026-12-05). The server works the months and the amount out again on save.
   function setupDuesRange() {
     const peso = (cents) => '₱' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1153,19 +1161,26 @@
     });
   }
 
-  // Cashier, miscellaneous: the details offered for the kind chosen (its datalist) and, for the kinds that need them,
-  // a required box. A guide only: the server asks for the same details on save (cashier.MISC_NEEDS_DETAILS).
-  function setupMiscDetails() {
-    document.querySelectorAll('input[data-misc-lists]').forEach((box) => {
-      const kind = box.form ? box.form.querySelector('select[name="misc_kind"]') : null;
-      if (!kind) return;
-      const needs = box.getAttribute('data-needs-details').split(' ');
+  // Cashier, miscellaneous: each kind of fee has its own amount box. At least one is needed, a kind that says nothing by
+  // itself needs its details once it has an amount, and details need an amount. A guide only: the server asks for the
+  // same on save (payments._typed_fees, cashier.MISC_NEEDS_DETAILS).
+  function setupMiscFees() {
+    const forms = new Set([...document.querySelectorAll('input[data-fee]')].map((box) => box.form));
+    forms.forEach((form) => {
+      const amounts = [...form.querySelectorAll('input[data-fee]')];
       const refresh = () => {
-        const list = `${box.getAttribute('data-misc-lists')}-${kind.value}`;
-        if (document.getElementById(list)) box.setAttribute('list', list); else box.removeAttribute('list');
-        box.required = needs.includes(kind.value);
+        const isAnyTyped = amounts.some((box) => box.value.trim() !== '');
+        amounts.forEach((box, index) => {
+          const details = form.querySelector(`input[name="misc_details_${box.getAttribute('data-fee')}"]`);
+          const hasAmount = box.value.trim() !== '';
+          details.required = hasAmount && details.hasAttribute('data-fee-needs-details');
+          let problem = '';
+          if (!hasAmount && details.value.trim() !== '') problem = 'Type the amount paid, or clear the box beside it.';
+          else if (!isAnyTyped && index === 0) problem = 'Type the amount beside what is paid.';
+          box.setCustomValidity(problem);
+        });
       };
-      kind.addEventListener('change', refresh);
+      form.addEventListener('input', refresh);
       refresh();
     });
   }
@@ -1432,7 +1447,7 @@
     setupUnsavedGuard();
     setupSelectAll();
     setupNextAccountNo();
-    setupMiscDetails();
+    setupMiscFees();
     document.querySelectorAll('[data-print]').forEach((button) => {
       button.addEventListener('click', () => window.print());
     });

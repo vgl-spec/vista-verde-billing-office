@@ -36,6 +36,7 @@ PURPOSE_WORDS = {'bill': 'water bill', 'dues': 'monthly dues', 'misc': 'miscella
 SHORT_KIND = {'water': 'Water Bill', 'system_loss': 'Sys Loss', 'penalty': 'Penalty', 'dues': 'Monthly Dues'}
 
 
+_FEE_ORDER = {kind: index for index, kind in enumerate(ledger.MISC_KINDS)}
 _WATER_WORDS = re.compile(r'bill|water', re.I)
 LONG_LINE, LONGEST_LINE = 44, 60   # characters that still fit the receipt's lines at the normal and the smaller size
 MAX_MONTHS_SPELLED = 3         # more months than this do not fit the receipt's line: written as first to last
@@ -80,6 +81,7 @@ _OR_ROWS = (('connection', 'Connection Fee', 30.5), ('deposit', 'Refundable Depo
 _PART_ROWS = {'current': 'water', 'previous': 'previous', 'old': 'old', 'penalty': 'penalty'}
 LOSSES_LABEL = 'LOSSES:'
 ADVANCE_LABEL = 'ADVANCE:'
+FEES_LABEL = 'Misc Fees'
 
 FORMS = {
     'OR': Form(
@@ -151,7 +153,8 @@ def load_receipt(c, payment_id):
                     (payment['account_id'],))
     own = [e for e in entries if e['payment_id'] == payment['id'] and e['kind'] != 'reversal']
     before = [e for e in entries if e['created_at'] < payment['created_at'] and e['payment_id'] != payment['id']]
-    lines = [e for e in own if e['kind'] == 'payment']
+    # Lines saved by one press share their time, so the fees of one receipt are put in the cashier's order of kinds.
+    lines = sorted((e for e in own if e['kind'] == 'payment'), key=lambda e: _FEE_ORDER.get(e['part'], 0) if e['applies_to'] == 'misc' else 0)
     # Charges this payment created itself (dues paid ahead, a miscellaneous fee) are open until its own lines pay them.
     open_charges = ledger.fifo_open_charges(before + [e for e in own if e['kind'] != 'payment']).open_charges
     open_after = ledger.fifo_open_charges(before + own).open_charges
@@ -177,7 +180,7 @@ def load_receipt(c, payment_id):
     for allocation in allocations:
         particulars[_charge_label(allocation.charge)] += allocation.cents
     return {'payment': payment, 'allocations': allocations, 'particulars': list(particulars.items()),
-            'paid_for': '; '.join(paid_for), 'is_full': still_owed == 0, 'still_owed_cents': still_owed,
+            'paid_for': '; '.join(paid_for).replace('; Miscellaneous: ', '; '), 'is_full': still_owed == 0, 'still_owed_cents': still_owed,
             'is_water': purposes == {'bill'},
             'balance_after_cents': sum(e['amount_cents'] for e in before + own)}
 
@@ -270,10 +273,35 @@ def water_months(allocations):
 
 # --- what lands in the particulars box ----------------------------------------------------------------------
 
+def several_fees(allocations):
+    """The fees of a receipt that paid more than one kind, [] for any other receipt."""
+    fees = [a for a in allocations if a.charge is not None and a.charge.purpose == 'misc']
+    return fees if len(fees) > 1 else []
+
+
+def fee_words(fees):
+    """'STICKER 300.00, RENTALS, FUNCTION HALL 800.00': the "as payment for" line of a receipt for several fees. The line is
+    cut off past LONGEST_LINE, so the details go first, then the amounts, and what still does not fit is counted."""
+    if not fees:
+        return ''
+    kinds = [ledger.MISC_KINDS.get(fee.part, 'Others') for fee in fees]
+    for words in ([f'{short_label(fee.charge)} {_figure(fee.cents)}' for fee in fees],
+                  [f'{kind} {_figure(fee.cents)}' for kind, fee in zip(kinds, fees)], kinds):
+        line = ', '.join(words)
+        if len(line) <= LONGEST_LINE:
+            return line.upper()
+    shown = kinds
+    while len(line) > LONGEST_LINE:
+        shown = shown[:-1]
+        line = f"{', '.join(shown)} AND {len(kinds) - len(shown)} MORE"
+    return line.upper()
+
+
 def particular_rows(allocations):
     """[(row key, label to print or '', cents)] for the Official Receipt's particulars box, plus the total row."""
     fixed, extras = defaultdict(int), defaultdict(int)
     dues_months = {a.charge.period for a in allocations if a.charge is not None and a.charge.kind == 'dues'}
+    has_several_fees = bool(several_fees(allocations))
     for allocation in allocations:
         charge = allocation.charge
         is_water = charge is None or (charge.kind != 'dues' and charge.purpose == 'bill')
@@ -286,6 +314,8 @@ def particular_rows(allocations):
         elif charge.kind == 'dues' and len(dues_months) > 1:
             # A year of dues does not fit the one blank row month by month; the months are on the "as payment for" line.
             extras[SHORT_KIND['dues']] += allocation.cents
+        elif has_several_fees:   # each fee is named on the "as payment for" line too
+            extras[FEES_LABEL] += allocation.cents
         else:
             extras[short_label(charge)] += allocation.cents
     rows = [(key, '', fixed[key]) for key, _, _ in _OR_ROWS if fixed.get(key)]
@@ -431,7 +461,8 @@ def render_official(model, *, form_key='OR', signature_url='', signature_spot=Fa
         'address': '' if payment['is_hidden'] else f"PHASE {payment['phase']}".upper(),
         'words': pesos_in_words(amount).upper() + ' ONLY.',
         'figure': _figure(amount),
-        'paid_for': office_period_words(model['allocations']) or ('' if model['is_water'] else model['paid_for'].upper()),
+        'paid_for': (office_period_words(model['allocations']) or fee_words(several_fees(model['allocations']))
+                     or ('' if model['is_water'] else model['paid_for'].upper())),
     }
     texts = ''.join(f'<span class="rp-f rp-{key}{_squeeze(value)}" data-detail="{key}">{e(value)}</span>'
                     for key, value in details.items() if value)

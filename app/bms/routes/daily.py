@@ -2,7 +2,7 @@
 the pieces counted for each bank deposit, and the printed report."""
 from urllib.parse import urlencode
 
-from .. import UserError, audit, cash_drawer, cash_out, db, funds, ledger, spoiled, statements, ui
+from .. import UserError, audit, cash_drawer, db, funds, ledger, spoiled, statements, ui
 from ..funds import FUNDS
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, route
 from ..money import format_pesos
@@ -14,7 +14,6 @@ HOME = '/payments/daily'
 CASHIER_CRUMB = ('Cashier', '/payments/cashier')
 DAILY_CRUMB = ('Daily collections', HOME)
 SUMMARY_METHODS = ('cash', 'check', 'gcash', 'bank')
-CASH_OUT = '/payments/cash-out'
 
 
 @route('GET', HOME, roles=DAILY_ROLES)
@@ -25,8 +24,6 @@ def daily_report(req):
         counts = funds.deposit_counts(c, day)
         voided = c.scalar("SELECT COUNT(*) FROM payments WHERE paid_on = ? AND status = 'voided'", (day,))
         spoiled_today = spoiled.of_day(c, day)
-        paid_out = cash_out.of_day(c, day)
-    from_drawer = cash_out.drawer_paid_out_by_fund(paid_out)
     query = urlencode({'date': day})
     actions = ui.join([ui.button_link(f'{HOME}/print?{query}', 'Print the report'),
                        ui.button_link(f'/exports/daily?{query}&format=xlsx', 'Download Excel', kind='secondary')])
@@ -39,9 +36,7 @@ def daily_report(req):
         _spoiled_notice(spoiled_today),
         ui.section('Summary', _summary_table(sheets),
                    lead='Each fund has its own receipts and its own bank account. The funds add up to the day’s collections.'),
-        _paid_out_section(paid_out),
-        *(_fund_section(fund, sheets[fund], counts.get(fund), day, from_drawer.get(fund, 0)) for fund in FUNDS
-          if sheets[fund] or from_drawer.get(fund) or fund != 'cash_bond'),
+        *(_fund_section(fund, sheets[fund], counts.get(fund), day) for fund in FUNDS if sheets[fund] or fund != 'cash_bond'),
     ])
     return req.page('Daily collections', body, active='payments', live=('payments', 'ledger_entries'))
 
@@ -59,31 +54,14 @@ def _summary_table(sheets):
         totals = funds.method_totals(sheets[fund])
         shown = [totals.get(method, 0) for method in SUMMARY_METHODS]
         shown += [sum(totals.values()) - sum(shown), sum(totals.values())]
-        rows.append([label, str(len(sheets[fund]))] + [ui.money(cents) for cents in shown])
+        rows.append([label, str(funds.receipt_count(sheets[fund]))] + [ui.money(cents) for cents in shown])
         foot = [a + b for a, b in zip(foot, shown)]
     return ui.table(['Fund', 'Receipts'] + [METHOD_LABELS[m] for m in SUMMARY_METHODS] + ['Other', 'Total'], rows, fixed_order=True,
                     numeric_cols=range(1, 8), foot=['Total', ''] + [ui.money(cents) for cents in foot])
 
 
-def _paid_out_section(rows):
-    """The day's cash/check vouchers and refunds: money that left, so the cash for the bank is that much less."""
-    if not rows:
-        return ''
-    table = ui.table(['CV', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
-                     [[ui.raw(f'<a href="{CASH_OUT}/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'), _paid_out_kind(r), r['paid_to'],
-                       r['particulars'], cash_out.SOURCES[r['source']], FUNDS[r['fund']], ui.money(r['amount_cents'])] for r in rows],
-                     numeric_cols=(6,), fixed_order=True, foot=['Total', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in rows))])
-    return ui.section('Paid out: cash/check vouchers and refunds', table,
-                      lead='Not taken off the collections above. What came out of the drawer is taken off the cash each fund has for the bank.')
-
-
-def _paid_out_kind(row):
-    return f"Refund of {row['receipt']}" if row['kind'] == 'refund' else 'Cash/check voucher'
-
-
-def _fund_section(fund, lines, count, day, paid_out=0):
-    """`paid_out`: cash of this fund paid out of the drawer by vouchers and refunds, not in the cash for the bank."""
-    cash = funds.method_totals(lines).get('cash', 0) - paid_out
+def _fund_section(fund, lines, count, day):
+    cash = funds.method_totals(lines).get('cash', 0)
     parts = [_sheet_table(fund, lines)]
     if fund == 'misc' and lines:
         parts.append(ui.table(['For', 'Receipts', 'Total'], [[label, str(n), ui.money(cents)] for label, n, cents in funds.kind_totals(lines)],
@@ -99,10 +77,12 @@ def _fund_section(fund, lines, count, day, paid_out=0):
                   ui.button_link(f'{HOME}/count?{urlencode({"date": day, "fund": fund})}',
                                  'Count the cash again' if count else 'Count the cash for the bank', kind='secondary'),
                   ui.raw('</div>')]
-    received = f"{format_pesos(cash + paid_out)} of it cash" + (f', {format_pesos(paid_out)} paid out of the drawer, {format_pesos(cash)} for the bank'
-                                                              if paid_out else '')
-    return ui.section(FUNDS[fund], ui.join(parts), lead=f'{format_pesos(sum(line.cents for line in lines))} from {len(lines)} '
-                                                        f"receipt{'s' if len(lines) != 1 else ''}, {received}.")
+    return ui.section(FUNDS[fund], ui.join(parts), lead=f'{format_pesos(sum(line.cents for line in lines))} from {_receipts(lines)}, {format_pesos(cash)} of it cash.')
+
+
+def _receipts(lines):
+    count = funds.receipt_count(lines)
+    return f"{count} receipt{'s' if count != 1 else ''}"
 
 
 def _sheet_table(fund, lines):
@@ -114,7 +94,7 @@ def _sheet_table(fund, lines):
     foot = ['Total'] + [''] * (first - 2) + [ui.money(sum(line.cents for line in lines))]
     foot += [ui.money(sum(line.columns.get(part, 0) for line in lines)) for part, _ in columns]
     return ui.table(headers, rows, empty='No receipts on this day.', numeric_cols=range(first - 1, len(headers)), fixed_order=len(lines) < 2,
-                    foot=foot if lines else None, keys=[line.payment_id for line in lines])
+                    foot=foot if lines else None, keys=[f'{line.payment_id}{line.kind}' for line in lines])
 
 
 def _headers(fund, columns):
@@ -140,7 +120,6 @@ def print_daily(req):
         sheets = funds.day_sheets(c, day)
         counts = funds.deposit_counts(c, day)
         settings = statements.office_settings(c)
-        paid_out = cash_out.of_day(c, day)
     e = ui.esc
     pages = []
     for fund, label in FUNDS.items():
@@ -152,13 +131,6 @@ def print_daily(req):
 {_print_table(fund, sheets[fund])}
 <div class="dc-foot">{_print_methods(sheets[fund])}{_print_counts(counts.get(fund))}
 <div class="dc-sign"><p>Prepared by</p><p class="dc-line">&nbsp;</p><p>Received by</p><p class="dc-line">&nbsp;</p></div></div>
-</section>""")
-    if paid_out:
-        pages.append(f"""<section class="doc doc-page dc-sheet">
-<header class="dc-head"><p class="soa-org-name">{e(settings['association_name'])}</p>
-<h1>Cash paid out: vouchers and refunds</h1><p>{e(statements.weekday_date(day))}</p></header>
-{_print_paid_out(paid_out)}
-<div class="dc-foot"><div class="dc-sign"><p>Prepared by</p><p class="dc-line">&nbsp;</p><p>Approved by</p><p class="dc-line">&nbsp;</p></div></div>
 </section>""")
     toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([CASHIER_CRUMB, DAILY_CRUMB, "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'
@@ -180,20 +152,9 @@ def _print_table(fund, lines):
         rows += ('<tr>' + ''.join(f'<td>{e(w)}</td>' for w in words)
                  + ''.join(f'<td class="num">{_figure(cents) if cents else ""}</td>' for cents in money) + '</tr>')
     totals = [sum(line.cents for line in lines)] + [sum(line.columns.get(part, 0) for line in lines) for part, _ in columns]
-    foot = (f'<tr class="dc-total"><td colspan="{first - 1}">Total, {len(lines)} receipt{"s" if len(lines) != 1 else ""}</td>'
+    foot = (f'<tr class="dc-total"><td colspan="{first - 1}">Total, {_receipts(lines)}</td>'
             + ''.join(f'<td class="num">{_figure(cents)}</td>' for cents in totals) + '</tr>')
     return f'<table class="rs-table dc-table"><thead><tr>{head}</tr></thead><tbody>{rows}{foot}</tbody></table>'
-
-
-def _print_paid_out(rows):
-    e = ui.esc
-    body = ''.join(f"<tr><td>{e(r['voucher_no'])}</td><td>{e(_paid_out_kind(r))}</td><td>{e(r['paid_to'])}</td><td>{e(r['particulars'])}</td>"
-                   f"<td>{e(cash_out.SOURCES[r['source']])}</td><td>{e(FUNDS[r['fund']])}</td><td class=\"num\">{_figure(r['amount_cents'])}</td></tr>"
-                   for r in rows)
-    total = sum(r['amount_cents'] for r in rows)
-    return ('<table class="rs-table dc-table"><thead><tr><th>CV</th><th>Kind</th><th>Paid to</th><th>What for</th><th>From</th><th>Fund</th>'
-            f'<th class="num">Amount</th></tr></thead><tbody>{body}<tr class="dc-total"><td colspan="6">Total, {len(rows)} paid out</td>'
-            f'<td class="num">{_figure(total)}</td></tr></tbody></table>')
 
 
 def _print_methods(lines):

@@ -124,24 +124,34 @@ def load_bills(c, query):
 def load_payments(c, query):
     start, end = date_range(query)
     # What each receipt paid for, one column per cashier tab (older payments count as water bill).
-    rows = c.all('SELECT p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.status, p.void_reason, '
+    rows = c.all('SELECT p.id, p.paid_on, p.receipt_type, p.receipt_no, p.amount_cents, p.method, p.status, p.void_reason, '
                  "CASE WHEN a.is_hidden = 1 THEN '' ELSE a.account_no END AS account_no, COALESCE(NULLIF(p.payer_name, ''), a.name) AS name, "
-                 'u.display_name, COALESCE(s.bill, 0) AS bill, COALESCE(s.dues, 0) AS dues, COALESCE(s.misc, 0) AS misc, COALESCE(s.bond, 0) AS bond, '
-                 'COALESCE(s.details, \'\') AS details '
+                 'u.display_name, COALESCE(s.bill, 0) AS bill, COALESCE(s.dues, 0) AS dues, COALESCE(s.misc, 0) AS misc, COALESCE(s.bond, 0) AS bond '
                  'FROM payments p JOIN accounts a ON a.id = p.account_id LEFT JOIN users u ON u.id = p.created_by '
                  "LEFT JOIN (SELECT payment_id, account_id, SUM(CASE WHEN applies_to IN ('', 'bill') THEN -amount_cents ELSE 0 END) AS bill, "
                  "SUM(CASE WHEN applies_to = 'dues' THEN -amount_cents ELSE 0 END) AS dues, "
                  f"SUM(CASE WHEN applies_to = 'misc' AND part NOT IN {funds.DEPOSIT_PARTS} THEN -amount_cents ELSE 0 END) AS misc, "
-                 f"SUM(CASE WHEN applies_to = 'misc' AND part IN {funds.DEPOSIT_PARTS} THEN -amount_cents ELSE 0 END) AS bond, "
-                 "MAX(CASE WHEN applies_to = 'misc' THEN memo ELSE '' END) AS details "
+                 f"SUM(CASE WHEN applies_to = 'misc' AND part IN {funds.DEPOSIT_PARTS} THEN -amount_cents ELSE 0 END) AS bond "
                  "FROM ledger_entries WHERE kind = 'payment' GROUP BY payment_id, account_id) s ON s.payment_id = p.id AND s.account_id = p.account_id "
                  'WHERE p.paid_on >= ? AND p.paid_on <= ? ORDER BY p.paid_on, p.receipt_no', (start, end))
+    fees = _fee_words(c, start, end)
     return (f'payments-{start}-to-{end}', ['Date paid', 'Receipt', 'Receipt no.', 'Account no.', 'Name', 'Amount (PHP)', 'Water bill (PHP)',
                                            'Monthly dues (PHP)', 'Miscellaneous (PHP)', 'Cash bond and deposits (PHP)', 'Miscellaneous details', 'Method', 'Status',
                                            'Void reason', 'Recorded by'],
             [[r['paid_on'], r['receipt_type'], r['receipt_no'], r['account_no'], r['name'], _pesos(r['amount_cents']), _pesos(r['bill']),
-              _pesos(r['dues']), _pesos(r['misc']), _pesos(r['bond']), r['details'].split(' · ', 1)[-1] if r['details'] else '', r['method'],
+              _pesos(r['dues']), _pesos(r['misc']), _pesos(r['bond']), '; '.join(fees.get(r['id'], ())), r['method'],
               r['status'], r['void_reason'], r['display_name'] or ''] for r in rows])
+
+
+def _fee_words(c, start, end):
+    """{payment id: ['Miscellaneous: Sticker', ...]}: every fee of the miscellaneous receipts of a range."""
+    found = defaultdict(list)
+    for row in c.all("SELECT l.payment_id, l.memo FROM ledger_entries l JOIN payments p ON p.id = l.payment_id AND p.account_id = l.account_id "
+                     "WHERE l.kind = 'payment' AND l.applies_to = 'misc' AND p.paid_on >= ? AND p.paid_on <= ? ORDER BY l.memo", (start, end)):
+        words = row['memo'].split(' · ', 1)[-1]
+        if words not in found[row['payment_id']]:
+            found[row['payment_id']].append(words)
+    return found
 
 
 def aging_rows(c):

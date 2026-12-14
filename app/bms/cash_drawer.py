@@ -3,12 +3,15 @@
 One business day = one row in `cash_drawers` (opened with a counted opening balance) plus at most one standing row in
 `cash_drawer_closings` (the counted ending balance). Tally for a day:
 
-    earned today      = closing + cash taken to the bank + cash paid out (vouchers, refunds) during the day - opening
+    earned today      = closing + cash taken to the bank during the day - opening
     cash collections  = posted cash payments dated that day (the same figure as the Collections report's cash line)
     difference        = earned today - cash collections   (0 = tally, below 0 = short, above 0 = over)
 
 A day has one opening and one closing however often cash is carried to the bank; each trip is a row of
 `cash_drawer_takeouts`, so a deposit made at noon is not missing money at closing.
+
+Vouchers, refunds (bms.cash_out) and the gate collection (bms.gate) are the accounting's and never count here (Jorell,
+2026-12-14): the drawer is only what the cashier takes in.
 
 Only cash goes into the drawer tally; check, GCash and bank payments are reported beside it. The checks sitting in the
 drawer, and the GCash and bank transfers received, are counted at closing too, one by one, each method compared
@@ -38,16 +41,15 @@ class DaySummary:
     removed_cents: int | None
     collected_at_closing_cents: int | None
     taken_out_cents: int = 0         # carried to the bank while the day was open
-    paid_out_cents: int = 0          # cash vouchers and refunds paid out of the drawer (bms.cash_out)
 
     @property
     def expected_in_drawer_cents(self):
-        return self.opening_cents + self.cash_collected_cents - self.taken_out_cents - self.paid_out_cents
+        return self.opening_cents + self.cash_collected_cents - self.taken_out_cents
 
     @property
     def earned_cents(self):
-        """The day's cash: the ending plus every peso that left the drawer during the day, minus the opening."""
-        return None if self.closing_cents is None else self.closing_cents + self.taken_out_cents + self.paid_out_cents - self.opening_cents
+        """The day's cash: the ending plus what was carried to the bank during the day, minus the opening."""
+        return None if self.closing_cents is None else self.closing_cents + self.taken_out_cents - self.opening_cents
 
     @property
     def difference_cents(self):
@@ -237,11 +239,6 @@ def taken_out(c, drawer_id):
     return c.scalar("SELECT COALESCE(SUM(amount_cents), 0) FROM cash_drawer_takeouts WHERE drawer_id = ? AND status = 'posted'", (drawer_id,))
 
 
-def paid_out(c, drawer_id):
-    """Cash paid out of this day's drawer by cash vouchers and refunds (bms.cash_out), voided ones not counted."""
-    return c.scalar("SELECT COALESCE(SUM(amount_cents), 0) FROM cash_outs WHERE drawer_id = ? AND status = 'posted'", (drawer_id,))
-
-
 def summarize(c, drawer, closing=None):
     """The day's figures; pass the standing closing (or None while the day is open)."""
     cash, other = day_collections(c, drawer['business_date'])
@@ -253,7 +250,6 @@ def summarize(c, drawer, closing=None):
         removed_cents=closing['removed_cents'] if closing else None,
         collected_at_closing_cents=closing['cash_collected_cents'] if closing else None,
         taken_out_cents=taken_out(c, drawer['id']),
-        paid_out_cents=paid_out(c, drawer['id']),
     )
 
 

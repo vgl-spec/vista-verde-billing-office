@@ -137,6 +137,8 @@ def _is_header(headings):
 
 _EACH_KIND_ALONE = ('Type each kind at the cashier by itself, with -A, -B, -C after the receipt number (AR 687-A, AR 687-B, AR 687-C). '
                     'This line then leaves the list by itself.')
+_EACH_KIND_ITS_BOX = ('Type it at the cashier as one receipt under Miscellaneous, each kind in its own box. This line then leaves the list '
+                      'by itself.')
 
 
 def _split(row, kind, values):
@@ -163,7 +165,7 @@ def _split(row, kind, values):
     elif not row.problem and dues and other:
         row.problem = 'One receipt number is used for dues and for something else. ' + _EACH_KIND_ALONE
     elif not row.problem and len(other) > 1:
-        row.problem = 'One receipt number is used for more than one kind of miscellaneous payment. ' + _EACH_KIND_ALONE
+        row.problem = 'One receipt number is used for more than one kind of miscellaneous payment. ' + _EACH_KIND_ITS_BOX
 
 
 def _part(heading, known):
@@ -300,10 +302,11 @@ def _typed_with_another_number(c, row):
 # --- recording --------------------------------------------------------------------------------------------
 
 # Already a payment, whether from here or typed at the cashier (then the receipt number is taken).
-# A receipt the office split at the cashier, one payment per kind (office, 2026-12-10: AR 687-A, AR 687-B, AR 687-C), typed
-# with the pad's zeros in front or without. '_' is one character, so 687-VOID (a freed number) is no part. Only a receipt
-# with a problem is split, so the CASE keeps the LIKE to those few rows.
-_PART_FORMS = ' OR '.join(f"p.receipt_no LIKE '{'0' * zeros}' || r.receipt_no || '-_'" for zeros in range(3))
+# A receipt with a problem is typed at the cashier: whole, each kind in its own box (2026-12-14), or one payment per kind
+# (office, 2026-12-10: AR 687-A, AR 687-B, AR 687-C); with the pad's zeros in front or without. '_' is one character, so
+# 687-VOID (a freed number) is no part. The CASE keeps the LIKE to those few rows.
+_PART_FORMS = ' OR '.join(f"p.receipt_no = '{'0' * zeros}' || r.receipt_no OR p.receipt_no LIKE '{'0' * zeros}' || r.receipt_no || '-_'"
+                          for zeros in range(3))
 PARTS_SQL = (f"CASE WHEN r.problem = '' THEN FALSE ELSE EXISTS (SELECT 1 FROM payments p WHERE p.receipt_type = r.receipt_type "
              f"AND p.status = 'posted' AND ({_PART_FORMS})) END")
 RECORDED_SQL = ("(r.payment_id <> '' OR EXISTS (SELECT 1 FROM payments p WHERE p.receipt_type = r.receipt_type AND p.receipt_no = r.receipt_no) "
@@ -381,17 +384,15 @@ def _record(c, user, row):
     if row['fund'] == 'dues':
         return cashier.record_dues_amount(c, user, account, row['amount_cents'], receipt, settle_excel_days=True,
                                           named_until=last_month_named(row['particulars']), imported_from=origin)
-    kind, details = _fee(row, amounts)
-    return cashier.record_misc(c, user, account, kind, details, row['amount_cents'], receipt, imported_from=origin)
+    return cashier.record_misc(c, user, account, [_fee(row, amounts)], receipt, imported_from=origin)
 
 
 def _record_unnamed(c, user, row):
     amounts = json.loads(row['amounts'])
     receipt = cashier.Receipt(row['receipt_type'], row['receipt_no'], row['paid_on'], row['method'], row['payer_name'], is_drawer_settled=True)
-    purpose, details = {'water': 'bill', 'dues': 'dues', 'misc': 'misc'}[row['fund']], ''
-    if purpose == 'misc':
-        _, details = _fee(row, amounts)
-    return cashier.record_name_later(c, user, purpose, amounts, receipt, details=details, imported_from=_origin(row))
+    if row['fund'] == 'misc':
+        return cashier.record_misc_name_later(c, user, [_fee(row, amounts)], receipt, imported_from=_origin(row))
+    return cashier.record_name_later(c, user, {'water': 'bill', 'dues': 'dues'}[row['fund']], amounts, receipt, imported_from=_origin(row))
 
 
 def _origin(row):
@@ -399,8 +400,8 @@ def _origin(row):
 
 
 def _fee(row, amounts):
-    kind = next(iter(amounts))
-    return kind, row['particulars'] or ('Others' if kind == 'others' else '')
+    kind = next(iter(amounts))   # a row of several kinds has a problem and is never recorded from here (_split)
+    return cashier.Fee(kind, row['particulars'] or ('Others' if kind == 'others' else ''), row['amount_cents'])
 
 
 def name_row(c, user, row_id, account_id):

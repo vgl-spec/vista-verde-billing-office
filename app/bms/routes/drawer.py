@@ -59,7 +59,7 @@ def drawer_home(req):
                   ui.figures(closed_figures(summary)),
                   ui.raw('<div class="form-actions">'), ui.button_link(f"{HOME}/{drawer['id']}", 'Day report'), ui.raw('</div>')]
     parts.append(ui.section('Last days', _day_table(recent, sort=None),
-                            lead='Earned today (ending minus opening) must equal the cash collected that day.'))
+                            lead='Earned (ending minus opening, plus cash taken to the bank) must equal the cash collected that day.'))
     return req.page('Cash drawer', ui.join(parts), active='payments', live=('payments',))
 
 
@@ -130,7 +130,7 @@ def open_figures(summary):
             ('Cash taken today', str(ui.money(summary.cash_collected_cents))),
             *_taken_out_figure(summary),
             ('Should be in the drawer', str(ui.money(summary.expected_in_drawer_cents)), 'Opening + cash taken today'
-             + (' − taken to the bank' if summary.taken_out_cents else '') + (' − paid out' if summary.paid_out_cents else '')),
+             + (' − taken to the bank' if summary.taken_out_cents else '')),
             ('Check, GCash, bank today', str(ui.money(summary.other_collected_cents)), 'Not in the drawer')]
 
 
@@ -138,17 +138,13 @@ def closed_figures(summary):
     return [('Opening balance', str(ui.money(summary.opening_cents)), '', 'opening'),
             ('Ending balance', str(ui.money(summary.closing_cents)), '', 'closing'),
             *_taken_out_figure(summary),
-            ('Earned today', str(ui.money(summary.earned_cents)), 'Ending minus opening' + (' + taken to the bank' if summary.taken_out_cents else '')
-             + (' + paid out' if summary.paid_out_cents else '')),
+            ('Earned today', str(ui.money(summary.earned_cents)), 'Ending minus opening' + (' + taken to the bank' if summary.taken_out_cents else '')),
             ('Cash collected today', str(ui.money(summary.cash_collected_cents)), 'Collection for the day, cash'),
             _result_figure(summary.difference_cents)]
 
 
 def _taken_out_figure(summary):
-    shown = [('Taken to the bank today', str(ui.money(summary.taken_out_cents)))] if summary.taken_out_cents else []
-    if summary.paid_out_cents:
-        shown.append(('Paid out today', str(ui.money(summary.paid_out_cents)), 'Cash/check vouchers and refunds from the drawer'))
-    return shown
+    return [('Taken to the bank today', str(ui.money(summary.taken_out_cents)))] if summary.taken_out_cents else []
 
 
 # --- opening -------------------------------------------------------------------------------------------
@@ -286,7 +282,7 @@ def close_day(req, c):
     not_in_drawer = _not_in_drawer(c, drawer['business_date'])
     non_cash_differences = _non_cash_differences(non_cash, not_in_drawer)
     summary = cash_drawer.DaySummary(drawer['opening_cents'], collected, other, closing, removed, None,
-                                     cash_drawer.taken_out(c, drawer['id']), cash_drawer.paid_out(c, drawer['id']))
+                                     cash_drawer.taken_out(c, drawer['id']))
     note = req.text('note', 'Note', limit=MAX_NOTE, required=False)
     needs_note = summary.difference_cents != 0 or any(non_cash_differences.values())
     if req.form.get('confirmed') != 'yes' or (needs_note and not note):
@@ -304,7 +300,6 @@ def close_day(req, c):
               {'closing_id': closing_id, 'business_date': drawer['business_date'], 'opening_cents': drawer['opening_cents'],
                'closing_cents': closing, 'earned_cents': summary.earned_cents, 'cash_collected_cents': collected,
                'difference_cents': summary.difference_cents, 'removed_cents': removed, 'taken_out_cents': summary.taken_out_cents,
-               'paid_out_cents': summary.paid_out_cents,
                'counts': counts, 'not_in_drawer_cents': {method: sum(r['amount_cents'] for r in rows) for method, rows in not_in_drawer},
                'non_cash_counted': non_cash, 'non_cash_difference_cents': non_cash_differences},
               reason=note)
@@ -471,8 +466,6 @@ def day_report(req):
                           'AND p.paid_on = ? ORDER BY p.created_at', (day,))
         not_in_drawer = _not_in_drawer(c, day)
         takeouts = c.all('SELECT * FROM cash_drawer_takeouts WHERE drawer_id = ? ORDER BY taken_at', (drawer['id'],))
-        payouts = c.all("SELECT id, kind, voucher_no, paid_to, particulars, amount_cents FROM cash_outs WHERE drawer_id = ? "
-                        "AND status = 'posted' ORDER BY created_at, line_no", (drawer['id'],))
         names = _user_names(c, [t['taken_by'] for t in takeouts] + [drawer['opened_by']] + [k['closed_by'] for k in closings] + [k['voided_by'] for k in closings])
     is_admin = req.user['role'] == 'admin'
     crumbs = [CASHIER_CRUMB, DAYS_CRUMB if is_admin else DRAWER_CRUMB, _day_text(day)]
@@ -522,13 +515,6 @@ def day_report(req):
         cash_drawer.load_counts(standing['closing_counts']) if standing else None)))
     if takeouts:
         parts.append(_takeouts_section(req, takeouts, names, drawer['status'] == 'open'))
-    if payouts:
-        parts.append(ui.section('Paid out of the drawer', ui.table(
-            ['CV', 'Kind', 'Paid to', 'What for', 'Amount'],
-            [[ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
-              'Refund' if r['kind'] == 'refund' else 'Cash/check voucher', r['paid_to'], r['particulars'], ui.money(r['amount_cents'])] for r in payouts],
-            numeric_cols=(4,), fixed_order=True, foot=['Total', '', '', '', ui.money(summary.paid_out_cents)]),
-            lead='Cash/check vouchers and refunds paid with the drawer’s cash. The drawer should hold that much less.'))
     parts.append(ui.section('Cash collected this day', ui.table(
         ['Time', 'Receipt', 'Homeowner', 'Recorded by', 'Amount'],
         [[_when(r['created_at']), ui.raw(f'<a href="/payments/{ui.esc(r["id"])}">{ui.esc(receipt_label(r))}</a>'), r['name'],
@@ -544,7 +530,7 @@ def day_report(req):
         parts.append(ui.section('Closing history', ui.table(
             ['Closed', 'By', 'Ending', 'Result then', 'Status', 'Voided by', 'Reason'],
             [[_when(k['closed_at']), names.get(k['closed_by'], 'Unknown'), ui.money(k['closing_cents']),
-              _result_words(k['closing_cents'] + summary.taken_out_cents + summary.paid_out_cents - drawer['opening_cents']
+              _result_words(k['closing_cents'] + summary.taken_out_cents - drawer['opening_cents']
                             - k['cash_collected_cents']),
               ui.pill('Voided', 'neutral') if k['status'] == 'voided' else ui.pill('Standing', 'success'),
               f"{names.get(k['voided_by'], 'Unknown')}, {_when(k['voided_at'])}" if k['status'] == 'voided' else '—',
@@ -677,7 +663,8 @@ def counts_table(opening, closing=None):
 
 
 def _day_rows(c, drawers):
-    """The list rows for these days, with each day's live cash collections in one query (no query per day)."""
+    """The list rows for these days, each with its `summary` (the same figures as the day's own page), in a fixed number
+    of queries however many days are listed."""
     days = [d['business_date'] for d in drawers]
     collected = {}
     if days:
@@ -692,20 +679,23 @@ def _day_rows(c, drawers):
             "SELECT drawer_id, SUM(amount_cents) AS total FROM cash_drawer_takeouts WHERE status = 'posted' "
             f'AND drawer_id IN ({marks}) GROUP BY drawer_id', tuple(d['id'] for d in drawers))}
     names = _user_names(c, [d['opened_by'] for d in drawers] + [d['closed_by'] for d in drawers])
-    return [{**d, 'cash_now': collected.get(d['business_date'], 0), 'taken_out': taken.get(d['id'], 0), 'opened_name': names.get(d['opened_by'], 'Unknown'),
-             'closed_name': names.get(d['closed_by'], '')} for d in drawers]
+    return [{**d, 'opened_name': names.get(d['opened_by'], 'Unknown'), 'closed_name': names.get(d['closed_by'], ''),
+             'summary': cash_drawer.DaySummary(
+                 opening_cents=d['opening_cents'], cash_collected_cents=collected.get(d['business_date'], 0), other_collected_cents=0,
+                 closing_cents=d['closing_cents'], removed_cents=None, collected_at_closing_cents=d['cash_collected_cents'],
+                 taken_out_cents=taken.get(d['id'], 0))} for d in drawers]
 
 
 def _day_table(rows, sort):
     table_rows = []
     for r in rows:
-        closed = r['closing_cents'] is not None
-        earned = r['closing_cents'] + r['taken_out'] - r['opening_cents'] if closed else None
-        result = (ui.pill(_result_words(earned - r['cash_now']), _result_kind(earned - r['cash_now'])) if closed
+        summary = r['summary']
+        closed = summary.closing_cents is not None
+        result = (ui.pill(_result_words(summary.difference_cents), _result_kind(summary.difference_cents)) if closed
                   else ui.pill('Open', 'info'))
         table_rows.append([ui.raw(f'<a href="{HOME}/{ui.esc(r["id"])}">{ui.esc(_day_text(r["business_date"]))}</a>'),
-                           ui.money(r['opening_cents']), ui.money(r['closing_cents']) if closed else '—',
-                           ui.money(earned) if closed else '—', ui.money(r['cash_now']), result,
+                           ui.money(summary.opening_cents), ui.money(summary.closing_cents) if closed else '—',
+                           ui.money(summary.earned_cents) if closed else '—', ui.money(summary.cash_collected_cents), result,
                            r['opened_name'], r['closed_name'] or '—'])
     return ui.table(['Day', 'Opening', 'Ending', 'Earned', 'Cash collected', 'Result', 'Opened by', 'Closed by'], table_rows,
                     empty='No day has been opened yet.', numeric_cols=(1, 2, 3, 4), sort=sort,

@@ -1,5 +1,5 @@
-"""Reports > Cash out (Lucille and Jorell, 2026-12-11), three tabs: the cash/check vouchers and refunds paid from the
-drawer, the petty cash, and the transmittal slip that goes to the bank with each deposit."""
+"""Accounting > Transmittal slip and reports (Lucille and Jorell, 2026-12-11), three tabs: the cash/check vouchers and
+refunds, the petty cash, and the transmittal slip that goes to the bank with each deposit (collections only)."""
 from datetime import date
 from urllib.parse import urlencode
 
@@ -10,18 +10,18 @@ from ..money import format_pesos
 
 REPORT_ROLES = ('admin', 'staff')
 HOME = '/reports/cash-out'
-REPORTS_CRUMB = ('Reports', '/reports')
-TABS = {'vouchers': 'Cash/check vouchers', 'petty': 'Petty cash', 'transmittal': 'Transmittal slip'}
-SOURCES_OF_TAB = {'vouchers': ('drawer', 'earlier'), 'petty': ('petty',)}
+TITLE = 'Transmittal slip and cash out'
+TABS = {'transmittal': 'Transmittal slip', 'vouchers': 'Cash/check vouchers', 'petty': 'Petty cash'}
+SOURCES_OF_TAB = {'vouchers': (cash_out.OFFICE,), 'petty': ('petty',)}
 SHOWN = 500
 
 
 @route('GET', HOME, roles=REPORT_ROLES)
 def cash_out_report(req):
-    tab = req.list_filter('tab', tuple(TABS), default='vouchers')
+    tab = req.list_filter('tab', tuple(TABS), default='transmittal')
     tabs = ui.tabs([{'label': label, 'href': f'{HOME}?tab={key}', 'current': key == tab} for key, label in TABS.items()])
     body = _transmittal_tab(req) if tab == 'transmittal' else _vouchers_tab(req, tab)
-    return req.page('Cash out', ui.join([ui.heading('Cash out', crumbs=[REPORTS_CRUMB, 'Cash out']), tabs, body]), active='reports')
+    return req.page(TITLE, ui.join([ui.heading(TITLE, crumbs=[('Cash out', '/payments/cash-out'), TITLE]), tabs, body]), active='accounting')
 
 
 def _vouchers_tab(req, tab):
@@ -38,8 +38,7 @@ def _vouchers_tab(req, tab):
           ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Paid out', 'success')] for r in shown],
         empty='Nothing paid out in these dates.', numeric_cols=(6,), keys=[r['id'] for r in shown],
         foot=['Total paid out', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in standing)), ''] if standing else None)
-    lead = ('Cash/check vouchers and refunds paid with the cash drawer’s money, and old ones typed in late.' if tab == 'vouchers'
-            else 'Vouchers paid out of the petty cash fund. The cash drawer is not touched.')
+    lead = 'Cash/check vouchers and refunds.' if tab == 'vouchers' else 'Vouchers paid out of the petty cash fund.'
     return ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="tab" value="{ui.esc(tab)}">'),
         ui.field('From', 'from', type='date', value=start), ui.field('To', 'to', type='date', value=end),
@@ -79,7 +78,7 @@ def print_transmittal(req):
         slip = transmittal.build(c, day, batch, gate_from)
         settings = statements.office_settings(c)
     back = f"{HOME}?{urlencode({'tab': 'transmittal', 'date': day, 'batch': batch, **({'gate_from': gate_from} if gate_from else {})})}"
-    toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([REPORTS_CRUMB, ("Cash out", back), "Print"])}'
+    toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([(TITLE, back), "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'
                f'<a class="btn btn-secondary" href="{ui.esc(back)}">Back</a></div>')
     return Response(200, ui.document('Transmittal slip', ui.raw(toolbar + slip_html(slip, settings)))
@@ -144,11 +143,6 @@ def slip_html(slip, settings):
     methods = slip.methods
     funds_line = ' · '.join(f'{METHOD_WORDS[key]} {_figure(methods[key])}' for key in transmittal.METHOD_GROUPS if key != 'other' or methods[key])
     funds_line += f' · All funds {_figure(sum(methods.values()))}'
-    paid_out = ''
-    if slip.paid_out:
-        listed = ', '.join(dict.fromkeys(f"CV {row['voucher_no']}" for row in slip.paid_out))   # once, however many lines
-        paid_out = (f'<p>Less cash paid out from the drawer ({e(listed)}): {_figure(slip.paid_out_cents)} · '
-                    f'<strong>Cash to deposit {_figure(methods["cash"] - slip.paid_out_cents)}</strong></p>')
     return f"""<section class="doc ts-slip">
 <header class="ts-head"><div><p>TO : <strong>{e(transmittal.BANK)}</strong></p><p>FR : {e(settings['association_name'])}</p></div>
 <h1>TRANSMITTAL SLIP</h1><div class="ts-date"><p>Date: <strong>{e(statements.long_date(slip.day))}</strong></p>{_batch_marks(slip.batch)}</div></header>
@@ -157,7 +151,7 @@ def slip_html(slip, settings):
 {_total('Total Water', slip.water.total)}</tbody></table>
 <table class="ts-box"><tbody>{''.join(_line(FORM_WORDS.get(label, label), cents) for label, cents in slip.misc.rows)}
 {_total('Total Miscellaneous', slip.misc.total)}{misc_methods}</tbody></table>
-<div class="ts-foot"><p>{funds_line}</p>{paid_out}<p>Checked by: <span class="ts-blank"></span></p></div>
+<div class="ts-foot"><p>{funds_line}</p><p>Checked by: <span class="ts-blank"></span></p></div>
 </div><div>{right}</div></div>
 </section>"""
 

@@ -1,4 +1,4 @@
-"""Cashier > Cash out: cash/check vouchers (office expenses) and refunds of a receipt. The rules live in `bms.cash_out`."""
+"""Accounting > Cash out: cash/check vouchers (office expenses) and refunds of a receipt. The rules live in `bms.cash_out`."""
 import re
 from datetime import date
 from urllib.parse import urlencode
@@ -6,31 +6,33 @@ from urllib.parse import urlencode
 from .. import NeedsConfirm, UserError, cash_out, cashier, db, receipts, statements, ui
 from ..funds import FUNDS
 from ..http import NotFound, Redirect, ShowPage, route
-from .payments import ADMIN_ONLY, CASHIER_CRUMB, CASHIER_ROLES, MAX_RECEIPT_LENGTH, hidden, load_payment
+from ..money import format_pesos
+from .payments import ADMIN_ONLY, MAX_RECEIPT_LENGTH, hidden, load_payment
 
 HOME = '/payments/cash-out'
 LIST = f'{HOME}/list'
 HOME_CRUMB = ('Cash out', HOME)
+ACCOUNTING_ROLES = ('admin', 'staff')   # not the cashier's work (Jorell, 2026-12-14)
 SHOWN = 500   # a few a day at most; a longer range is narrowed by its dates
 FOUND_AT_MOST = 10
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 ROW_FIELDS = ('voucher_no', 'paid_on', 'paid_to', 'particulars', 'fund', 'amount')
 VOUCHER_ROWS = 10
-REFUND_FIELDS = ('payment_id', 'voucher_no', 'paid_on', 'source', 'particulars', 'amount')
+REFUND_FIELDS = ('payment_id', 'fund', 'voucher_no', 'paid_on', 'source', 'particulars', 'amount')
 FUND_CHOICES = {**FUNDS, 'cash_bond': 'Cash bond'}   # 'Cash bond and deposits' is cut off in the row's narrow box
-QUESTIONS = ('earlier_day', 'refund_owes')   # what cash_out asks before saving (NeedsConfirm codes)
 
 
-@route('GET', HOME, roles=CASHIER_ROLES)
+@route('GET', HOME, roles=ACCOUNTING_ROLES)
 def cash_out_page(req):
     kind = req.list_filter('kind', cash_out.KINDS, default='voucher')
     tabs = ui.tabs([{'label': label, 'href': f'{HOME}?kind={key}', 'current': key == kind} for key, label in
                     (('voucher', 'Cash/check voucher (expense)'), ('refund', 'Refund a receipt'))])
     body = _voucher_body(req) if kind == 'voucher' else _refund_body(req)
     return req.page('Cash out', ui.join([
-        ui.heading('Cash out', 'Money paid out, written on a Cash Voucher (CV): an office expense, or money of a receipt given back.',
-                   actions=ui.button_link(LIST, 'Vouchers and refunds', kind='secondary'), crumbs=[CASHIER_CRUMB, 'Cash out']),
-        tabs, body]), active='payments', live=False)
+        ui.heading('Cash out', 'Money paid out, written on a Cash Voucher (CV): an office expense, or money of a receipt given back. For the reports only: '
+                               'the cashier’s drawer does not change.',
+                   actions=ui.button_link(LIST, 'Vouchers and refunds', kind='secondary')),
+        tabs, body]), active='accounting', live=False)
 
 
 def _row_name(field, index):
@@ -114,9 +116,7 @@ def _common_fields(values):
 
 
 def _source_field(values):
-    return ui.select('Where does the money come from?', 'source', list(cash_out.CHOSEN_SOURCES.items()), value=values.get('source', 'drawer'),
-                     hint='Today’s cash drawer: the drawer should then hold that much less at closing. Petty cash: the drawer is not touched. '
-                          'An old voucher: type its own date and keep the first choice.')
+    return ui.select('Where does the money come from?', 'source', list(cash_out.SOURCES.items()), value=values.get('source', cash_out.OFFICE))
 
 
 def _refund_body(req, values=None, problem=''):
@@ -127,8 +127,9 @@ def _refund_body(req, values=None, problem=''):
         return ui.join(parts + [_find_receipt(req)])
     with db.connect() as c:
         payment = load_payment(c, payment_id)
-        refundable = cash_out.refundable_cents(c, payment) if payment['status'] == 'posted' else 0
+        by_fund = cash_out.refundable_by_fund(c, payment) if payment['status'] == 'posted' else {}
         earlier = cash_out.of_payment(c, payment['id'])
+    refundable = sum(by_fund.values())
     label = receipts.receipt_label(payment)
     facts = [('Receipt', ui.raw(f'<a href="/payments/{ui.esc(payment["id"])}">{ui.esc(label)}</a>')),
              ('Paid by', payment['payer_name'] or f"{payment['name']} (account {payment['account_no']})"),
@@ -142,6 +143,7 @@ def _refund_body(req, values=None, problem=''):
     form = ui.form(f'{HOME}/refund', req.user['csrf'], ui.join([
         hidden('payment_id', payment['id']),
         *_common_fields(values),
+        _refund_fund_field(by_fund, values),
         ui.field('Why is it given back?', 'particulars', value=values.get('particulars', ''),
                  hint='For example: court booking of December 20 cancelled.', attrs=f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'),
         ui.field('Amount given back', 'amount', value=values.get('amount', ''), hint=f'At most {ui.money(refundable)}.',
@@ -150,6 +152,14 @@ def _refund_body(req, values=None, problem=''):
         confirm='Save this refund? The money is recorded as paid out; the receipt stays on its day.')
     parts.append(ui.well(form))
     return ui.join(parts)
+
+
+def _refund_fund_field(by_fund, values):
+    """Asked only of a receipt that paid several funds, such as a sticker and a cash bond on one AR."""
+    if len(by_fund) == 1:
+        return ''
+    options = [(fund, f'{FUNDS[fund]}, at most {format_pesos(cents)}') for fund, cents in by_fund.items() if cents > 0]
+    return ui.select('Which money is given back?', 'fund', [('', 'Choose ...')] + options, value=values.get('fund', ''))
 
 
 def _find_receipt(req):
@@ -179,25 +189,17 @@ def _find_receipt(req):
     return ui.join(parts)
 
 
-@route('POST', f'{HOME}/voucher', roles=CASHIER_ROLES)
+@route('POST', f'{HOME}/voucher', roles=ACCOUNTING_ROLES)
 def save_vouchers(req, c):
     if 'voucher_no' in req.form:   # a page opened before the rows (2026-12-14) sends one voucher: it is the first row
         req.form.update({_row_name(field, 0): req.form.get(field, '') for field in ROW_FIELDS})
     values = {name: req.form.get(name, '') for name in _voucher_names()}
-    if req.form.get('change') == 'yes':   # "Go back and change it" on the question page: nothing saved, every box kept
-        raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values)), active='payments', status=200)
     try:
         vouchers = _typed_vouchers(req)
-        first_ids = cash_out.record_vouchers(c, req.user, vouchers, req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'),
-                                             confirmed=_confirmed(req))
-    except NeedsConfirm as question:
-        raise ShowPage('Check this first', _confirm_body(
-            req, question, 'voucher', [name for name, value in values.items() if value],
-            ui.raw('<button class="btn btn-secondary" type="submit" name="change" value="yes">Go back and change it</button>')),
-            active='payments', status=200) from None
+        first_ids = cash_out.record_vouchers(c, req.user, vouchers, req.choice('source', cash_out.SOURCES, 'source of the money'))
     except UserError as error:
         # Never a dead end: the vouchers come back with what was typed (rolled back, key unused).
-        raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values, str(error))), active='payments', status=400) from None
+        raise ShowPage('Cash out', _again(req, 'voucher', _voucher_body(req, values, str(error))), active='accounting', status=400) from None
     if len(vouchers) == 1:
         return Redirect(f'{HOME}/{first_ids[0]}', ('success', f'Cash/check voucher CV {vouchers[0].voucher_no} is saved.'))
     days = [voucher.paid_on for voucher in vouchers]
@@ -206,45 +208,40 @@ def save_vouchers(req, c):
                     ('success', f"{len(vouchers)} cash/check vouchers are saved, {ui.money(total)}: CV {', '.join(voucher.voucher_no for voucher in vouchers)}."))
 
 
-@route('POST', f'{HOME}/refund', roles=CASHIER_ROLES)
+@route('POST', f'{HOME}/refund', roles=ACCOUNTING_ROLES)
 def save_refund(req, c):
     values = {name: req.form.get(name, '') for name in REFUND_FIELDS}
     payment = load_payment(c, req.text('payment_id', 'Receipt', limit=64))
     try:
         cash_out_id = cash_out.record_refund(
             c, req.user, payment, voucher_no=req.text('voucher_no', 'CV number', limit=cash_out.MAX_VOUCHER_NO), paid_on=req.date('paid_on', 'Date'),
-            source=req.choice('source', cash_out.CHOSEN_SOURCES, 'source of the money'),
+            source=req.choice('source', cash_out.SOURCES, 'source of the money'),
             particulars=req.text('particulars', 'Why is it given back', limit=cash_out.MAX_TEXT), amount_cents=req.pesos('amount', 'Amount given back'),
-            confirmed=_confirmed(req))
+            fund=req.choice('fund', FUNDS, 'fund') if req.form.get('fund') else '',
+            confirmed=('refund_owes',) if req.form.get('ok_refund_owes') == 'yes' else ())
     except NeedsConfirm as question:
-        raise ShowPage('Check this first', _confirm_body(
-            req, question, 'refund', REFUND_FIELDS,
-            ui.button_link(f"{HOME}?{urlencode({'kind': 'refund', 'payment': payment['id']})}", 'Go back and change it', kind='secondary')),
-            active='payments', status=200) from None
+        raise ShowPage('Check this first', _confirm_refund_body(req, question, payment), active='accounting', status=200) from None
     except UserError as error:
-        raise ShowPage('Cash out', _again(req, 'refund', _refund_body(req, values, str(error))), active='payments', status=400) from None
+        raise ShowPage('Cash out', _again(req, 'refund', _refund_body(req, values, str(error))), active='accounting', status=400) from None
     return Redirect(f'{HOME}/{cash_out_id}', ('success', f"Refund CV {values['voucher_no'].strip()} of {receipts.receipt_label(payment)} is saved."))
 
 
 def _again(req, kind, body):
-    return ui.join([ui.heading('Cash out', crumbs=[CASHIER_CRUMB, HOME_CRUMB, cash_out.KINDS[kind]]), body])
+    return ui.join([ui.heading('Cash out', crumbs=[HOME_CRUMB, cash_out.KINDS[kind]]), body])
 
 
-def _confirmed(req):
-    return tuple(code for code in QUESTIONS if req.form.get(f'ok_{code}') == 'yes')
-
-
-def _confirm_body(req, question, kind, fields, back):
-    """Nothing is saved yet; the same entry comes back with this answer and the ones given before it. `back` leads to the form."""
-    carried = [(name, req.form.get(name, '')) for name in fields] + [(f'ok_{code}', 'yes') for code in (*_confirmed(req), question.code)]
+def _confirm_refund_body(req, question, payment):
+    """Nothing is saved yet; the same refund comes back with the answer."""
+    carried = [(name, req.form.get(name, '')) for name in REFUND_FIELDS] + [(f'ok_{question.code}', 'yes')]
     return ui.join([
-        ui.heading('Check this first', 'Nothing is saved yet.', crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Check this first']),
+        ui.heading('Check this first', 'Nothing is saved yet.', crumbs=[HOME_CRUMB, 'Check this first']),
         ui.notice(str(question), 'warn'),
-        ui.well(ui.form(f'{HOME}/{kind}', req.user['csrf'], ui.join(hidden(name, value) for name, value in carried), 'It is right, save it',
-                        secondary=back))])
+        ui.well(ui.form(f'{HOME}/refund', req.user['csrf'], ui.join(hidden(name, value) for name, value in carried), 'It is right, save it',
+                        secondary=ui.button_link(f"{HOME}?{urlencode({'kind': 'refund', 'payment': payment['id']})}", 'Go back and change it',
+                                                 kind='secondary')))])
 
 
-@route('GET', LIST, roles=CASHIER_ROLES)
+@route('GET', LIST, roles=ACCOUNTING_ROLES)
 def cash_out_list(req):
     today = db.today()
     first = _query_date(req, 'from', today[:8] + '01')
@@ -267,13 +264,13 @@ def cash_out_list(req):
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>')])
     return req.page('Vouchers and refunds', ui.join([
         ui.heading('Vouchers and refunds', f'{statements.long_date(first)} to {statements.long_date(last)}.',
-                   actions=ui.button_link(HOME, 'New cash/check voucher or refund'), crumbs=[CASHIER_CRUMB, HOME_CRUMB, 'Vouchers and refunds']),
+                   actions=ui.button_link(HOME, 'New cash/check voucher or refund'), crumbs=[HOME_CRUMB, 'Vouchers and refunds']),
         filters,
         ui.notice(f'Only the latest {SHOWN} are shown. Choose fewer days.', 'warn') if len(rows) > SHOWN else '',
-        table]), active='payments', live=False)
+        table]), active='accounting', live=False)
 
 
-@route('GET', f'{HOME}/{{id}}', roles=CASHIER_ROLES)
+@route('GET', f'{HOME}/{{id}}', roles=ACCOUNTING_ROLES)
 def cash_out_detail(req):
     with db.connect() as c:
         row = cash_out.load(c, req.params['id'])
@@ -294,7 +291,7 @@ def cash_out_detail(req):
         facts.append(('Homeowner’s balance', 'The amount was put back on the balance' + (' and taken off again by the void.' if row['status'] == 'voided' else '.')))
     if row['status'] == 'voided':
         facts += [('Void reason', row['void_reason']), ('Voided on', db.office_day(row['voided_at']))]
-    parts = [ui.heading(f"CV {row['voucher_no']}", crumbs=[CASHIER_CRUMB, HOME_CRUMB, f"CV {row['voucher_no']}"],
+    parts = [ui.heading(f"CV {row['voucher_no']}", crumbs=[HOME_CRUMB, f"CV {row['voucher_no']}"],
                         actions=ui.button_link(f"/activity?record=cash_out:{row['id']}", 'History', kind='secondary') if req.user['role'] == 'admin' else ''),
              ui.facts(facts)]
     if len(lines) > 1:
@@ -306,7 +303,7 @@ def cash_out_detail(req):
             f"{HOME}/{row['id']}/void", req.user['csrf'],
             ui.reason('Why is it being voided?', hint='Required. For example: typed twice, or the money was not paid out after all.'),
             'Void', danger=True, confirm='Void this? It no longer counts as paid out, and its CV number can be used again.')))
-    return req.page(f"CV {row['voucher_no']}", ui.join(parts), active='payments', live=False)
+    return req.page(f"CV {row['voucher_no']}", ui.join(parts), active='accounting', live=False)
 
 
 @route('POST', f'{HOME}/{{id}}/void', roles=ADMIN_ONLY, reason=True)

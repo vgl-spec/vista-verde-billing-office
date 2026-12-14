@@ -984,6 +984,10 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.65; }
 .form[data-sum] { max-width: 52rem; }
 .pay-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 1rem; align-items: start; }
 .pay-parts[hidden] { display: none; }
+.pay-ticks { margin: 0; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 0.25rem 2rem; }
+.pay-ticks legend { padding: 0; margin-bottom: 0.5rem; font-weight: 700; }
+.pay-section { display: grid; gap: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.pay-section[hidden] { display: none; }
 .pay-total { margin: 0; font-size: 1.15rem; font-weight: 700; }
 .pay-total .is-wrong { color: var(--danger); }
 
@@ -1321,7 +1325,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .letter-lines .num { text-align: right; font-variant-numeric: tabular-nums; }
 .dc-table .blank { min-width: 16mm; }
 .dc-table .keep { white-space: nowrap; }
-/* Transmittal slip to the bank (Reports > Cash out): the office's half-sheet form (Lucille, 2026-12-12), particulars on
+/* Transmittal slip to the bank (Accounting): the office's half-sheet form (Lucille, 2026-12-12), particulars on
    the left, the breakdowns in coloured boxes on the right. On paper it must end above the middle of the sheet
    (tests/browser/print.cjs measures it); a dashed line shows where to cut. */
 .ts-slip { max-width: 216mm; font-size: 0.85rem; line-height: 1.25; }

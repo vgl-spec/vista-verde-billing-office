@@ -1,16 +1,16 @@
-"""Admin > Gate collection: the guards' daily gate collection, one amount a day (Jorell, 2026-12-11)."""
+"""Accounting > Gate collection: the guards' daily gate collection, one amount a day (Jorell, 2026-12-11)."""
 from datetime import date, timedelta
 
 from .. import db, gate, statements, ui
 from ..http import NotFound, Redirect, route
-from .admin import _page
 
+ACCOUNTING_ROLES = ('admin', 'staff')
 ADMIN_ONLY = ('admin',)
 HOME = '/admin/gate-collection'
 DAYS_SHOWN = 62   # about two months: what an admin checks before the month's report
 
 
-@route('GET', HOME, roles=ADMIN_ONLY)
+@route('GET', HOME, roles=ACCOUNTING_ROLES)
 def gate_page(req):
     today = db.today()
     first = (date.fromisoformat(today) - timedelta(days=DAYS_SHOWN - 1)).isoformat()
@@ -31,13 +31,13 @@ def gate_page(req):
                  hint='For example: guard on duty, or which gate.'),
     ])
     body = ui.join([
-        ui.notice('The gate collection is not taken at the cashier. Enter here what the guards turned over each day: one amount '
+        ui.notice('The gate collection is not taken at the cashier and never enters the cash drawer. Enter here what the guards turned over each day: one amount '
                   'a day. It is listed on the transmittal slip to the bank.'),
         ui.section('Enter a day', ui.form(HOME, req.user['csrf'], fields, 'Save the gate collection')),
         ui.section('The last two months', table),
-        _void_section(req, standing) if standing else '',
+        _void_section(req, standing) if standing and req.user['role'] == 'admin' else '',
     ])
-    return _page(req, 'Gate collection', body, 'gate')
+    return req.page('Gate collection', ui.join([ui.heading('Gate collection'), body]), active='accounting')
 
 
 def _void_section(req, standing):
@@ -49,7 +49,7 @@ def _void_section(req, standing):
                       lead='A wrong amount is voided with the reason, then the right amount is entered above.')
 
 
-@route('POST', HOME, roles=ADMIN_ONLY)
+@route('POST', HOME, roles=ACCOUNTING_ROLES)
 def save_gate(req, c):
     day = req.date('business_date', 'Day collected')
     gate.record(c, req.user, day=day, amount_cents=req.pesos('amount', 'Amount'),

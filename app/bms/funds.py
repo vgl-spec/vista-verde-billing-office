@@ -31,6 +31,9 @@ FUND_SQL = (f"CASE WHEN l.applies_to = 'dues' THEN 'dues' WHEN l.applies_to = 'm
 FEE_KINDS = {kind: label for kind, label in ledger.MISC_KINDS.items() if kind not in ledger.OLD_MISC_KINDS and kind != ledger.GATE}
 
 
+_KIND_ORDER = {kind: index for index, kind in enumerate(ledger.MISC_KINDS)}
+
+
 def fund_of(applies_to, part):
     if applies_to == 'dues':
         return 'dues'
@@ -41,7 +44,7 @@ def fund_of(applies_to, part):
 
 @dataclass
 class Line:
-    """One receipt on a fund's sheet."""
+    """One receipt on a fund's sheet. A receipt for several kinds of fees has a line for each kind (receipt_count)."""
     payment_id: str
     receipt: str
     name: str
@@ -71,8 +74,9 @@ def day_sheets(c, day):
     water_paid = defaultdict(list)
     for row in rows:
         fund = fund_of(row['applies_to'], row['part'])
-        line = sheets[fund].setdefault(row['id'], Line(row['id'], f"{row['receipt_type']} {row['receipt_no']}", row['name'], row['phase'],
-                                                       row['method'], recorded_at=row['created_at']))
+        kind = (row['part'] or 'others') if row['applies_to'] == 'misc' else ''
+        line = sheets[fund].setdefault((row['id'], kind), Line(row['id'], f"{row['receipt_type']} {row['receipt_no']}", row['name'], row['phase'],
+                                                       row['method'], kind=kind, recorded_at=row['created_at']))
         line.cents += row['cents']
         if fund == 'water':
             line.columns[row['part'] if row['part'] in COLUMNS['water'] else NOT_SPLIT] += row['cents']
@@ -87,10 +91,9 @@ def day_sheets(c, day):
             if fund == 'dues':
                 line.columns[row['part'] if row['part'] in COLUMNS['dues'] else NOT_SPLIT] += row['cents']
             else:
-                line.kind = row['part'] or 'others'
                 line.detail = row['detail']
     for payment_id, allocations in water_paid.items():
-        sheets['water'][payment_id].particulars = receipts.office_period_words(allocations)
+        sheets['water'][payment_id, ''].particulars = receipts.office_period_words(allocations)
     return {fund: sorted(lines.values(), key=_receipt_order) for fund, lines in sheets.items()}
 
 
@@ -108,7 +111,11 @@ def _receipt_order(line):
     """By paper, then by the number's digits, so the parts of one receipt (AR 687-A, AR 687-B) follow AR 686 in order."""
     kind, _, number = line.receipt.partition(' ')
     digits = re.match(r'\d+', number)
-    return (kind, digits is None, int(digits[0]) if digits else 0, number)
+    return (kind, digits is None, int(digits[0]) if digits else 0, number, _KIND_ORDER.get(line.kind, len(_KIND_ORDER)))
+
+
+def receipt_count(lines):
+    return len({line.payment_id for line in lines})
 
 
 def used_columns(fund, lines):
