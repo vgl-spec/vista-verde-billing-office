@@ -41,7 +41,7 @@ def daily_report(req):
                    lead='Each fund has its own receipts and its own bank account. The funds add up to the day’s collections.'),
         _paid_out_section(paid_out),
         *(_fund_section(fund, sheets[fund], counts.get(fund), day, from_drawer.get(fund, 0)) for fund in FUNDS
-          if sheets[fund] or fund != 'cash_bond'),
+          if sheets[fund] or from_drawer.get(fund) or fund != 'cash_bond'),
     ])
     return req.page('Daily collections', body, active='payments', live=('payments', 'ledger_entries'))
 

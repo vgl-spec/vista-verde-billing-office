@@ -17,6 +17,7 @@ DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 ROW_FIELDS = ('voucher_no', 'paid_on', 'paid_to', 'particulars', 'fund', 'amount')
 VOUCHER_ROWS = 10
 REFUND_FIELDS = ('payment_id', 'voucher_no', 'paid_on', 'source', 'particulars', 'amount')
+FUND_CHOICES = {**FUNDS, 'cash_bond': 'Cash bond'}   # 'Cash bond and deposits' is cut off in the row's narrow box
 QUESTIONS = ('earlier_day', 'refund_owes')   # what cash_out asks before saving (NeedsConfirm codes)
 
 
@@ -62,7 +63,7 @@ def _voucher_row(index, values):
                       f'aria-label="Row {index + 1} {label}">')
     text = f'maxlength="{cash_out.MAX_TEXT}" autocomplete="off"'
     fund_name = _row_name('fund', index)
-    funds = [('', 'Same' if index else 'Choose ...'), *cash_out.VOUCHER_FUNDS.items()]
+    funds = [('', 'Same' if index else 'Choose ...'), *FUND_CHOICES.items()]
     options = ''.join(f'<option value="{key}"{" selected" if key == values.get(fund_name, "") else ""}>{ui.esc(label)}</option>' for key, label in funds)
     return [str(index + 1), box('voucher_no', 'CV number', f'maxlength="{cash_out.MAX_VOUCHER_NO}" autocomplete="off"' + (' autofocus' if index == 0 else ''), 'grid-text grid-short'),
             box('paid_on', 'date', '', kind='date'), box('paid_to', 'paid to', text), box('particulars', 'what for', text, 'grid-text grid-long'),
@@ -89,7 +90,7 @@ def _typed_vouchers(req):
                 raise UserError('this row is paid to somebody else or on another date than the row above, so it needs its own CV number.')
             if number in [voucher['voucher_no'] for voucher in typed]:
                 raise UserError(f'CV {number} is already on a row above. Leave the CV number empty for another line of that voucher.')
-            fund = req.choice(_row_name('fund', index), cash_out.VOUCHER_FUNDS, 'fund') if row['fund'] or not fund else fund
+            fund = req.choice(_row_name('fund', index), FUNDS, 'fund') if row['fund'] or not fund else fund
             line = cash_out.Line(fund, req.text(_row_name('particulars', index), 'What for', limit=cash_out.MAX_TEXT),
                                  req.pesos(_row_name('amount', index), 'Amount'))
         except UserError as error:

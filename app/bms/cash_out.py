@@ -36,7 +36,6 @@ from .money import format_pesos
 KINDS = {'voucher': 'Cash/check voucher', 'refund': 'Refund'}
 CHOSEN_SOURCES = {'drawer': 'Today’s cash drawer', 'petty': 'Petty cash'}   # what the form offers
 SOURCES = {**CHOSEN_SOURCES, 'earlier': 'Cash, drawer not changed'}
-VOUCHER_FUNDS = {fund: FUNDS[fund] for fund in ('water', 'dues', 'misc')}
 MAX_VOUCHER_NO = 20
 MAX_TEXT = 200
 COLUMNS = ('c.id, c.kind, c.voucher_no, c.paid_on, c.source, c.fund, c.paid_to, c.particulars, c.amount_cents, c.payment_id, '
@@ -82,7 +81,7 @@ def record_vouchers(c, user, vouchers, source, confirmed=()):
 def _record_voucher(c, user, voucher, source, confirmed):
     if not voucher.paid_to or not voucher.lines or not all(line.particulars for line in voucher.lines):
         raise UserError('Type who is paid and what for.')
-    if not all(line.fund in VOUCHER_FUNDS for line in voucher.lines):
+    if not all(line.fund in FUNDS for line in voucher.lines):
         raise UserError('Choose the fund the money comes from.')
     if not all(line.amount_cents > 0 for line in voucher.lines):
         raise UserError('The amount must be more than zero.')
