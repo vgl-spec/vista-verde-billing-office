@@ -34,7 +34,7 @@ TEXT_SETTINGS = (
 )
 RATE_PLAN_FIELDS = tuple(
     [(f'{category}_min_{index}', category, 'minimums', index, f'{label} (minimum)')
-     for category in billing.CATEGORIES for index, label in enumerate(billing.MINIMUM_LABELS)]
+     for category in billing.CATEGORIES for index, label in enumerate(billing.TEN_CUBIC_LABELS)]
     + [(f'{category}_step_{index}', category, 'steps', index, f'{label} (per m³)')
        for category in billing.CATEGORIES for index, label in enumerate(billing.STEP_LABELS)])
 AFTER_PATTERN = re.compile(r'\d{1,18}')
@@ -504,8 +504,9 @@ def rates_page(req):
     shown = ''
     if chosen:
         config = json.loads(chosen['config'])
+        minimum_labels = [f'{label} (minimum)' for label in billing.minimum_labels(config['residential']['minimums'])]
         rows = [[label, *[_peso_text(config[category][kind][index]) for category in billing.CATEGORIES]]
-                for kind, labels in (('minimums', billing.MINIMUM_LABELS), ('steps', billing.STEP_LABELS))
+                for kind, labels in (('minimums', minimum_labels), ('steps', billing.STEP_LABELS))
                 for index, label in enumerate(labels)]
         picker = ui.raw('<form class="form filters" method="get" action="/admin/rates">') + ui.select(
             'Rate version', 'version', [(p['id'], f"{p['label']} · starts {statements.long_date(p['effective_from'])}") for p in plans], value=chosen_id
@@ -524,9 +525,8 @@ def rates_page(req):
 RATE_START_HINT = (f'A month\'s bills use the rates in force on the {cycle.RATE_DAY}th of that month. To change December\'s bills, '
                    f'start on December 1 to {cycle.RATE_DAY}; a later day changes January\'s. To fix a typo, save the version '
                    'again with the same start date: the newest one counts, and draft bills follow it.')
-# Office, 2026-12-04 (Jorell): the minimum covers 0 to 10 m³, so 6–10 is the same amount as 0–5 (300 / 400).
-MINIMUM_HINT = ('The minimum for 6 to 10 m³. It is not added to the 0–5 amount, so when the minimum covers 0 to 10 m³ '
-                '(board decision: ₱300 residential, ₱400 commercial), type the same amount as 0–5.')
+# Jorell, 2026-12-04 and 2026-12-15: one flat minimum covers 0 to 10 m³ (₱300 residential, ₱400 commercial).
+MINIMUM_HINT = ('One amount for any use from 0 to 10 m³. Above 10 m³ the rates per m³ below are added to it.')
 # A rate this many times higher or lower than the one it replaces is asked about before saving (a slip of the finger).
 RATE_JUMP = 2
 
@@ -543,7 +543,7 @@ def _rates_form(req, typed, problem=''):
     groups = []
     for category in billing.CATEGORIES:
         group = [ui.field(label, name, value=typed.get(name, ''), attrs='inputmode="decimal"',
-                          hint=MINIMUM_HINT if kind == 'minimums' and index == 1 else '')
+                          hint=MINIMUM_HINT if kind == 'minimums' else '')
                  for name, cat, kind, index, label in RATE_PLAN_FIELDS if cat == category]
         groups.append(ui.section(category.title(), ui.join(group)))
     fields = ui.join([
@@ -585,7 +585,8 @@ def _save_rates(req, c):
     if c.scalar('SELECT 1 FROM rate_plans WHERE label = ? AND effective_from = ?', (label, effective_from)):
         raise UserError('A rate version with this name and start date already exists. To fix a typo, give it another name, '
                         'for example "' + label + ' (fixed)".')
-    config = {category: {'minimums': [None, None], 'steps': [None] * len(billing.STEP_LABELS)} for category in billing.CATEGORIES}
+    config = {category: {'minimums': [None] * len(billing.TEN_CUBIC_LABELS), 'steps': [None] * len(billing.STEP_LABELS)}
+              for category in billing.CATEGORIES}
     cents = {}
     for name, category, kind, index, field_label in RATE_PLAN_FIELDS:
         cents[name] = req.pesos(name, f'{category.title()} {field_label}')
@@ -594,9 +595,8 @@ def _save_rates(req, c):
         config[category][kind][index] = billing.cents_text(cents[name])
     billing.validate_plan_config(config)
     for category in billing.CATEGORIES:
-        minimums = [cents[f'{category}_min_{i}'] for i in range(len(billing.MINIMUM_LABELS))]
         steps = [cents[f'{category}_step_{i}'] for i in range(len(billing.STEP_LABELS))]
-        if minimums != sorted(minimums) or steps != sorted(steps):
+        if steps != sorted(steps):
             raise UserError(f'The {category} amounts go down somewhere: each bracket must cost the same or more than the one before it.')
     replaced = billing.current_plan(c, effective_from)
     if replaced and req.form.get('confirm_jump') != 'yes':

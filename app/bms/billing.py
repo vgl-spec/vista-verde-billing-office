@@ -1,14 +1,15 @@
 """Rate plans, the progressive water calculation, settings access and statement numbers.
 
-A rate plan config is {category: {"minimums": [m_0_5, m_6_10], "steps": [s_11_20 ... s_71_up]}}
-with peso amounts as strings. Bills snapshot the plan id and the calculated lines, so changing
+A rate plan config is {category: {"minimums": [m_0_10], "steps": [s_11_20 ... s_71_up]}} with peso amounts as strings:
+one flat minimum for 0 to 10 m³ (Jorell, 2026-12-15), then a rate per m³ for each bracket above. Versions saved before
+then have two minimums, [m_0_5, m_6_10], one of which is charged (never both); they still work out as they did. Bills snapshot the plan id and the calculated lines, so changing
 rates later never rewrites an existing bill.
 """
 import json
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import NamedTuple, Optional
 
@@ -16,7 +17,8 @@ from . import UserError, db
 from .money import format_reading, parse_pesos, parse_reading, round_half_up
 
 CATEGORIES = ('residential', 'commercial')
-MINIMUM_LABELS = ('0–5 m³', '6–10 m³')
+MINIMUM_LABELS = ('0–5 m³', '6–10 m³')   # versions saved before 2026-12-15
+TEN_CUBIC_LABELS = ('0–10 m³',)
 MINIMUM_CEILINGS = (Decimal(5), Decimal(10))
 STEP_WIDTH = Decimal(10)
 STEP_LABELS = ('11–20 m³', '21–30 m³', '31–40 m³', '41–50 m³', '51–60 m³', '61–70 m³', '71 m³ and above')
@@ -31,6 +33,7 @@ ON_WATER = f"a.status = 'active' AND {HAS_WATER}"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of the withdrawn 6–10 m³ = ₱600 copies
 TEN_CUBIC_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010a0')  # ids of the office versions put back
+FLAT_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010b0')  # ids of the one-minimum copies (2026-12-15)
 
 
 @dataclass(frozen=True)
@@ -63,8 +66,8 @@ def calculate(previous, present, plan, category):
     if usage < 0:
         raise UserError('Present reading cannot be lower than the previous reading. Check for a meter replacement or a typing mistake.')
     minimums, steps = plan_rates(plan, category)
-    tier = 0 if usage <= MINIMUM_CEILINGS[0] else 1
-    lines = [BillLine(f'{MINIMUM_LABELS[tier]} (minimum)', None, None, minimums[tier])]
+    tier = 0 if usage <= MINIMUM_CEILINGS[0] or len(minimums) == 1 else 1
+    lines = [BillLine(f'{minimum_labels(minimums)[tier]} (minimum)', None, None, minimums[tier])]
     for index, rate_cents in enumerate(steps):
         lower = MINIMUM_CEILINGS[1] + STEP_WIDTH * index
         qty = max(Decimal(0), usage - lower)
@@ -73,6 +76,11 @@ def calculate(previous, present, plan, category):
         if qty:
             lines.append(BillLine(STEP_LABELS[index], qty, rate_cents, round_half_up(qty * rate_cents)))
     return Calculation(usage, sum(line.amount_cents for line in lines), lines)
+
+
+def minimum_labels(minimums):
+    """What the minimums of a version cover: one flat 0–10 m³, or 0–5 and 6–10 m³ in a version saved before 2026-12-15."""
+    return TEN_CUBIC_LABELS if len(minimums) == len(TEN_CUBIC_LABELS) else MINIMUM_LABELS
 
 
 def lines_to_json(lines):
@@ -95,8 +103,8 @@ def plan_rates(plan, category):
         steps = [parse_pesos(value) for value in entry['steps']]
     except (KeyError, TypeError):
         raise UserError('Rate plan is incomplete.') from None
-    if len(minimums) != len(MINIMUM_LABELS) or len(steps) != len(STEP_LABELS):
-        raise UserError('A rate plan needs two minimums and seven per-m³ rates.')
+    if len(minimums) not in (len(TEN_CUBIC_LABELS), len(MINIMUM_LABELS)) or len(steps) != len(STEP_LABELS):
+        raise UserError('A rate plan needs the 0–10 m³ minimum and seven per-m³ rates.')
     return minimums, steps
 
 
@@ -147,6 +155,46 @@ def restore_ten_cubic_minimum(c):
                     'the 6–10 m³ amount of ₱600 / ₱800 added by the December 3 update was wrong.'})
         restored += 1
     return restored
+
+
+def one_ten_cubic_minimum(c):
+    """Give the office's version one flat 0–10 m³ minimum; return how many copies were added.
+
+    Jorell, 2026-12-15: the rates page listed "0–5 m³ ₱300" and "6–10 m³ ₱300" and read as charging both ("doble
+    singil"), though only one was ever charged. Where the version in force from a start date has the same amount for both,
+    in both types, a newer copy with that one amount for 0–10 m³ takes its place: the same bills, one line. A version
+    whose two minimums differ (the seeded ₱300 / ₱600) is a different rule and is left alone. Ids are derived, so a later
+    start or a second computer adds nothing more.
+    """
+    newest = {}   # start date: the version that counts from it (the newest saved)
+    for plan in c.all('SELECT * FROM rate_plans ORDER BY effective_from, created_at'):
+        newest[plan['effective_from']] = plan
+    added = 0
+    for plan in newest.values():
+        config = plan_config(plan)
+        if not all(len(config[category]['minimums']) == len(MINIMUM_LABELS)
+                   and len(set(plan_rates(config, category)[0])) == 1 for category in CATEGORIES):
+            continue
+        copy_id = str(uuid.uuid5(FLAT_MINIMUM_NAMESPACE, plan['id']))
+        if get_plan(c, copy_id):
+            continue
+        flat = {category: {'minimums': config[category]['minimums'][:1], 'steps': config[category]['steps']} for category in CATEGORIES}
+        c.insert('rate_plans', {
+            'id': copy_id, 'label': f'{plan["label"]} (one 0–10 m³ minimum)'[:120],
+            'config': json.dumps(flat, sort_keys=True), 'effective_from': plan['effective_from'],
+            'created_at': _later_than(db.now(), plan['created_at']),
+            'note': 'Put in by an update (December 15): one amount for 0 to 10 m³, the same bills as before. 0–5 and 6–10 m³ '
+                    'had the same amount and only one of them was ever charged.'})
+        added += 1
+    return added
+
+
+def _later_than(now, other):
+    """`now`, or just after `other` when the clock has not moved past it (one Windows clock tick is ~15 ms)."""
+    if now > other:
+        return now
+    moment = datetime.strptime(other, '%Y-%m-%dT%H:%M:%S.%fZ') + timedelta(microseconds=1)
+    return moment.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
 # --- settings -----------------------------------------------------------------------------------
