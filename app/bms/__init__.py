@@ -104,9 +104,9 @@ def _run_startup_maintenance(c):
     restored = billing.restore_ten_cubic_minimum(c)
     if restored:
         print(f'{restored} water rate version(s) put back: the minimum covers 0 to 10 m³ again.', flush=True)
-    flattened = billing.one_ten_cubic_minimum(c)
-    if flattened:
-        print(f'{flattened} water rate version(s) now have one 0–10 m³ minimum (same amounts).', flush=True)
+    both = billing.charge_both_minimums(c)
+    if both:
+        print(f'{both} water rate version(s) now charge 0–5 m³ and 6–10 m³ both (Jorell, December 15).', flush=True)
     _drafts_follow_rates(c)
 
 

@@ -233,16 +233,27 @@ def _statement_block(layout, homeowner, period, base, first_row):
     return rows + [[] for _ in range(BLOCK_GAP)]
 
 
+def _flat_quantity(usage, bounds, flat_lines):
+    """The m³ a flat line stands for, so the workbook's "Total cu m" adds up to the use. A bill with one flat line (a
+    minimum for 0 to 10 m³, or a 6–10 m³ minimum of a version saved before 2026-12-15) counts from 0 m³; with two
+    (0–5 and 6–10 m³ both charged) each counts the m³ inside its own bracket."""
+    top = usage if not bounds or not bounds[2] else min(usage, Decimal(bounds[2]))
+    if flat_lines == 1 or not bounds or bounds[1] == '0':
+        return top
+    return max(Decimal(0), top - (Decimal(bounds[1]) - 1))
+
+
 def _charges(put, at, model, reading, line):
     """This month's own charges; returns the next free line and the amount cells."""
     detail, bill = model['detail'], model['bill']
     put(line, 5, 'Water Bill Bracketing')
     line += 1
     first = line
+    flat_lines = sum(charge['rate_cents'] is None for charge in detail['lines'])
     for charge in detail['lines']:
         bounds = BRACKET_WORDS.search(charge['label'])
         put(line, 5, f"{bounds[1]} CUM - {bounds[2]} CUM" if bounds and bounds[2] else f"{bounds[1]} CUM UP" if bounds else charge['label'])
-        quantity = charge['qty'] or min(Decimal(detail['usage']), billing.MINIMUM_CEILINGS[1])
+        quantity = charge['qty'] or _flat_quantity(Decimal(detail['usage']), bounds, flat_lines)
         put(line, 6, Cell(_quantity(quantity)))
         put(line, 7, 'cu.m.     x ')
         amount = _pesos(charge['amount_cents'])

@@ -696,12 +696,9 @@ def _worked_out(lines):
 def _rates_section(plan, month):
     if plan is None:
         return ui.notice(f'No water rate is in effect for {month}. Ask the administrator to add one.', 'warn')
-    config = billing.plan_config(plan)
-    minimum_count = len(config['residential']['minimums'])
-    labels = [f'{label} (minimum)' for label in billing.minimum_labels(config['residential']['minimums'])] + list(billing.STEP_LABELS)
-    columns = {category: [ui.money(cents) for cents in (*minimums, *steps)]
-               for category, (minimums, steps) in ((category, billing.plan_rates(config, category)) for category in billing.CATEGORIES)}
-    rows = [[label, columns['residential'][index] + ('' if index < minimum_count else ' per m³'),
-             columns['commercial'][index] + ('' if index < minimum_count else ' per m³')] for index, label in enumerate(labels)]
+    rows = []
+    for index, (bracket, *amounts) in enumerate(billing.shared_brackets(billing.plan_config(plan))):
+        label = billing.bracket_label(bracket) + (' (minimum)' if index == 0 and bracket.flat else '')
+        rows.append([label, *[ui.money(cents) + ('' if bracket.flat else ' per m³') for cents in amounts]])
     return ui.section(f'Water rates for {month}', ui.table(['Cubic metres', 'Residential', 'Commercial'], rows, fixed_order=True),
                       lead=f"{plan['label']}, from {statements.long_date(plan['effective_from'])}. Bills already made keep the rates they were made with.")

@@ -1,9 +1,16 @@
 """Rate plans, the progressive water calculation, settings access and statement numbers.
 
-A rate plan config is {category: {"minimums": [m_0_10], "steps": [s_11_20 ... s_71_up]}} with peso amounts as strings:
-one flat minimum for 0 to 10 m³ (Jorell, 2026-12-15), then a rate per m³ for each bracket above. Versions saved before
-then have two minimums, [m_0_5, m_6_10], one of which is charged (never both); they still work out as they did. Bills snapshot the plan id and the calculated lines, so changing
-rates later never rewrites an existing bill.
+A rate plan config is {category: {"brackets": [{"upto": "5", "flat": "300"}, {"upto": "10", "flat": "300"},
+{"upto": "20", "per_m3": "70"}, ..., {"per_m3": "105"}]}} with m³ and peso amounts as strings. Each bracket runs from
+just above the one before it up to its "upto" (the last has none: everything above). A flat bracket is charged once
+when the water used reaches it, a per m³ bracket for the m³ inside it, and the water charge is all of them added up
+(Jorell, 2026-12-15: 0–5 m³ ₱300 and 6–10 m³ ₱300, so 19 m³ = 300 + 300 + 9 × 70 = ₱1,230). The office sets the
+brackets themselves on the rates page.
+
+Versions saved before then are {"minimums": [...], "steps": [7 rates per m³ for 11–20 ... 71 and above]} and work out
+as they did: one minimum covers 0 to 10 m³; two minimums [m_0_5, m_6_10] charge m_0_5 up to 5 m³ and m_6_10 in all
+from 6 to 10 m³ (read here as 0–5 flat m_0_5 plus 6–10 flat m_6_10 - m_0_5). Bills snapshot the plan id and the
+calculated lines, so changing rates later never rewrites an existing bill.
 """
 import json
 import re
@@ -17,11 +24,11 @@ from . import UserError, db
 from .money import format_reading, parse_pesos, parse_reading, round_half_up
 
 CATEGORIES = ('residential', 'commercial')
-MINIMUM_LABELS = ('0–5 m³', '6–10 m³')   # versions saved before 2026-12-15
-TEN_CUBIC_LABELS = ('0–10 m³',)
-MINIMUM_CEILINGS = (Decimal(5), Decimal(10))
-STEP_WIDTH = Decimal(10)
-STEP_LABELS = ('11–20 m³', '21–30 m³', '31–40 m³', '41–50 m³', '51–60 m³', '61–70 m³', '71 m³ and above')
+# The fixed brackets of versions saved before 2026-12-15 ("minimums" and "steps"): 0–5 and 6–10 m³, then 10 m³ steps.
+OLD_MINIMUM_TOPS = (Decimal(5), Decimal(10))
+OLD_STEP_COUNT = 7
+OLD_STEP_WIDTH = Decimal(10)
+MAX_BRACKETS = 20
 # A reading taken back keeps its row (synced rows are never deleted) and is left out of every calculation and list.
 TAKEN_BACK = 'taken back'
 READ = f"r.flag <> '{TAKEN_BACK}'"
@@ -33,7 +40,7 @@ ON_WATER = f"a.status = 'active' AND {HAS_WATER}"
 PERIOD_PATTERN = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 SIX_TO_TEN_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000006a0')  # ids of the withdrawn 6–10 m³ = ₱600 copies
 TEN_CUBIC_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010a0')  # ids of the office versions put back
-FLAT_MINIMUM_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010b0')  # ids of the one-minimum copies (2026-12-15)
+BOTH_MINIMUMS_NAMESPACE = uuid.UUID('6f1d0000-0000-4000-8000-0000000010c0')  # ids of the 0–5 + 6–10 copies (2026-12-15)
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,13 @@ class Calculation(NamedTuple):
     lines: list  # of BillLine; amounts sum exactly to water_cents
 
 
+class Bracket(NamedTuple):
+    lower: Decimal            # the m³ below it; it starts just above (0 for the first)
+    upper: Optional[Decimal]  # None for the last: everything above
+    flat: bool                # one amount once the water used reaches it; else an amount per m³ inside it
+    cents: int
+
+
 def calculate(previous, present, plan, category):
     """Water charge for one meter reading pair. Raises UserError on bad input (fail closed)."""
     if category not in CATEGORIES:
@@ -65,22 +79,33 @@ def calculate(previous, present, plan, category):
     usage = parse_reading(present) - parse_reading(previous)
     if usage < 0:
         raise UserError('Present reading cannot be lower than the previous reading. Check for a meter replacement or a typing mistake.')
-    minimums, steps = plan_rates(plan, category)
-    tier = 0 if usage <= MINIMUM_CEILINGS[0] or len(minimums) == 1 else 1
-    lines = [BillLine(f'{minimum_labels(minimums)[tier]} (minimum)', None, None, minimums[tier])]
-    for index, rate_cents in enumerate(steps):
-        lower = MINIMUM_CEILINGS[1] + STEP_WIDTH * index
-        qty = max(Decimal(0), usage - lower)
-        if index < len(steps) - 1:
-            qty = min(qty, STEP_WIDTH)
-        if qty:
-            lines.append(BillLine(STEP_LABELS[index], qty, rate_cents, round_half_up(qty * rate_cents)))
+    lines = water_lines(usage, plan_brackets(plan, category))
     return Calculation(usage, sum(line.amount_cents for line in lines), lines)
 
 
-def minimum_labels(minimums):
-    """What the minimums of a version cover: one flat 0–10 m³, or 0–5 and 6–10 m³ in a version saved before 2026-12-15."""
-    return TEN_CUBIC_LABELS if len(minimums) == len(TEN_CUBIC_LABELS) else MINIMUM_LABELS
+def water_lines(usage, brackets):
+    """One line per bracket charged; the first bracket is always charged (the minimum, even for 0 m³)."""
+    lines = []
+    for index, bracket in enumerate(brackets):
+        label = bracket_label(bracket)
+        if bracket.flat:
+            # A ₱0 flat bracket only comes from an old two-minimum version with equal minimums: nothing to print.
+            if (index == 0 or usage > bracket.lower) and bracket.cents:
+                lines.append(BillLine(f'{label} (minimum)' if index == 0 else label, None, None, bracket.cents))
+            continue
+        top = usage if bracket.upper is None else min(usage, bracket.upper)
+        qty = max(Decimal(0), top - bracket.lower)
+        if qty:
+            lines.append(BillLine(label, qty, bracket.cents, round_half_up(qty * bracket.cents)))
+    return lines
+
+
+def bracket_label(bracket):
+    """'0–5 m³', '6–10 m³', '71 m³ and above': whole m³ as the office writes them."""
+    first = '0' if bracket.lower == 0 else format_reading(bracket.lower + 1)
+    if bracket.upper is None:
+        return f'{first} m³ and above'
+    return f'{first}–{format_reading(bracket.upper)} m³'
 
 
 def lines_to_json(lines):
@@ -92,20 +117,71 @@ def validate_plan_config(config):
     if not isinstance(config, dict) or set(config) != set(CATEGORIES):
         raise UserError('A rate plan needs both residential and commercial rates.')
     for category in CATEGORIES:
-        plan_rates(config, category)
+        plan_brackets(config, category)
 
 
-def plan_rates(plan, category):
-    """(minimums, steps) of one type in centavos; UserError when the plan is incomplete."""
+def plan_brackets(plan, category):
+    """The brackets of one type, in order; UserError when the plan is incomplete or out of order."""
     try:
         entry = plan[category]
-        minimums = [parse_pesos(value) for value in entry['minimums']]
-        steps = [parse_pesos(value) for value in entry['steps']]
-    except (KeyError, TypeError):
+        if 'brackets' in entry:
+            return _saved_brackets(entry['brackets'])
+        return _old_brackets([parse_pesos(value) for value in entry['minimums']], [parse_pesos(value) for value in entry['steps']])
+    except (KeyError, TypeError, AttributeError):
         raise UserError('Rate plan is incomplete.') from None
-    if len(minimums) not in (len(TEN_CUBIC_LABELS), len(MINIMUM_LABELS)) or len(steps) != len(STEP_LABELS):
+
+
+def _saved_brackets(saved):
+    if not saved or len(saved) > MAX_BRACKETS:
+        raise UserError(f'A rate plan needs 1 to {MAX_BRACKETS} brackets.')
+    brackets, lower = [], Decimal(0)
+    for index, item in enumerate(saved):
+        last = index == len(saved) - 1
+        if ('upto' in item) == last:
+            raise UserError('Only the last bracket is open (everything above); every other bracket needs its "up to" m³.')
+        upper = None if last else parse_reading(item['upto'])
+        if upper is not None and (upper != upper.to_integral_value() or upper <= lower):
+            raise UserError('Each bracket must end on a whole number of m³ above the bracket before it.')
+        kinds = [kind for kind in ('flat', 'per_m3') if kind in item]
+        if len(kinds) != 1:
+            raise UserError('Each bracket is either a flat amount or an amount per m³.')
+        cents = parse_pesos(item[kinds[0]])
+        if cents < 0:
+            raise UserError('A bracket amount cannot be below ₱0.')
+        brackets.append(Bracket(lower, upper, kinds[0] == 'flat', cents))
+        lower = upper
+    return brackets
+
+
+def _old_brackets(minimums, steps):
+    if len(minimums) not in (1, 2) or len(steps) != OLD_STEP_COUNT:
         raise UserError('A rate plan needs the 0–10 m³ minimum and seven per-m³ rates.')
-    return minimums, steps
+    if len(minimums) == 1:
+        brackets = [Bracket(Decimal(0), OLD_MINIMUM_TOPS[1], True, minimums[0])]
+    else:
+        brackets = [Bracket(Decimal(0), OLD_MINIMUM_TOPS[0], True, minimums[0]),
+                    Bracket(OLD_MINIMUM_TOPS[0], OLD_MINIMUM_TOPS[1], True, minimums[1] - minimums[0])]
+    for index, cents in enumerate(steps):
+        lower = OLD_MINIMUM_TOPS[1] + OLD_STEP_WIDTH * index
+        brackets.append(Bracket(lower, None if index == len(steps) - 1 else lower + OLD_STEP_WIDTH, False, cents))
+    return brackets
+
+
+def shared_brackets(config):
+    """[(bracket, residential cents, commercial cents)]: both types share the "up to" m³ and the kinds (the rates
+    page sets them once). UserError for a version where they differ, which no page can save."""
+    residential, commercial = (plan_brackets(config, category) for category in CATEGORIES)
+    if [(b.upper, b.flat) for b in residential] != [(b.upper, b.flat) for b in commercial]:
+        raise UserError('This rate version has different brackets for residential and commercial.')
+    return [(home, home.cents, shop.cents) for home, shop in zip(residential, commercial)]
+
+
+def brackets_config(rows):
+    """The stored config of rows [(upper or None, flat, residential cents, commercial cents)], last row open."""
+    def item(upper, flat, cents):
+        return {**({} if upper is None else {'upto': format_reading(upper)}), ('flat' if flat else 'per_m3'): cents_text(cents)}
+    return {category: {'brackets': [item(upper, flat, amounts[index]) for upper, flat, *amounts in rows]}
+            for index, category in enumerate(CATEGORIES)}
 
 
 # --- rate plan access -------------------------------------------------------------------------
@@ -139,7 +215,8 @@ def restore_ten_cubic_minimum(c):
     ₱600 / ₱800 (id uuid5(SIX_TO_TEN_NAMESPACE, typed id)). Jorell, 2026-12-04: the minimum is 0 to 10 m³ = ₱300
     residential, ₱400 commercial, so that copy was wrong. Where it exists, a newer copy of the office's own version
     (same start) makes the office's amounts count again; both stay in the history. Ids are derived, so running this at
-    every start or on a second computer adds nothing more.
+    every start or on a second computer adds nothing more. Jorell changed the rule again on December 15 (both minimums
+    charged): `charge_both_minimums` runs after this and gives the office's version that rule.
     """
     restored = 0
     for plan in c.all('SELECT id, label, config, effective_from FROM rate_plans ORDER BY created_at'):
@@ -157,14 +234,20 @@ def restore_ten_cubic_minimum(c):
     return restored
 
 
-def one_ten_cubic_minimum(c):
-    """Give the office's version one flat 0–10 m³ minimum; return how many copies were added.
+# Jorell, 2026-12-15: 0–5 m³ and 6–10 m³ are both charged, ₱300 each (residential); commercial ₱400 each, as the board's
+# ₱400 / ₱800 and the November workbooks.
+BOTH_MINIMUMS = {'residential': 30000, 'commercial': 40000}
 
-    Jorell, 2026-12-15: the rates page listed "0–5 m³ ₱300" and "6–10 m³ ₱300" and read as charging both ("doble
-    singil"), though only one was ever charged. Where the version in force from a start date has the same amount for both,
-    in both types, a newer copy with that one amount for 0–10 m³ takes its place: the same bills, one line. A version
-    whose two minimums differ (the seeded ₱300 / ₱600) is a different rule and is left alone. Ids are derived, so a later
-    start or a second computer adds nothing more.
+
+def charge_both_minimums(c):
+    """Make the office's version charge 0–5 m³ and 6–10 m³ both; return how many copies were added.
+
+    Jorell, 2026-12-15: "0 to 5 300, 6 to 10 300, ganyan pala dapat": 19 m³ is ₱1,230 (Gemma), as in the November
+    workbooks. The office's versions of December 3 (₱300 for 0–5 and ₱300 for 6–10, of which only one was charged) and
+    the update of the same morning (one ₱300 for 0 to 10 m³) charged ₱300 for 0 to 10 m³. Where the version that counts
+    from a start date is one of those (₱300 / ₱400, one minimum or two equal ones), a newer copy with the same start
+    charges 0–5 and 6–10 m³ both, then the same rates per m³. Any other amount was typed on purpose and is left for the
+    office to check. Ids are derived, so a later start or a second computer adds nothing more.
     """
     newest = {}   # start date: the version that counts from it (the newest saved)
     for plan in c.all('SELECT * FROM rate_plans ORDER BY effective_from, created_at'):
@@ -172,19 +255,22 @@ def one_ten_cubic_minimum(c):
     added = 0
     for plan in newest.values():
         config = plan_config(plan)
-        if not all(len(config[category]['minimums']) == len(MINIMUM_LABELS)
-                   and len(set(plan_rates(config, category)[0])) == 1 for category in CATEGORIES):
+        if not all('minimums' in config[category] and {parse_pesos(m) for m in config[category]['minimums']} == {cents}
+                   for category, cents in BOTH_MINIMUMS.items()):
             continue
-        copy_id = str(uuid.uuid5(FLAT_MINIMUM_NAMESPACE, plan['id']))
+        copy_id = str(uuid.uuid5(BOTH_MINIMUMS_NAMESPACE, plan['id']))
         if get_plan(c, copy_id):
             continue
-        flat = {category: {'minimums': config[category]['minimums'][:1], 'steps': config[category]['steps']} for category in CATEGORIES}
+        residential, commercial = (plan_brackets(config, category) for category in CATEGORIES)
+        rows = [(OLD_MINIMUM_TOPS[0], True, BOTH_MINIMUMS['residential'], BOTH_MINIMUMS['commercial']),
+                (OLD_MINIMUM_TOPS[1], True, BOTH_MINIMUMS['residential'], BOTH_MINIMUMS['commercial'])]
+        rows += [(home.upper, False, home.cents, shop.cents) for home, shop in zip(residential, commercial) if not home.flat]
         c.insert('rate_plans', {
-            'id': copy_id, 'label': f'{plan["label"]} (one 0–10 m³ minimum)'[:120],
-            'config': json.dumps(flat, sort_keys=True), 'effective_from': plan['effective_from'],
+            'id': copy_id, 'label': f'{plan["label"]} (0–5 and 6–10 m³ both charged)'[:120],
+            'config': json.dumps(brackets_config(rows), sort_keys=True), 'effective_from': plan['effective_from'],
             'created_at': _later_than(db.now(), plan['created_at']),
-            'note': 'Put in by an update (December 15): one amount for 0 to 10 m³, the same bills as before. 0–5 and 6–10 m³ '
-                    'had the same amount and only one of them was ever charged.'})
+            'note': 'Put in by an update (December 15, Jorell): 0–5 m³ and 6–10 m³ are both charged, ₱300 each '
+                    '(commercial ₱400 each), then the same rates per m³.'})
         added += 1
     return added
 

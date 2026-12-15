@@ -32,11 +32,13 @@ TEXT_SETTINGS = (
     ('disconnection_note', 'Disconnection note printed on statements', 400, True),
     ('payment_instructions', 'How to pay (printed on statements)', 400, True),
 )
-RATE_PLAN_FIELDS = tuple(
-    [(f'{category}_min_{index}', category, 'minimums', index, f'{label} (minimum)')
-     for category in billing.CATEGORIES for index, label in enumerate(billing.TEN_CUBIC_LABELS)]
-    + [(f'{category}_step_{index}', category, 'steps', index, f'{label} (per m³)')
-       for category in billing.CATEGORIES for index, label in enumerate(billing.STEP_LABELS)])
+# The rates form: one row per bracket, numbered names so a refused save brings every box back.
+BRACKET_FIELDS = ('upto', 'kind', 'residential', 'commercial')
+BRACKET_KINDS = {'flat': 'Flat amount', 'per_m3': 'Per m³'}
+EMPTY_BRACKET_ROWS = 4    # room to add brackets below the version's own
+UPTO_PATTERN = re.compile(r'\d{1,5}')
+# What the rates page and the "far from the version it replaces" check work out, in m³.
+EXAMPLE_USES = (3, 5, 8, 10, 15, 19, 20, 30, 50, 80)
 AFTER_PATTERN = re.compile(r'\d{1,18}')
 SYNC_FAILURE_PREFIX = 'sync:'
 BACKUP_ACTION = 'POST /admin/backup'
@@ -503,16 +505,13 @@ def rates_page(req):
     chosen = next((p for p in plans if p['id'] == chosen_id), None)
     shown = ''
     if chosen:
-        config = json.loads(chosen['config'])
-        minimum_labels = [f'{label} (minimum)' for label in billing.minimum_labels(config['residential']['minimums'])]
-        rows = [[label, *[_peso_text(config[category][kind][index]) for category in billing.CATEGORIES]]
-                for kind, labels in (('minimums', minimum_labels), ('steps', billing.STEP_LABELS))
-                for index, label in enumerate(labels)]
         picker = ui.raw('<form class="form filters" method="get" action="/admin/rates">') + ui.select(
             'Rate version', 'version', [(p['id'], f"{p['label']} · starts {statements.long_date(p['effective_from'])}") for p in plans], value=chosen_id
         ) + ui.raw('</form>')
-        shown = ui.join([picker, ui.section(chosen['label'], ui.table(['Water used', 'Residential', 'Commercial'], rows, numeric_cols=(1, 2)),
-                                            lead=f"Starts {statements.long_date(chosen['effective_from'])}" + (f" · {chosen['note']}" if chosen['note'] else ''))])
+        shown = ui.join([picker, ui.section(chosen['label'], _brackets_table(billing.plan_config(chosen)),
+                                            lead=f"Starts {statements.long_date(chosen['effective_from'])}" + (f" · {chosen['note']}" if chosen['note'] else '')),
+                         ui.section('What the water costs', _examples_table(billing.plan_config(chosen)),
+                                    lead='Water only, worked out with these rates. Dues and system loss are added on the statement.')])
     history = ui.table(['Version', 'Starts on', 'Why it changed', ''],
                        [[ui.raw(f'<a href="/admin/rates?version={ui.esc(p["id"])}">{ui.esc(p["label"])}</a>'), statements.long_date(p['effective_from']),
                          p['note'] or '—', state(p)] for p in plans], empty='No rate versions yet.')
@@ -522,12 +521,35 @@ def rates_page(req):
     return _page(req, 'Water rates', body, 'rates')
 
 
+def _brackets_table(config):
+    """Every bracket of a version, both types side by side: all the rows are added up on a bill."""
+    rows = []
+    for index, (bracket, *amounts) in enumerate(billing.shared_brackets(config)):
+        label = billing.bracket_label(bracket) + (' (minimum)' if index == 0 and bracket.flat else '')
+        rows.append([label, 'Flat amount' if bracket.flat else 'Per m³',
+                     *[ui.money(cents) + ('' if bracket.flat else ' per m³') for cents in amounts]])
+    return ui.table(['Water used', 'Charged as', 'Residential', 'Commercial'], rows, numeric_cols=(2, 3), fixed_order=True)
+
+
+def _examples_table(config):
+    rows = [[f'{use} m³', *[ui.money(_water_cents(config, category, use)) for category in billing.CATEGORIES]] for use in EXAMPLE_USES]
+    return ui.table(['Water used', 'Residential', 'Commercial'], rows, numeric_cols=(1, 2), fixed_order=True)
+
+
+def _water_cents(config, category, use):
+    return billing.calculate('0', str(use), config, category).water_cents
+
+
 RATE_START_HINT = (f'A month\'s bills use the rates in force on the {cycle.RATE_DAY}th of that month. To change December\'s bills, '
                    f'start on December 1 to {cycle.RATE_DAY}; a later day changes January\'s. To fix a typo, save the version '
                    'again with the same start date: the newest one counts, and draft bills follow it.')
-# Jorell, 2026-12-04 and 2026-12-15: one flat minimum covers 0 to 10 m³ (₱300 residential, ₱400 commercial).
-MINIMUM_HINT = ('One amount for any use from 0 to 10 m³. Above 10 m³ the rates per m³ below are added to it.')
-# A rate this many times higher or lower than the one it replaces is asked about before saving (a slip of the finger).
+# Jorell, 2026-12-15: the office sets the brackets themselves ("tayo na maglagay ng braket"); all rows are added up.
+BRACKETS_LEAD = ('Each row is one bracket. It starts just above the row before it and ends at its "Up to". A flat amount is '
+                 'charged once when the water used reaches that bracket; an amount per m³ is charged for each m³ inside it. '
+                 'A bill adds up every bracket the water reaches. Leave "Up to" empty on the last bracket: it covers '
+                 'everything above. To add a bracket, fill an empty row (rows are put in order of "Up to"); to take one '
+                 'out, empty its boxes.')
+# A water charge this many times higher or lower than with the version it replaces is asked about before saving.
 RATE_JUMP = 2
 
 
@@ -535,32 +557,58 @@ RATE_JUMP = 2
 def new_rates_page(req):
     with db.connect() as c:
         config = billing.plan_config(billing.current_plan(c) or billing.get_plan(c, '6f1d0000-0000-4000-8000-0000000000a1'))
-    typed = {name: _peso_text(config[category][kind][index]) for name, category, kind, index, _ in RATE_PLAN_FIELDS}
+    typed = {}
+    for index, (bracket, *amounts) in enumerate(billing.shared_brackets(config)):
+        typed[_bracket_name('upto', index)] = '' if bracket.upper is None else format_reading(bracket.upper)
+        typed[_bracket_name('kind', index)] = 'flat' if bracket.flat else 'per_m3'
+        for category, cents in zip(billing.CATEGORIES, amounts):
+            typed[_bracket_name(category, index)] = billing.cents_text(cents)
     return _page(req, 'New water rates', _rates_form(req, typed), 'rates', parent=('Water rates', '/admin/rates'))
 
 
+def _bracket_name(field, index):
+    return f'{field}_{index}'
+
+
+def _bracket_row_count(typed):
+    used = [index for index in range(billing.MAX_BRACKETS)
+            if any(typed.get(_bracket_name(field, index)) for field in ('upto', 'residential', 'commercial'))]
+    return min(billing.MAX_BRACKETS, (max(used) + 1 if used else 0) + EMPTY_BRACKET_ROWS)
+
+
+def _bracket_row(index, typed):
+    def box(field, label, attrs):
+        name = _bracket_name(field, index)
+        return ui.raw(f'<input class="grid-input" type="text" name="{name}" value="{ui.esc(typed.get(name, ""))}" {attrs} '
+                      f'aria-label="Row {index + 1} {label}">')
+    kind_name = _bracket_name('kind', index)
+    options = ''.join(f'<option value="{key}"{" selected" if key == typed.get(kind_name, "per_m3") else ""}>{ui.esc(label)}</option>'
+                      for key, label in BRACKET_KINDS.items())
+    money = 'inputmode="decimal" maxlength="14" autocomplete="off"'
+    return [str(index + 1), box('upto', 'up to m³', 'inputmode="numeric" maxlength="5" autocomplete="off"'),
+            ui.raw(f'<select name="{kind_name}" aria-label="Row {index + 1} charged as">{options}</select>'),
+            box('residential', 'residential amount', money), box('commercial', 'commercial amount', money)]
+
+
 def _rates_form(req, typed, problem=''):
-    groups = []
-    for category in billing.CATEGORIES:
-        group = [ui.field(label, name, value=typed.get(name, ''), attrs='inputmode="decimal"',
-                          hint=MINIMUM_HINT if kind == 'minimums' else '')
-                 for name, cat, kind, index, label in RATE_PLAN_FIELDS if cat == category]
-        groups.append(ui.section(category.title(), ui.join(group)))
+    brackets = ui.table(['Row', 'Up to (m³)', 'Charged as', 'Residential ₱', 'Commercial ₱'],
+                        [_bracket_row(index, typed) for index in range(_bracket_row_count(typed))], numeric_cols=(3, 4), fixed_order=True)
     fields = ui.join([
         problem,
         ui.field('Name of this version', 'label', value=typed.get('label', ''), hint='For example: November 2026 brackets'),
         ui.field('Starts on', 'effective_from', type='date', value=typed.get('effective_from', ''), hint=RATE_START_HINT),
         ui.field('Why are the rates changing?', 'note', type='textarea', value=typed.get('note', ''), attrs='maxlength="300"',
                  hint='For example: board resolution of Nov 2026; temporary until March. Shown in the rates history.'),
-        *groups,
+        ui.section('Brackets', brackets, lead=BRACKETS_LEAD),
     ])
-    return ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'),
+    form = ui.form('/admin/rates/new', req.user['csrf'], fields, 'Save new rates', secondary=ui.button_link('/admin/rates', 'Cancel', kind='secondary'),
                    confirm='Save these water rates? Every bill from their start month on uses them, and draft bills are worked out again.')
+    return ui.join([ui.raw('<div class="wide">'), form, ui.raw('</div>')])
 
 
 @route('POST', '/admin/rates/new', roles=ADMIN)
 def create_rates(req, c):
-    # Any refusal shows the form again with everything typed: sixteen amounts are too many to type twice.
+    # Any refusal shows the form again with everything typed: a whole table of amounts is too much to type twice.
     try:
         return _save_rates(req, c)
     except UserError as error:
@@ -568,7 +616,8 @@ def create_rates(req, c):
     except _BigChange as change:
         problem = ui.join([ui.notice(str(change), 'warn'),
                            ui.checkbox('Yes, these amounts are right', 'confirm_jump', hint='Tick this, then press Save new rates again.')])
-    typed = {key: req.form.get(key, '') for key in ('label', 'effective_from', 'note', *(field[0] for field in RATE_PLAN_FIELDS))}
+    typed = {key: req.form.get(key, '') for key in ('label', 'effective_from', 'note', *(
+        _bracket_name(field, index) for index in range(billing.MAX_BRACKETS) for field in BRACKET_FIELDS))}
     body = ui.join([ui.heading('New water rates', crumbs=[('Admin', '/admin'), ('Water rates', '/admin/rates'), 'New water rates']),
                     _tabs('rates'), _rates_form(req, typed, problem)])
     raise ShowPage('New water rates', body, active='admin', status=400)
@@ -585,24 +634,13 @@ def _save_rates(req, c):
     if c.scalar('SELECT 1 FROM rate_plans WHERE label = ? AND effective_from = ?', (label, effective_from)):
         raise UserError('A rate version with this name and start date already exists. To fix a typo, give it another name, '
                         'for example "' + label + ' (fixed)".')
-    config = {category: {'minimums': [None] * len(billing.TEN_CUBIC_LABELS), 'steps': [None] * len(billing.STEP_LABELS)}
-              for category in billing.CATEGORIES}
-    cents = {}
-    for name, category, kind, index, field_label in RATE_PLAN_FIELDS:
-        cents[name] = req.pesos(name, f'{category.title()} {field_label}')
-        if cents[name] <= 0:
-            raise UserError(f'{category.title()} {field_label} must be more than ₱0.')
-        config[category][kind][index] = billing.cents_text(cents[name])
+    config = billing.brackets_config(_typed_brackets(req))
     billing.validate_plan_config(config)
-    for category in billing.CATEGORIES:
-        steps = [cents[f'{category}_step_{i}'] for i in range(len(billing.STEP_LABELS))]
-        if steps != sorted(steps):
-            raise UserError(f'The {category} amounts go down somewhere: each bracket must cost the same or more than the one before it.')
     replaced = billing.current_plan(c, effective_from)
     if replaced and req.form.get('confirm_jump') != 'yes':
-        jumps = _rate_jumps(billing.plan_config(replaced), cents)
+        jumps = _rate_jumps(billing.plan_config(replaced), config)
         if jumps:
-            raise _BigChange(f'These amounts are more than {RATE_JUMP} times higher or lower than in "{replaced["label"]}": '
+            raise _BigChange(f'With these rates the water costs more than {RATE_JUMP} times more or less than with "{replaced["label"]}": '
                              + '; '.join(jumps) + '. Check them for a typo.')
     plan_id = c.insert('rate_plans', {'label': label, 'config': json.dumps(config, sort_keys=True), 'effective_from': effective_from,
                                       'note': note, 'created_at': db.now(), 'created_by': req.user['id']})
@@ -615,17 +653,51 @@ def _save_rates(req, c):
                                                 f'bills of {statements.month_label(first)} onward.{worked}'))
 
 
-def _rate_jumps(old_config, cents):
+def _typed_brackets(req):
+    """[(up to m³ or None, flat, residential cents, commercial cents)] in order; UserError names the row."""
+    closed, open_rows = [], []
+    for index in range(billing.MAX_BRACKETS):
+        if not any(req.form.get(_bracket_name(field, index), '').strip() for field in ('upto', 'residential', 'commercial')):
+            continue   # the kind alone is the drop-down's own value: an empty row
+        try:
+            upto = req.form.get(_bracket_name('upto', index), '').strip()
+            if upto and not UPTO_PATTERN.fullmatch(upto):
+                raise UserError(f'"Up to" must be a whole number of m³, like 10 (not "{upto}").')
+            flat = req.choice(_bracket_name('kind', index), BRACKET_KINDS, 'charged as') == 'flat'
+            amounts = []
+            for category in billing.CATEGORIES:
+                cents = req.pesos(_bracket_name(category, index), f'{category.title()} amount')
+                if cents <= 0:
+                    raise UserError(f'the {category} amount must be more than ₱0.')
+                amounts.append(cents)
+        except UserError as error:
+            raise UserError(f'Row {index + 1}: {error}') from None
+        row = (Decimal(upto) if upto else None, flat, *amounts)
+        (closed if upto else open_rows).append(row)
+    if len(open_rows) != 1:
+        raise UserError('Leave "Up to" empty on exactly one bracket, the last one: it covers everything above the others.'
+                        if open_rows else 'The last bracket needs an empty "Up to": it covers everything above the others.')
+    rows = sorted(closed) + open_rows
+    tops = [row[0] for row in closed]
+    if len(set(tops)) != len(tops):
+        raise UserError('Two brackets end at the same "Up to". Each bracket needs its own.')
+    if rows[0][0] is not None and rows[0][0] <= 0:
+        raise UserError('"Up to" must be more than 0 m³.')
+    for position, category in enumerate(billing.CATEGORIES):
+        per_m3 = [row[2 + position] for row in rows if not row[1]]
+        if per_m3 != sorted(per_m3):
+            raise UserError(f'The {category} amounts per m³ go down somewhere: each bracket must cost the same or more per m³ than the one before it.')
+    return rows
+
+
+def _rate_jumps(old_config, new_config):
     jumps = []
-    for name, category, kind, index, field_label in RATE_PLAN_FIELDS:
-        old = parse_pesos(old_config[category][kind][index])
-        if old > 0 and not old / RATE_JUMP <= cents[name] <= old * RATE_JUMP:
-            jumps.append(f'{category} {field_label} {format_pesos(old)} to {format_pesos(cents[name])}')
+    for category in billing.CATEGORIES:
+        for use in EXAMPLE_USES:
+            old, new = _water_cents(old_config, category, use), _water_cents(new_config, category, use)
+            if old > 0 and not old / RATE_JUMP <= new <= old * RATE_JUMP:
+                jumps.append(f'{category} {use} m³ {format_pesos(old)} to {format_pesos(new)}')
     return jumps
-
-
-def _peso_text(value):
-    return billing.cents_text(parse_pesos(value))
 
 
 # --- Maynilad bill and system loss ------------------------------------------------------------------------------

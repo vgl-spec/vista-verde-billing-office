@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from . import db, receipts, statements
+from . import billing, db, receipts, statements
 from .cash_drawer import DENOMINATIONS, LOOSE_COINS, denomination_label
 from .money import format_pesos
 
@@ -230,8 +230,9 @@ def _show(key, value):
     if key == 'other_lines':
         return '; '.join(f'{statements.other_line_label(line)} {format_pesos(line["amount_cents"])}' for line in value)
     if key == 'config':
-        return '; '.join(f"{category.title()}: minimum {' / '.join(rates['minimums'])}, then {' / '.join(rates['steps'])}"
-                         for category, rates in value.items())
+        return '; '.join(f"{category.title()}: " + ', '.join(
+            f"{billing.bracket_label(bracket)} {format_pesos(bracket.cents)}{'' if bracket.flat else ' per m³'}"
+            for bracket in billing.plan_brackets(value, category)) for category in value)
     if isinstance(value, dict):
         return '; '.join(f'{LABELS.get(k, str(k))}: {_show(str(k), v)}' for k, v in value.items())
     if isinstance(value, list):

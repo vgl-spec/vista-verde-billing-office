@@ -29,7 +29,6 @@ VERDICTS = {
     'not_in_system': ('Not in the system', 'No reading of this month in the system for this account number.'),
     'same': ('Same', ''),
 }
-TEN_CUBIC_LIMIT = 10  # the board's newer rule: the minimum covers 0 to 10 m³ (Jorell, 2026-12-04)
 OTHER_TYPE = {'residential': 'commercial', 'commercial': 'residential'}
 
 
@@ -156,7 +155,7 @@ def _judge(finding, month_plan, every_plan):
         return 'type', (f'Excel charged it as {other}{written}; the system has it as {category} (type confirmed: {line["type_note"]}).')
     if used == 0 and excel == 0:
         return 'rule', f'0 m³: Excel charged nothing; the system charges the minimum, {_pesos(line["cents"])}.'
-    if month_plan is not None and excel == _ten_cubic_minimum(used, billing.plan_config(month_plan), category):
+    if month_plan is not None and excel == _first_minimum_only(used, billing.plan_config(month_plan), category):
         return 'rule', 'Excel used the minimum for 0 to 10 m³; the month\'s rates in the system have another 6 to 10 m³ minimum.'
     for plan in every_plan:
         if month_plan is not None and plan['id'] == month_plan['id']:
@@ -182,14 +181,11 @@ def _amount(line, plan, category):
         return None
 
 
-def _ten_cubic_minimum(used, config, category):
-    minimums, steps = billing.plan_rates(config, category)
-    total = minimums[0]
-    for index, rate_cents in enumerate(steps):
-        above = used - (TEN_CUBIC_LIMIT + billing.STEP_WIDTH * index)
-        qty = max(Decimal(0), above if index == len(steps) - 1 else min(above, billing.STEP_WIDTH))
-        total += billing.round_half_up(qty * rate_cents)
-    return total
+def _first_minimum_only(used, config, category):
+    """The water of the month's rates without their later flat brackets (6–10 m³): only the first minimum, then per m³."""
+    brackets = billing.plan_brackets(config, category)
+    kept = brackets[:1] + [bracket for bracket in brackets[1:] if not bracket.flat]
+    return sum(line.amount_cents for line in billing.water_lines(Decimal(used), kept))
 
 
 def _excel_trace(row, block):
