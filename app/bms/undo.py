@@ -39,37 +39,6 @@ def undo(c, user, entry, reason):
         raise RuntimeError(f"undo of {entry['action']} wrote no entry")
 
 
-# Balance corrections the office asked to take back and cannot take back itself (Lucille has no administrator account,
-# 2026-12-16): (account no., day the correction was posted, centavos, its reason as typed, why it is taken back).
-# Each is undone once at start-up exactly as "Undo this" in the activity log would, with that entry written there.
-OFFICE_UNDOS = (
-    ('1F-0015', '2026-12-14', 10000, 'for october',
-     'Asked by Lucille, December 16: the dues of September and October were each paid once (SI 102152, SI 103728), '
-     'and this correction charged one of them again.'),
-)
-
-
-def office_undos(c):
-    """Undo the corrections of OFFICE_UNDOS still standing; how many were undone. A correction not found exactly as
-    listed (other amount, words or day, or two alike) is left for a person."""
-    done = 0
-    for account_no, posted_on, cents, typed, why in OFFICE_UNDOS:
-        found = [entry for entry in c.all(
-            "SELECT g.* FROM audit_log g JOIN accounts a ON a.id = g.entity_id "
-            "WHERE g.action = 'account.adjust' AND g.entity = 'account' AND a.account_no = ?", (account_no,))
-            if _is_correction(c, entry, posted_on, cents, typed)]
-        if len(found) == 1 and not undone_by(c, found[0]['id']):
-            undo(c, None, found[0], why)
-            done += 1
-    return done
-
-
-def _is_correction(c, entry, posted_on, cents, typed):
-    after = load_snapshot(entry['after'])
-    return (after.get('amount_cents') == cents and str(after.get('reason', '')).strip().lower() == typed
-            and c.scalar('SELECT posted_on FROM ledger_entries WHERE id = ?', (after.get('ledger_entry'),)) == posted_on)
-
-
 def _require(condition):
     if not condition:
         raise UserError(MOVED_ON)

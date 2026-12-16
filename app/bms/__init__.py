@@ -52,7 +52,6 @@ def bootstrap(env=None):
     _settle_excel_days()
     _void_recorded_twice()
     _add_sealed_member_list()
-    _office_undos()
     return settings
 
 
@@ -173,20 +172,6 @@ def _void_recorded_twice():
         return
     if voided:
         print(f'{voided:,} receipts from Excel voided: the cashier had typed the same receipt with zeros in front.', flush=True)
-
-
-def _office_undos():
-    """Balance corrections the office asked to take back (undo.OFFICE_UNDOS). Its own transaction; it never stops the
-    server from starting."""
-    from . import db, undo
-    try:
-        with db.transaction() as c:
-            done = undo.office_undos(c)
-    except Exception as error:  # noqa: BLE001 - reported on the console and tried again at the next start
-        print(f'Balance corrections the office asked to take back were not taken back: {error}', flush=True)
-        return
-    if done:
-        print(f'{done} balance correction(s) taken back, as the office asked (see the activity log).', flush=True)
 
 
 def _add_sealed_member_list():
