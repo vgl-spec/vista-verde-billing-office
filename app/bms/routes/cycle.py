@@ -1041,8 +1041,10 @@ def system_loss_line(usage, bulk):
             'amount_cents': round_half_up(usage * bulk.charged_loss_rate * 100)}
 
 
-def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None, average=None):
-    """All money columns + detail for a draft. The server's numbers are the only numbers.
+def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None, average=None,
+                dues_credit_cents=0):
+    """All money columns + detail for a draft. The server's numbers are the only numbers. `prior_cents` is the ledger
+    balance; of the dues paid ahead in it (`dues_credit_cents`) only this bill's dues come off (ledger.dues_not_on_statement).
 
     `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it."""
     calc = billing.calculate(reading['previous'], reading['present'], billing.plan_config(plan), account['category'])
@@ -1062,7 +1064,8 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
         detail['average'] = {'m3': average['m3'], 'basis': average['basis']}
     return {
         'reading_id': reading['id'], 'rate_plan_id': plan['id'], 'water_cents': calc.water_cents, 'dues_cents': dues,
-        'other_cents': other, 'total_cents': calc.water_cents + dues + other, 'prior_balance_cents': prior_cents,
+        'other_cents': other, 'total_cents': calc.water_cents + dues + other,
+        'prior_balance_cents': prior_cents + ledger.dues_not_on_statement(dues_credit_cents, dues),
         'detail': json.dumps(detail, sort_keys=True),
     }
 
@@ -1090,7 +1093,8 @@ def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=N
         account, reading, plan, settings,
         dues_months=detail['dues_months'] if dues_months is None else dues_months,
         other_lines=detail['other_lines'] if other_lines is None else other_lines,
-        prior_cents=ledger.balance(c, bill['account_id']), meter_no=detail.get('meter_no', ''),
+        prior_cents=ledger.balance(c, bill['account_id']), dues_credit_cents=ledger.dues_credit(c, bill['account_id']),
+        meter_no=detail.get('meter_no', ''),
         bulk=billing.period_bulk_rates(c, bill['period']), average=average or carried_average(detail, reading))
     # bill_values rebuilds detail from scratch; the office's per-statement note choices must survive it.
     kept = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}
@@ -1142,9 +1146,10 @@ def make_drafts(req, c):
     bulk = billing.period_bulk_rates(c, period)
     # Monthly dues are a separate billing with their own BIR invoice unless the office turns them back on.
     dues_months = 1 if settings['dues_on_water_bill'] else 0
-    balances = {row['account_id']: row['total'] for row in c.all(
-        'SELECT account_id, SUM(amount_cents) AS total FROM ledger_entries '
-        'WHERE account_id IN (SELECT account_id FROM readings WHERE period = ?) GROUP BY account_id', (period,))}
+    ledgers = statements.entries_by_account(c, 'SELECT account_id FROM readings WHERE period = ?', (period,))
+    balances = {account_id: sum(e['amount_cents'] for e in entries) for account_id, entries in ledgers.items()}
+    dues_credits = {account_id: ledger.fifo_open_charges(entries).credit_by_purpose.get('dues', 0)
+                    for account_id, entries in ledgers.items()}
     meters = load_reading_context(c, [r['account_id'] for r in readings], period)['meters']
     due_on = statements.day_in(period, settings['due_day']).isoformat()
     now = db.now()
@@ -1153,7 +1158,8 @@ def make_drafts(req, c):
         meter = meters.get(reading['account_id'])
         values = bill_values({'category': reading['category']}, reading, plan, settings,
                              dues_months=0 if reading['account_id'] in paid_ahead else dues_months, other_lines=[],
-                             prior_cents=balances.get(reading['account_id'], 0), meter_no=meter['meter_no'] if meter else '',
+                             prior_cents=balances.get(reading['account_id'], 0), dues_credit_cents=dues_credits.get(reading['account_id'], 0),
+                             meter_no=meter['meter_no'] if meter else '',
                              bulk=bulk)
         bill_id = db.new_id()
         # statement_no is NOT NULL UNIQUE; the real number is given only when the bill is issued.
@@ -1397,9 +1403,14 @@ def issue_bills(req, c):
     return Redirect(back, ('success', message))
 
 
+def statement_prior(c, bill):
+    """The previous balance of this bill's statement if it were issued now."""
+    return ledger.balance(c, bill['account_id']) + ledger.dues_not_on_statement(ledger.dues_credit(c, bill['account_id']), bill['dues_cents'])
+
+
 def issue_one(c, user, bill, today, settings):
     """draft -> issued; posts the charges only for the single winner of the transition."""
-    prior = ledger.balance(c, bill['account_id'])
+    prior = statement_prior(c, bill)
     statement_no = billing.next_statement_no(c, bill['period'])
     # A statement issued late must still give the homeowner the usual days to pay, never arrive overdue.
     grace = timedelta(days=max(1, int(settings['due_day']) - int(settings['issue_day'])))
@@ -1430,7 +1441,7 @@ def issue_one(c, user, bill, today, settings):
 def bill_page(req):
     with db.connect() as c:
         bill = load_bill(c, req.params['id'])
-        live_prior = ledger.balance(c, bill['account_id']) if bill['status'] == 'draft' else bill['prior_balance_cents']
+        live_prior = statement_prior(c, bill) if bill['status'] == 'draft' else bill['prior_balance_cents']
         settings = statements.office_settings(c)
         # Cancelling an issued bill is the administrator's, so only an administrator may average an issued one.
         can_average = bill['status'] == 'draft' or (bill['status'] == 'issued' and req.user['role'] == 'admin')
@@ -1707,6 +1718,7 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None, average=None
         raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
     values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
                          other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
+                         dues_credit_cents=ledger.dues_credit(c, old['account_id']),
                          meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']),
                          average=average or carried_average(detail, reading))
     notes = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}

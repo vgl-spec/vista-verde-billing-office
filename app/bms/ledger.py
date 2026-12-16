@@ -155,6 +155,19 @@ def aging(c, account_id):
     return fifo_open_charges(entries)
 
 
+def dues_credit(c, account_id):
+    """Dues paid ahead and not yet used by any dues charge."""
+    return aging(c, account_id).credit_by_purpose.get('dues', 0)
+
+
+def dues_not_on_statement(dues_credit_cents, dues_on_bill_cents):
+    """The part of the dues paid ahead that a statement charging `dues_on_bill_cents` of dues must not take off its
+    total. Dues money pays dues only (fifo_open_charges), so the rest waits for the later months' statements; taking it
+    off the water left the statement below what the cashier asks (Lucille, 2026-12-16: dues paid for November and
+    December took ₱200 off a bill of ₱600 water and November's ₱100 dues)."""
+    return max(0, dues_credit_cents - dues_on_bill_cents)
+
+
 def charge_purpose(entry):
     """Which part of the cashier pays this charge: dues, a miscellaneous charge, or the water bill.
 

@@ -233,8 +233,9 @@ def _statement_model(bill, entries, issued_bills, payments):
     # Always in the same order on paper: water bill, system loss, penalty, the rest as posted, then dues.
     prior_items = sorted(merged.items(), key=lambda item: (is_dues_line(item[0]), next(
         (rank for rank, word in enumerate(PRIOR_ORDER) if word in item[0].lower()), len(PRIOR_ORDER))))
-    if aging.credit_cents:
-        prior_items.append(('Advance payment (credit)', -aging.credit_cents))
+    dues_ahead = ledger.dues_not_on_statement(aging.credit_by_purpose.get('dues', 0), bill['dues_cents'])
+    if aging.credit_cents - dues_ahead:
+        prior_items.append(('Advance payment (credit)', dues_ahead - aging.credit_cents))
     prior_cents = sum(amount for _, amount in prior_items)
     last_issued = max((b['issued_on'] for b in issued_bills if b['period'] < bill['period'] and b['issued_on']), default='')
     received = [p for p in payments if p['paid_on'] > last_issued and (cutoff is None or p['created_at'] < cutoff)]
@@ -245,6 +246,7 @@ def _statement_model(bill, entries, issued_bills, payments):
         'prior_items': prior_items,
         'prior_cents': prior_cents,
         'payments': received,
+        'dues_ahead_cents': dues_ahead,
         'amount_due_cents': prior_cents + bill['total_cents'],
     }
 
@@ -309,6 +311,7 @@ def _statement_copy(model, settings, copy_label):
     issued_on = long_date(bill['issued_on']) if bill['issued_on'] else '—'
     notes = statement_notes(detail, settings)
     shown_notes = [(title, text) for title, text, shown in (
+        ('Monthly dues paid ahead.', dues_ahead_note(model['dues_ahead_cents']), bool(model['dues_ahead_cents'])),
         ('Note.', notes['note'], bool(notes['note'])),
         ('System loss.', subsidy_note(loss, period), bool(loss and loss['subsidy_percent'])),
         ('Penalty.', penalty_note(settings), notes['penalty']),
@@ -401,6 +404,11 @@ def average_note(average):
     return f"Average use, meter not read: {average['m3']} m³. {average['basis']}"
 
 
+def dues_ahead_note(cents):
+    """Dues paid for later months are kept for those months' statements, so they are not taken off this total."""
+    return f'{ui.money(cents)} is kept for the dues of the next months and is not taken off this statement.'
+
+
 def other_line_label(line):
     return f"{line['label']} – {line['memo']}" if line.get('memo') else line['label']
 
@@ -443,6 +451,7 @@ def render_docx(model, settings):
         'total_amount_due': ui.money(model['amount_due_cents']),
         'payment_instructions': settings['payment_instructions'],
         'billing_notes': '\n'.join(text for text, shown in (
+            (f"Monthly dues paid ahead: {dues_ahead_note(model['dues_ahead_cents'])}", bool(model['dues_ahead_cents'])),
             (notes['note'], True), (penalty_note(settings), notes['penalty']),
             (settings['disconnection_note'], notes['disconnection'])) if shown and text),
     }
