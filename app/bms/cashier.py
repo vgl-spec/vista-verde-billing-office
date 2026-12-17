@@ -63,6 +63,9 @@ MAX_NOTE = 300
 BALANCES_FROM = '2026-11-21'
 SETTLED_IN_EXCEL = 'Bill already settled in Excel, not brought into the system'
 DUES_SETTLED_IN_EXCEL = 'Dues already settled in Excel, not brought into the system'
+# Ends the words of a settled charge that a person decided on; the start-up repair leaves such a receipt alone.
+OFF_STATEMENT = 'already off the Excel statement'
+PAID_NOVEMBER = 'paid the November statement'   # ends the memo of early_receipts' reversal; the start-up repair leaves such a receipt alone
 
 
 @dataclass(frozen=True)
@@ -659,7 +662,7 @@ def settle_off_statement(c, user, payment, reason):
         raise UserError('Another receipt also paid the statement lines this receipt paid, so they cannot be freed here.')
     # Older than every line on the account, so the freed money pays it before anything the statement asks for.
     period = statements.add_months(min(ledger.charge_period(e) for e in charges.values()), -1)
-    words = f'paid with {payment["receipt_type"]} {payment["receipt_no"]}, already off the Excel statement'
+    words = f'paid with {payment["receipt_type"]} {payment["receipt_no"]}, {OFF_STATEMENT}'
     for charge_id in sorted(tied):
         charge = charges[charge_id]
         ledger.reverse(c, charge_id, f'Owed again: {words}', user)

@@ -265,6 +265,11 @@
     });
   }
 
+  // A meter replaced this month: the old meter's last m³ are billed with what the new one ran, so they are added here too.
+  function oldMeterUse(input) {
+    return parseFloat(input.dataset.oldUse || '0');
+  }
+
   // Readings grid: show consumption as the person types. The server recalculates on save.
   function setupLiveConsumption() {
     const pattern = /^\d{1,9}(\.\d{1,2})?$/;
@@ -287,7 +292,7 @@
         output.textContent = 'Lower than before';
         output.classList.add('is-bad');
       } else {
-        output.textContent = String(used);
+        output.textContent = String(Math.round((used + oldMeterUse(input)) * 100) / 100);
       }
     });
   }
@@ -784,9 +789,10 @@
         else if (!READING.test(previous)) problem = 'Previous reading missing';
         else {
           const value = (Math.round(parseFloat(present) * 100) - Math.round(parseFloat(previous) * 100)) / 100;
+          const total = Math.round((value + oldMeterUse(input)) * 100) / 100;
           if (value < 0) problem = 'Lower than before';
-          else if (value === 0) problem = 'Zero use';
-          used = String(value);
+          else if (total === 0) problem = 'Zero use';
+          used = String(total);
         }
         const name = row ? (row.querySelector('.grid-name') || {}).textContent || '' : '';
         const account = row ? cellText(row.cells[0]) : '';

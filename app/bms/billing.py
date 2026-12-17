@@ -101,6 +101,14 @@ def old_meters(reading):
     return json.loads(reading['old_meters']) if reading['old_meters'] else []
 
 
+def old_meters_words(reading):
+    """'Old meter 3419 to 3441' for a screen that lists the reading, '' when no meter came off: the previous and present
+    beside it are the new meter's only, so without these words the old meter's water looks lost (Gemma, 2026-12-17)."""
+    meters = old_meters(reading)
+    ranges = ', then '.join(f"{m['previous']} to {m['present']}" for m in meters)
+    return f"Old {'meter' if len(meters) == 1 else 'meters'} {ranges}" if meters else ''
+
+
 def old_meter_columns(meters):
     """readings.old_meter_used / old_meters for this list of meters taken off (see `old_meters`)."""
     if not meters:

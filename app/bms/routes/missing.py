@@ -215,7 +215,8 @@ def _is_read(row):
 
 
 def _used(row):
-    return Decimal(row['present']) - Decimal(row['previous'])
+    """The month's m³; a month just typed here has no old meter columns yet."""
+    return billing.reading_usage({'old_meter_used': '', **row})
 
 
 def _breaks(rows, months):
@@ -383,7 +384,8 @@ def _write(c, user, account, month, values, rows, meters, *, reason=''):
     """Save one month's reading and log it. `rows` (month -> reading) is brought up to date."""
     row = rows.get(month)
     history = [_used(r) for m, r in rows.items() if statements.add_months(month, -3) <= m < month and _is_read(r) and is_real(r)]
-    flag = 'meter replaced' if row and row['flag'] == 'meter replaced' else cycle.reading_flag(_used(values), history)
+    used = _used({**(row or {}), **values})
+    flag = 'meter replaced' if row and row['flag'] == 'meter replaced' else cycle.reading_flag(used, history)
     values = {**values, 'flag': flag}
     stamp = {'entered_by': user['id'], 'entered_at': db.now()}
     day = values['read_on'] or statements.day_in(month, 11).isoformat()
@@ -400,7 +402,7 @@ def _write(c, user, account, month, values, rows, meters, *, reason=''):
         audit.log(c, user, 'reading.save', 'reading', reading_id, None, values, reason=reason)
     rows[month] = {**(row or {}), **values, 'id': reading_id}
     if month == billing.current_period(c):
-        cycle._sync_flag_alert(c, account, month, flag, _used(values))
+        cycle._sync_flag_alert(c, account, month, flag, used)
 
 
 # --- from a workbook --------------------------------------------------------------------------------------------------

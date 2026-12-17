@@ -519,7 +519,7 @@ def account_detail(req):
             'LEFT JOIN payments p ON p.id = l.payment_id WHERE l.account_id = ? ORDER BY l.posted_on, l.created_at, l.id', (account_id,))
         meters = c.all('SELECT meter_no, installed_on, removed_on, start_reading FROM meters WHERE account_id = ? ORDER BY meter_no', (account_id,))
         readings = c.all(
-            'SELECT period, previous, present, old_meter_used, flag FROM readings '
+            'SELECT period, previous, present, old_meter_used, old_meters, flag FROM readings '
             'WHERE account_id = ? ORDER BY period DESC LIMIT ?',
             (account_id, READING_ROWS_SHOWN))
         newest_month = statements.add_months(billing.current_period(c), -1)
@@ -578,7 +578,7 @@ def _reading_rows(readings, newest_month):
     rows, month = [], max([newest_month, *by_month])
     while by_month and month >= min(by_month) and len(rows) < READING_ROWS_SHOWN:
         r = by_month.get(month)
-        rows.append([_month_label(month), r['previous'], r['present'], _used(r), r['flag'] or '—'] if r
+        rows.append([_month_label(month), r['previous'], r['present'], _used(r), _flag_words(r)] if r
                     else [_month_label(month), '', '', '', ui.pill('No reading', 'warn')])
         month = statements.add_months(month, -1)
     return rows
@@ -854,6 +854,11 @@ def _describe(entry):
     if entry['kind'] == 'payment' and memo[:3] == 'SI ' and entry['receipt_type'] == 'AR':
         memo = f'AR {memo[3:]}'
     return f'{text} — {memo}' if memo else text
+
+
+def _flag_words(reading):
+    """The month's flag; a replaced meter also names the old meter's readings, which the row's two figures leave out."""
+    return '. '.join(words for words in (reading['flag'], billing.old_meters_words(reading)) if words) or '—'
 
 
 def _used(reading):

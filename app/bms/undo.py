@@ -10,9 +10,9 @@ what to do instead. tests/test_activity.py checks every logged action is in exac
 """
 import json
 
-from . import UserError, alerts, audit, auth, billing, db, ledger, spoiled, statements
+from . import UserError, alerts, audit, auth, billing, db, ledger, september_dues, spoiled, statements
 from .activity import load_snapshot
-from .routes import accounts, admin, archive, cycle, drawer, payments
+from .routes import accounts, admin, archive, cycle, drawer, november_receipts, payments
 
 MOVED_ON = 'This record was changed again after that entry. Undo the newer entry first, or correct the record itself.'
 
@@ -53,6 +53,15 @@ def _void_payment(c, user, entry, before, after, reason):
 
 def _restore_payment(c, user, entry, before, after, reason):
     payments.restore_voided(c, user, entry['entity_id'], reason, reverts_id=entry['id'])
+
+
+def _put_back_on_october(c, user, entry, before, after, reason):
+    payment = payments.load_payment(c, entry['entity_id'])
+    _require(payment['status'] == 'posted')
+    september_dues.take_back(c, user, payment, after, reason)
+    november_receipts.refresh_drafts(c, payment['account_id'], dues_paid=after.get('month_moved', ''))
+    audit.log(c, user, 'payment.september_dues_undo', 'payment', payment['id'], None, {'october_cents': after['october_cents']},
+              reason=reason, reverts_id=entry['id'])
 
 
 def _unspoil(c, user, entry, before, after, reason):
@@ -363,6 +372,7 @@ UNDO = {
     'bill.make_drafts': _discard_drafts, 'bill.charges': _restore_draft_values('other_lines'),
     'bill.dues_months': _restore_draft_values('months'), 'bill.notes': _restore_notes, 'penalty.post': _undo_penalties,
     'period.change': _restore_period,
+    'payment.september_dues': _put_back_on_october,
     'reading.save': _clear_reading, 'reading.edit': _restore_reading, 'reading.clear': _put_reading_back, 'meter.replace': _restore_meter,
     'account.create': _close_account, 'account.import_create': _close_account, 'account.update': _restore_account,
     'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment, 'account.archive': _bring_back,
@@ -382,6 +392,8 @@ NOT_UNDOABLE = {
     'payment.number': 'Done by an update: only the paper name in front of the number was dropped. Nothing else changed.',
     'payment.paper': 'Done by an update: the receipt was written on that paper. If it was not, void the payment and record it again.',
     'payment.dues_months': 'Change the months again on the receipt’s page (Payments > the receipt).',
+    'payment.september_dues_undo': 'Void the November receipt and record it again: it is then taken as settled in Excel.',
+    'payment.early_receipt': 'Void the receipt and record it again: what it paid is then worked out again.',
     'payment.off_statement': 'Void the payment and record it again: the statement lines it paid stay owed.',
     'receipt.unspoil': 'Record the receipt as spoiled again (Payments > Spoiled receipts).',
     'payment.free_number': 'The payment stays voided. If it was real, take back its void; it comes back under a marked number.',

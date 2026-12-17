@@ -81,6 +81,9 @@ ACTIONS = {
     'cashbook.bring_back': ('Workbook receipt brought back', 'payments'),
     'payment.excel_days': ('Receipt of the Excel days put right', 'payments'),
     'payment.off_statement': ('Receipt put on bills already off the Excel statement', 'payments'),
+    'payment.early_receipt': ('November receipt put on what it paid', 'payments'),
+    'payment.september_dues_undo': ('September dues receipt put back on October', 'payments'),
+    'payment.september_dues': ('September dues receipt taken off October', 'payments'),
     'payment.paper': ('Receipt moved to the right kind of paper', 'payments'),
     'payment.number': ('Receipt number written without AR, OR or SI in front', 'payments'),
     'cashbook.load': ('Payments recorded from the cashier workbook', 'payments'),
@@ -149,13 +152,14 @@ LABELS = {
     'penalty_day': 'First day of penalty', 'show_penalty_note': 'Print the penalty note',
     'show_disconnection_note': 'Print the disconnection notice', 'dues_on_water_bill': 'Monthly dues on the water bill',
     'maynilad_rate_per_m3': 'Maynilad rate per m³', 'disconnect_after_months': 'Months unpaid before disconnection',
+    'october_cents': 'October dues', 'later_receipt': 'Receipt that pays October', 'month_moved': 'Dues month it was on (statement)',
     'balance_cents': 'Balance taken out', 'readings': 'Readings taken out', 'created': 'Homeowners added', 'updated': 'Homeowners updated', 'homeowners': 'Homeowners', 'statements': 'Statements',
 }
 _LABEL_ORDER = {key: index for index, key in enumerate(LABELS)}
 # Keys that only undo needs (record ids and moments): never shown as a change. `reason` has its own line.
 HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'closing_id', 'old_meter_id', 'new_meter_id', 'reading_id', 'reading_row',
                     'restored_from', 'started_at', 'finished_at', 'made_at', 'entered_by', 'entered_at', 'policy_confirmed_by', 'reason',
-                    'local_id', 'bill_ids'})
+                    'local_id', 'bill_ids', 'settled_entry', 'later_payment'})
 STORED_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 STORED_MONTH = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 STORED_MOMENT = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?')

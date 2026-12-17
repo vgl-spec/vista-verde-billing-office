@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, db, early_receipts, editing, ledger, september_dues, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..importer.batches import PREVIOUS_ONLY_FLAG
 from ..money import format_reading, parse_reading, round_half_up
@@ -179,7 +179,7 @@ def _grid_order(period):
         'previous': ('COALESCE(CAST(r.previous AS NUMERIC), (SELECT CAST(p.present AS NUMERIC) FROM readings p '
                      "WHERE p.account_id = a.id AND p.period < ? AND p.flag <> 'taken back' ORDER BY p.period DESC LIMIT 1))", (period,)),
         'present': 'CAST(r.present AS NUMERIC)',
-        'used': 'CAST(r.present AS NUMERIC) - CAST(r.previous AS NUMERIC)',
+        'used': billing.usage_sql('r'),
         'status': "CASE WHEN r.id IS NULL THEN 0 WHEN r.flag <> '' THEN 1 ELSE 2 END",
     }
 
@@ -391,7 +391,7 @@ def _notice_slip(account, ctx, settings, reading_day):
     read_on = reading_day
     if current:
         present = current['present']
-        used = format_reading(Decimal(current['present']) - Decimal(current['previous']))
+        used = format_reading(billing.reading_usage(current))
         read_on = statements.long_date(current['read_on']) if current['read_on'] else reading_day
 
     def kind(category, words):
@@ -403,6 +403,12 @@ def _notice_slip(account, ctx, settings, reading_day):
         return (f'<div class="mrn-row"><span class="mrn-label">{label}</span><span class="mrn-colon">:</span>'
                 f'<span class="mrn-value">{e(value)}</span>{unit_html}</div>')
 
+    old_meter = ''
+    if current and billing.old_meters(current):
+        # The homeowner's copy must add up: the two readings below are the new meter's, the consumption is both.
+        taken_off = ', '.join(f"{m['previous']} to {m['present']}" for m in billing.old_meters(current))
+        old_meter = line('Old meter', f"{taken_off} = {format_reading(billing.old_meter_usage(current))} cu.m.")
+
     return f"""<section class="mrn-slip">
 <header class="mrn-head"><img class="mrn-logo" src="/assets/vistaverde-logo.png" alt="" width="48" height="48">
 <div><p class="mrn-org">{e(settings['association_name'])}</p><p class="mrn-dept">Water Management</p>
@@ -410,7 +416,7 @@ def _notice_slip(account, ctx, settings, reading_day):
 <p class="mrn-title">Notice of meter reading</p>
 <p class="mrn-kinds">{kind('residential', 'Residential')}{kind('commercial', 'Commercial')}</p>
 <div class="mrn-who">{line('Name', account['name'])}{line('Address', account['address'])}{line('Account no.', account['account_no'])}
-{line('Meter no.', _meter_no(ctx, account_id))}{line('Date read', read_on)}</div>
+{line('Meter no.', _meter_no(ctx, account_id))}{line('Date read', read_on)}{old_meter}</div>
 <div class="mrn-figures">{line('Present reading', present, 'cu.m.')}{line('Previous reading', previous or '', 'cu.m.')}{line('Consumption', used, 'cu.m.')}</div>
 <p class="mrn-sign"><span class="mrn-sign-line"></span>Meter reader</p>
 </section>"""
@@ -504,17 +510,19 @@ def _grid_row(account, ctx, back, period):
             # Its last reading is older than last month: this reading would charge every month since then.
             previous_cell = ui.raw(f'{e(previous)}<span class="grid-sub">of {e(statements.short_month(last["period"]))}<br>'
                                    f'<a href="/accounts/{e(account_id)}/readings">Fill in</a></span>')
+        elif current:
+            previous_cell = _with_old_meter(previous, current)
+    old_used = billing.old_meter_usage(current) if current else Decimal(0)
+    old_attr = f' data-old-use="{e(format_reading(old_used))}"' if old_used else ''
     # The saved reading's version and value travel with the row: saving over a reading someone else changed
     # meanwhile becomes a choice (save_readings), never a silent overwrite.
     present_cell = ui.raw(
         f'<input class="grid-input" name="present_{e(account_id)}" value="{present_value}" inputmode="decimal" autocomplete="off" '
-        f'data-grid="present" data-prev="{e(previous or "")}" aria-label="Present reading {name_attr}"{lock_attr}>'
+        f'data-grid="present" data-prev="{e(previous or "")}"{old_attr} aria-label="Present reading {name_attr}"{lock_attr}>'
         f'<input type="hidden" name="v_{e(account_id)}" value="{current["version"] if current else 0}">'
         f'<input type="hidden" name="base_present_{e(account_id)}" value="{present_value}">')
-    used = ''
-    if current:
-        used = format_reading(Decimal(current['present']) - Decimal(current['previous']))
-    used_cell = ui.raw(f'<output class="grid-use" data-use>{e(used)}</output>')
+    used = format_reading(billing.reading_usage(current)) if current else ''
+    used_cell = ui.raw(f'<output class="grid-use" data-use>{e(used)}</output>{_old_meter_share(old_used)}')
     if locked:
         status = ui.pill('Bill issued', 'neutral')
     elif current and current['flag']:
@@ -531,6 +539,17 @@ def _grid_row(account, ctx, back, period):
     account_cell = ui.copyable(account['account_no']) + (
         ui.raw('<span class="grid-sub">Meter ') + ui.copyable(meter_no) + ui.raw('</span>') if meter_no else '')
     return [account_cell, name_cell, previous_cell, present_cell, used_cell, status, _grid_actions(account_id, current, bill, back)]
+
+
+def _with_old_meter(previous, reading):
+    """The previous reading, with the meter(s) taken off that month under it."""
+    words = billing.old_meters_words(reading)
+    return ui.raw(f'{ui.esc(previous)}<span class="grid-sub grid-old">{ui.esc(words)}</span>') if words else previous
+
+
+def _old_meter_share(old_used):
+    """Under a month's total m³: how much of it the old meter ran."""
+    return ui.raw(f'<span class="grid-sub grid-old">{ui.esc(format_reading(old_used))} from the old meter</span>') if old_used else ''
 
 
 def _grid_actions(account_id, current, bill, back):
@@ -551,7 +570,7 @@ def _review_panel(c, period, clause, params):
     """A scrollable window with every reading saved this month for the current phase and search (all pages),
     so the office can read them through once for typing mistakes. Each row links to its edit page."""
     rows = c.all(
-        'SELECT a.id AS account_id, a.account_no, a.name, r.previous, r.present, r.flag, r.read_on, '
+        'SELECT a.id AS account_id, a.account_no, a.name, r.previous, r.present, r.old_meter_used, r.old_meters, r.flag, r.read_on, '
         "u.display_name AS entered_by, b.id AS bill_id, b.status AS bill_status "
         'FROM readings r JOIN accounts a ON a.id = r.account_id LEFT JOIN users u ON u.id = r.entered_by '
         "LEFT JOIN bills b ON b.account_id = a.id AND b.period = r.period AND b.status <> 'cancelled' "
@@ -563,7 +582,7 @@ def _review_panel(c, period, clause, params):
     table_rows, total, flagged = [], Decimal(0), 0
     back = '/cycle/readings'
     for r in rows:
-        used = Decimal(r['present']) - Decimal(r['previous'])
+        used = billing.reading_usage(r)
         total += used
         flagged += 1 if r['flag'] else 0
         if r['bill_status'] == 'issued':
@@ -573,7 +592,8 @@ def _review_panel(c, period, clause, params):
             action = ui.raw(f'<a class="btn btn-secondary btn-small" href="/cycle/readings/edit?{e(query)}">Edit</a>')
         table_rows.append([
             ui.copyable(r['account_no']), ui.copyable(r['name'], ui.raw(f'<a href="/accounts/{e(r["account_id"])}">{e(r["name"])}</a>')),
-            r['previous'], r['present'], format_reading(used),
+            _with_old_meter(r['previous'], r), r['present'],
+            ui.raw(ui.esc(format_reading(used)) + _old_meter_share(billing.old_meter_usage(r))),
             ui.pill(r['flag'].capitalize(), 'warn') if r['flag'] else '—', statements.long_date(r['read_on']) or '—', r['entered_by'] or '—', action])
     summary = (f'{len(rows):,} saved · {flagged:,} to double-check · {format_reading(total)} m³ in all'
                + (f' · showing the first {MAX_REVIEW_ROWS:,}; narrow the phase or search to see the rest' if cut else ''))
@@ -826,16 +846,12 @@ def edit_reading_page(req):
             raise NotFound('No reading is saved for this homeowner this month yet. Type it in the readings grid.')
         typed_by = c.scalar('SELECT display_name FROM users WHERE id = ?', (current['entered_by'],)) if current['entered_by'] else None
     bill = ctx['bills'].get(account['id'])
-    used = Decimal(current['present']) - Decimal(current['previous'])
-    old_meter = [(f"Meter taken off, {m['meter_no'] or 'no number'}",
-                  f"{m['previous']} to {m['present']} ({format_reading(Decimal(m['present']) - Decimal(m['previous']))} m³, billed with this month)")
-                 for m in billing.old_meters(current)]
     facts = ui.facts([
         ('Homeowner', ui.raw(f'<a href="/accounts/{ui.esc(account["id"])}">{ui.esc(account["name"])}</a>')),
         ('Account no.', ui.copyable(account['account_no'])), ('Meter no.', _meter_no(ctx, account['id']) or '—'),
-        *old_meter,
+        *_meters_taken_off(current),
         ('Previous reading', current['previous']), ('Saved present reading', current['present']),
-        ('Used', f'{format_reading(used)} m³'), ('Flag', current['flag'].capitalize() or '—'),
+        ('Used', _usage_words(current)), ('Flag', current['flag'].capitalize() or '—'),
         ('Typed by', f"{typed_by or '—'} · {db.office_minute(current['entered_at'])}"),
     ])
     crumbs = [CYCLE_CRUMB, ('Enter readings', back), f"Edit reading · {account['name']}"]
@@ -870,6 +886,22 @@ def edit_reading_page(req):
                    secondary=ui.button_link(back, 'Cancel', kind='secondary'))
     note = ui.notice('A draft bill for this month is recalculated from the corrected reading.', 'info') if bill else ''
     return req.page('Edit reading', ui.join([heading, note, form]), active='cycle', live=False)
+
+
+def _meters_taken_off(reading):
+    """Facts: each meter taken off in the reading's month, with its last m³."""
+    return [(f"Meter taken off, {m['meter_no'] or 'no number'}",
+             f"{m['previous']} to {m['present']} ({format_reading(Decimal(m['present']) - Decimal(m['previous']))} m³, billed with this month)")
+            for m in billing.old_meters(reading)]
+
+
+def _usage_words(reading):
+    """'25 m³', or '22 m³ old meter + 25 m³ new meter = 47 m³' for a month a meter was replaced in."""
+    total, old_used = billing.reading_usage(reading), billing.old_meter_usage(reading)
+    if not old_used:
+        return f'{format_reading(total)} m³'
+    return (f'{format_reading(old_used)} m³ old meter + {format_reading(total - old_used)} m³ new meter '
+            f'= {format_reading(total)} m³')
 
 
 READING_LABELS = {'present': 'Present reading', 'read_on': 'Date read'}
@@ -947,10 +979,17 @@ def meter_page(req):
         period = billing.current_period(c)
         ctx = load_reading_context(c, [account['id']], period)
     old_final = _old_meter_field(ctx, account['id'])
+    second = _is_second_this_month(ctx, account['id'])
+    current = ctx['current'].get(account['id'])
     fields = ui.join([
         ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'),
-        ui.facts([('Homeowner', f"{account['name']} ({account['account_no']})"), ('Old meter', _meter_no(ctx, account['id']) or '—'),
-                  ('Old meter’s last reading', previous_reading(ctx, account['id']) or '—')]),
+        ui.notice(f"{statements.month_label(period)} already has a replaced meter. It is saved and will be billed: "
+                  f'{_usage_words(current)}. Use this form again only if the new meter’s details are wrong or it was replaced too.',
+                  'info') if second else '',
+        ui.facts([('Homeowner', f"{account['name']} ({account['account_no']})"),
+                  *(_meters_taken_off(current) if second else ()),
+                  ('Meter on the house now' if second else 'Old meter', _meter_no(ctx, account['id']) or '—'),
+                  ('Its starting reading' if second else 'Old meter’s last reading', previous_reading(ctx, account['id']) or '—')]),
         old_final,
         ui.field('New meter number', 'meter_no'),
         ui.field('New meter’s starting reading', 'start_reading', value='0', attrs='inputmode="decimal"',
@@ -1006,7 +1045,11 @@ def replace_meter(req, c):
               {'meter_no': old['meter_no'] if old else '', 'old_meter_id': old['id'] if old else None, 'reading_row': reading_before},
               {'meter_no': meter_no, 'start_reading': start, 'installed_on': installed_on, 'present': present,
                'new_meter_id': meter_id, 'reading_id': reading_id, **old_meter})
-    return Redirect('/cycle/readings', ('success', f"New meter {meter_no} saved for {account['name']}."))
+    month = ''
+    if reading_id:
+        saved = c.one('SELECT previous, present, old_meter_used FROM readings WHERE id = ?', (reading_id,))
+        month = f' To be billed for {statements.month_label(period)}: {_usage_words(saved)}.'
+    return Redirect('/cycle/readings', ('success', f"New meter {meter_no} saved for {account['name']}.{month}"))
 
 
 def _is_second_this_month(ctx, account_id):
@@ -1272,6 +1315,7 @@ def bills_page(req):
         scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
         unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
+        misused = len({row.account_id for find in (september_dues.find, early_receipts.find) for row in find(c)}) if req.user['role'] == 'admin' else 0
         maynilad = billing.get_bulk_water(c, period)
         progress = None if account else phase_progress(c, period)
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
@@ -1300,6 +1344,10 @@ def bills_page(req):
                                '(Name to follow). The homeowner who paid is still shown owing that money on the statement. '
                                'Choose the homeowners before issuing.', 'warn',
                                action=ui.button_link('/payments/to-settle', 'Choose the homeowners', kind='secondary')))
+    if misused:
+        parts.append(ui.notice(f'{misused:,} homeowner{" has a receipt" if misused == 1 else "s have receipts"} of November 1 to 20 that the system used for '
+                               'the wrong month or balance. The next statement would be wrong. Check them before issuing.', 'warn',
+                               action=ui.button_link('/accounts/november-receipts', 'Check them', kind='secondary')))
     if summary['drafts'] and billing.bulk_missing(maynilad):
         parts.append(_no_system_loss_notice(maynilad, period, req.user))
     if progress and len(progress) > 1:

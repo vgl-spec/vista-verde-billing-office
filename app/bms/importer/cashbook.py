@@ -521,6 +521,9 @@ def _excel_days_change(c, payment, rate):
     made = [e for e in standing if e['payment_id'] == payment['id'] and e['amount_cents'] > 0]
     made_ids = {e['id'] for e in made}
     ever_made = {e['id'] for e in entries if e['payment_id'] == payment['id'] and e['kind'] != 'reversal' and e['amount_cents'] > 0}
+    if any(e['memo'].endswith(cashier.OFF_STATEMENT) for e in made if e['kind'] == 'opening') \
+            or any((e['memo'] or '').endswith(cashier.PAID_NOVEMBER) for e in entries if e['reverses_id'] in ever_made):
+        return None   # an administrator already said what it paid; its own charge would look wrong to the sums below
     # What the receipt paid on charges it did not make (old balances), and what is left for the rest.
     on_others = -sum(e['amount_cents'] for e in standing if e['payment_id'] == payment['id'] and e['kind'] == 'payment'
                      and e['pays_id'] and e['pays_id'] not in ever_made)

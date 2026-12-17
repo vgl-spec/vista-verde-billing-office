@@ -1133,6 +1133,8 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 @media screen and (min-width: 900px) and (max-width: 1365.98px) { .grid-wrap .ledger th, .grid-wrap .ledger td { padding-inline: 0.32rem; } }
 .grid-name { display: block; min-width: 9rem; font-weight: 700; }
 .grid-sub { display: block; color: var(--muted); font-size: 0.875rem; }
+/* Two short lines, so a replaced meter's words never push the actions off a laptop screen. */
+.grid-old { max-width: 6.5rem; margin-left: auto; white-space: normal; }
 .grid-link { display: block; margin-top: 0.25rem; font-size: 0.9rem; white-space: nowrap; }
 .grid-status { display: inline-flex; align-items: center; white-space: nowrap; }
 .tick { width: 1.6rem; height: 1.6rem; min-height: 0; accent-color: var(--primary); }
