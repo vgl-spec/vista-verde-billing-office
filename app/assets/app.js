@@ -517,7 +517,22 @@
   const ISO_DATE = /^\d{4}-\d{2}(-\d{2})?([ T]\d{2}:\d{2})?$/;
   const WORD_DATE = /^[A-Z][a-z]{2,8}\.?( \d{1,2},)? \d{4}( \d{1,2}:\d{2} [AP]M)?$/; // "Nov 2026", "November 11, 2026 2:06 PM"
 
-  const cellText = (cell) => (cell ? cell.textContent.replace(/\s+/g, ' ').trim() : '');
+  // What a person reads in a cell. textContent also holds every <option> of a drop-down and the invisible
+  // option labels that size a themed one, so a row with a "Save as" list of 800 homeowners matched any name.
+  const cellText = (cell) => {
+    if (!cell) return '';
+    const text = cell.querySelector('select') ? readableText(cell) : cell.textContent;
+    return text.replace(/\s+/g, ' ').trim();
+  };
+  function readableText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+    if (node.nodeType !== Node.ELEMENT_NODE || node.classList.contains('dd-sizer')) return '';
+    // A themed select shows its choice in .dd-value beside it; a plain one only through its selected option.
+    if (node.tagName === 'SELECT') return node.classList.contains('dd-native') ? '' : ` ${node.selectedOptions[0]?.text || ''} `;
+    let text = '';
+    for (const child of node.childNodes) text += readableText(child);
+    return text;
+  }
   const isBlank = (text) => text === '' || text === '—';
   const toNumber = (text) => text.replace(/[₱,\s]|m³/g, '').replace(/^−/, '-');
 

@@ -524,6 +524,7 @@ def account_detail(req):
             (account_id, READING_ROWS_SHOWN))
         newest_month = statements.add_months(billing.current_period(c), -1)
         old_dues = old_dues_months(c, account_id) if req.user['role'] == 'admin' else None
+        old_bills = old_bill_months(c) if req.user['role'] == 'admin' else None
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
@@ -564,7 +565,7 @@ def account_detail(req):
         ui.section('Notes from the old records', ui.table(
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
-        _old_balance_section(req, account, old_dues) if req.user['role'] == 'admin' else '',
+        _old_balance_section(req, account, old_dues, old_bills) if req.user['role'] == 'admin' else '',
         _adjust_section(req, account) if req.user['role'] == 'admin' else '',
         _archive_section(req, account, balance) if can_edit else '',
     ])
@@ -642,7 +643,21 @@ def old_dues_months(c, account_id):
     return offered, {statements.dues_month(period): None if period in taken else rate for period in offered}
 
 
-def _old_balance_section(req, account, old_dues):
+OLD_BILL_YEARS = 5  # the office workbooks still carry statements of 2022
+CASHIER_COLUMNS = {'current': 'Current', 'previous': 'Previous', 'old': 'Old accounts'}
+
+
+def old_bill_months(c):
+    """[(billing month, label)] an old water, system loss, penalty or other balance may be for, newest first. The label
+    names the column of the water receipt that pays it, so the person typing sees where it goes (office, 2026-12-17:
+    an October bill typed as free text was read as November and paid as Current)."""
+    newest = cashier.statement_period(c)
+    months = [statements.add_months(newest, -back) for back in range(OLD_BILL_YEARS * 12)]
+    return [(period, f'{statements.month_label(period)} bill: {CASHIER_COLUMNS[ledger.month_part(period, newest)]}')
+            for period in months]
+
+
+def _old_balance_section(req, account, old_dues, old_bills):
     offered, costs = old_dues
     newest = offered[-1]
     fields = ui.join([
@@ -653,9 +668,16 @@ def _old_balance_section(req, account, old_dues):
                            'A month already charged or paid here cannot be added.', one_year=False),
         ui.raw('<p class="pay-total">Months owed: <output data-dues-summary>—</output></p></div>'
                '<div data-if="old_kind=system_loss,water,penalty,other">'),
-        ui.field('Which month, as written on the Excel statement', 'old_month', attrs='autocomplete="off" maxlength="60"',
-                 hint='For example: AUGUST 2026, OR # 12359. For Other, what it is: Contribution for Maynilad (2 of 18 months)'),
+        ui.select('Which bill', 'old_bill', [('', 'Choose the month of the bill')] + old_bills,
+                  hint='The month the Excel statement names the bill by. After the colon: the column of the water receipt '
+                       'that pays it. System loss and penalty have columns of their own.'),
         ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
+        ui.raw('</div><div data-if="old_kind=system_loss,water,penalty">'),
+        ui.field('Note from the Excel statement', 'old_note', required=False, attrs='autocomplete="off" maxlength="60"',
+                 hint='For example: OR # 12359'),
+        ui.raw('</div><div data-if="old_kind=other">'),
+        ui.field('What it is', 'old_what', attrs='autocomplete="off" maxlength="60"',
+                 hint='For example: Contribution for Maynilad (2 of 18 months)'),
         ui.raw('</div>'),
         ui.reason(hint='Required, kept in the activity log. For example: on the November Excel statement, not brought in.'),
     ])
@@ -675,18 +697,25 @@ def add_old_balance(req, c):
     if kind == 'dues':
         return _add_old_dues(req, c, account)
     words, purpose = OLD_BALANCE_KINDS[kind]
-    month = req.text('old_month', 'Which month', limit=60)
+    if 'old_bill' not in req.form and 'old_month' in req.form:
+        # A page opened before the update: its month was free text, which is how October became November.
+        raise UserError('This page is from before the update. Open the homeowner again and choose the bill from the list.')
+    bills = dict(old_bill_months(c))
+    period = req.choice('old_bill', bills, 'bill month')
     amount = req.pesos('amount', 'Amount')
     if amount <= 0:
         raise UserError('The amount must be more than zero.')
+    note = req.text('old_what', 'What it is', limit=60) if kind == 'other' else req.text('old_note', 'Note', limit=60, required=False)
     reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
-    memo = f'{words}, {month}'
-    # The month before the billing month, like the balances the import brought in: the next statement lists it as old.
-    period = statements.add_months(billing.current_period(c), -1)
+    # The bill's month comes last: ledger.charge_period takes the last month an old balance's words name, so a month in
+    # the note can never move it.
+    memo = ', '.join(part for part in (words, note, statements.month_label(period)) if part)
     entry_id = ledger.post(c, account['id'], 'opening', amount, period=period, memo=memo, user=req.user, applies_to=purpose)
     audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
               {'amount_cents': amount, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': memo})
-    return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}.'))
+    column = bills[period].split(': ')[-1] if kind in ('water', 'other') else words
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}. '
+                                                              f'At the cashier it is paid as {column}.'))
 
 
 def _add_old_dues(req, c, account):

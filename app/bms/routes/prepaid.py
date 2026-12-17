@@ -18,6 +18,12 @@ MAX_ROWS = 2000
 ADDED_ROWS = 5         # blank rows on the check page for homeowners the files do not name
 NEW = 'new'            # a line saved as a new homeowner who pays monthly dues only (never an account id: those are hex)
 CLOSE_NAME = 0.85      # a homeowner this alike may be the same person written another way: a person chooses, nothing is ticked
+ALL_PHASES = 'all'
+NEWCOMER_LEAD = ('No homeowner of the system has these names. Most pay monthly dues only (no HOA water), so they were never in the '
+                 'water workbooks: "Add as a new homeowner" gives them an account with monthly dues only (no reading, no water bill, '
+                 'no dues charged). When the name is a homeowner written another way, choose that homeowner instead; the closest '
+                 'names are listed first. Names paid only before the system began, and names that share a surname with a '
+                 'homeowner of the phase, are not ticked.')
 
 
 @route('GET', PAGE, roles=EDIT_ROLES)
@@ -25,10 +31,13 @@ def prepaid_page(req):
     return _page(req)
 
 
-def _page(req, *, problem='', status=200):
+def _page(req, *, problem='', status=200, phase=ALL_PHASES):
     with db.connect() as c:
         saved = prepaid.prepaid_accounts(c)
+        phase_codes = _phase_codes(c)
     read_form = ui.form(f'{PAGE}/read', req.user['csrf'], ui.join([
+        ui.select('Phase to check', 'phase', [(ALL_PHASES, 'All phases'), *((code, f'Phase {code}') for code in phase_codes)],
+                  value=phase, hint='Each person checks their own phase: only its homeowners are shown, and only they are saved.'),
         ui.field(UPLOADS['payers_list'], 'payers_list', type='file', required=False, attrs='accept=".xlsx"',
                  hint='The office\'s list with NAME, PHASE and MONTHS COVERED, any year. Its homeowners are found by name in their phase.'),
         ui.field(UPLOADS['statements'], 'statements', type='file', required=False, attrs='accept=".xlsx"',
@@ -60,25 +69,37 @@ def _page(req, *, problem='', status=200):
 @route('POST', f'{PAGE}/read', roles=EDIT_ROLES, raw=True, max_body=MAX_BODY_UPLOAD)
 def read_files(req):
     """Raw: reading writes nothing, so pressing twice only reads twice."""
+    phase = req.form.get('phase', ALL_PHASES).strip() or ALL_PHASES
     uploads = [(name, req.files.get(name)) for name in UPLOADS]
     uploads = [(name, upload) for name, upload in uploads if upload is not None and upload.data]
+    with db.connect() as c:
+        known_phases = set(_phase_codes(c))
+    if phase != ALL_PHASES and phase not in known_phases:   # fail closed: an unknown phase never shows everyone
+        return _page(req, problem='Choose a phase from the list.', status=400)
     if not uploads:
-        return _page(req, problem='Choose the Monthly Due Payers list, an SOA workbook, or both.', status=400)
+        return _page(req, problem='Choose the Monthly Due Payers list, an SOA workbook, or both.', status=400, phase=phase)
     found = []
     with db.connect() as c:
         dues_cents = billing.get_setting(c, 'dues_cents')
         for name, upload in uploads:
             problem = workbook_problem(upload)
             if problem:
-                return _page(req, problem=problem, status=400)
+                return _page(req, problem=problem, status=400, phase=phase)
             try:
                 found += prepaid.read_file(upload.data, _short_name(upload.filename), dues_cents)
             except UserError as error:
-                return _page(req, problem=f'{_short_name(upload.filename)}: {error}', status=400)
+                return _page(req, problem=f'{_short_name(upload.filename)}: {error}', status=400, phase=phase)
         suggestions, newcomers = prepaid.suggest(c, found)
+        if phase != ALL_PHASES:
+            suggestions = [s for s in suggestions if s.account['phase'] == phase]
+            newcomers = [n for n in newcomers if n.phase == phase]
         phase_accounts = _phase_accounts(c, {newcomer.phase for newcomer in newcomers})
-        known_phases = {row['code'] for row in c.all('SELECT code FROM phases')}
-    return req.page(TITLE, _review(req, suggestions, newcomers, phase_accounts, known_phases, len(found)), active='accounts', live=False)
+    review = _review(req, suggestions, newcomers, phase_accounts, known_phases, len(found), phase)
+    return req.page(TITLE, review, active='accounts', live=False)
+
+
+def _phase_codes(c):
+    return [row['code'] for row in c.all('SELECT code FROM phases ORDER BY code')]
 
 
 def _phase_accounts(c, phases):
@@ -91,30 +112,30 @@ def _phase_accounts(c, phases):
     return chosen
 
 
-def _review(req, suggestions, newcomers, phase_accounts, known_phases, lines_read):
+def _review(req, suggestions, newcomers, phase_accounts, known_phases, lines_read, phase=ALL_PHASES):
     ticked = [s for s in suggestions if s.is_ticked]
-    back_cents = sum(ch['amount_cents'] for s in ticked for ch in s.take_back)
-    back_count = sum(len(s.take_back) for s in ticked)
     by_phase = {}
     for suggestion in suggestions:
         by_phase.setdefault(suggestion.account['phase'] or '', []).append(suggestion)
-    phases = [ui.section(f'Phase {phase or "not set"} ({len(rows):,}, {sum(s.is_ticked for s in rows):,} ticked)', ui.join([
+    phases = [ui.section(f'Phase {code or "not set"}: found in the system ({len(rows):,}, {sum(s.is_ticked for s in rows):,} ticked)',
+                         ui.join([
         ui.raw('<div class="dense-table">'),
         ui.table(['Save', 'Account no.', 'Homeowner', 'Water from the HOA', 'Paid until', 'What the file says', 'Check', 'Taken back on save'],
                  [_suggestion_row(s) for s in rows]),
-        ui.raw('</div>')])) for phase, rows in sorted(by_phase.items())]
-    loose = [_newcomer_row(index, newcomer, phase_accounts.get(newcomer.phase, []), newcomer.phase in known_phases)
-             for index, newcomer in enumerate(newcomers)]
+        ui.raw('</div>')])) for code, rows in sorted(by_phase.items())]
+    # Keys u0, u1 ... number the newcomers across every phase, so each row's fields stay unique in the one form.
+    loose_by_phase = {}
+    for index, newcomer in enumerate(newcomers):
+        loose_by_phase.setdefault(newcomer.phase, []).append(
+            _newcomer_row(index, newcomer, phase_accounts.get(newcomer.phase, []), newcomer.phase in known_phases))
+    loose = [ui.section(f'Phase {code or "not written"}: not in the system ({len(rows):,}, '
+                        f'{sum(is_ticked for _, is_ticked in rows):,} ticked)', ui.join([
+        ui.raw('<div class="dense-table">'),
+        ui.table(['Save', 'Name in the file', 'Save as', 'Paid until', 'What the file says'], [cells for cells, _ in rows]),
+        ui.raw('</div>')]), lead=NEWCOMER_LEAD if number == 0 else '') for number, (code, rows) in enumerate(sorted(loose_by_phase.items()))]
     fields = ui.join([
         *(phases or [ui.notice('No homeowner of the files was found in the system.', 'info')]),
-        ui.section(f'Not in the system ({len(newcomers):,})', ui.join([
-            ui.raw('<div class="dense-table">'),
-            ui.table(['Save', 'Name in the file', 'Save as', 'Paid until', 'What the file says'], loose),
-            ui.raw('</div>')]),
-            lead='No homeowner of the system has these names. Most pay monthly dues only (no HOA water), so they were never in the '
-                 'water workbooks: "Add as a new homeowner" gives them an account with monthly dues only (no reading, no water bill, '
-                 'no dues charged). When the name is a homeowner written another way, choose that homeowner instead; the closest '
-                 'names are listed first. Names paid only before the system began are not ticked.') if newcomers else '',
+        *loose,
         ui.section('Add homeowners who are not in the files', ui.join([
             ui.raw('<div class="dense-table">'),
             ui.table(['Account no.', 'Paid until', 'Where it is written'], [_added_row(index) for index in range(ADDED_ROWS)]),
@@ -123,13 +144,17 @@ def _review(req, suggestions, newcomers, phase_accounts, known_phases, lines_rea
                  'left out.'),
         ui.reason('Why are they saved?', hint='Required. For example: Monthly Due Payers 2026, checked with Gemma.'),
     ])
-    confirm = (f'Save the ticked homeowners? As suggested, {back_count:,} dues charge{"s" if back_count != 1 else ""} '
-               f'({format_pesos(back_cents)}) already on statements {"are" if back_count != 1 else "is"} taken back.')
+    # No total here: the person unticks lines after the page is drawn, so a count written now would be wrong
+    # (2026-12-17: the box said 37 charges while the 25 still ticked were saved).
+    confirm = 'Save the ticked homeowners? For each ticked line, the dues in "Taken back on save" are taken back.'
+    which = f'Phase {phase}' if phase != ALL_PHASES else 'All phases'
     return ui.join([
-        ui.heading('Check the months before saving', f'{lines_read:,} lines read: {len(suggestions):,} homeowners found, '
-                   f'{len(ticked):,} ticked. Nothing is saved yet.', crumbs=[CRUMBS[0], (TITLE, PAGE), 'Check the months']),
+        ui.heading('Check the months before saving', f'{which}. {lines_read:,} lines read: {len(suggestions):,} homeowners found, '
+                   f'{len(ticked):,} ticked, {len(newcomers):,} names not in the system. Nothing is saved yet.',
+                   crumbs=[CRUMBS[0], (TITLE, PAGE), 'Check the months']),
         ui.notice('Check each month against what the file says. A year that is not written is guessed; the notes say so. Untick '
-                  'anyone you are not sure of. Dues charged by a receipt in the system are never taken back.', 'warn'),
+                  'anyone you are not sure of. Dues charged by a receipt in the system are never taken back. A search only hides '
+                  'rows: a ticked row is still saved.', 'warn'),
         ui.raw('<div class="wide">'), ui.form(PAGE, req.user['csrf'], fields, 'Save the ticked homeowners', confirm=confirm), ui.raw('</div>'),
     ])
 
@@ -163,16 +188,27 @@ def _newcomer_row(index, newcomer, choices, is_known_phase):
     key = f'u{index}'
     ranked = sorted(((prepaid.closeness(newcomer.name, label.rsplit(' · ', 1)[0]), value, label) for value, label in choices), reverse=True)
     is_close = bool(ranked) and ranked[0][0] >= CLOSE_NAME
-    is_new = is_known_phase and not is_close
+    closest = ranked[0][2] if ranked else ''
+    # The list writes a household its own way ("SURNAME, HUSBAND / WIFE", the tenant instead of the owner): a homeowner of
+    # the phase with the same surname is likely the same home (2026-12-17: 17 of 82 unmatched names), so it is listed
+    # first and the line is never ticked as new.
+    surname = _surname(newcomer.name)
+    kin = [label for _, _, label in ranked if surname and _surname(label.rsplit(' · ', 1)[0]) == surname]
+    ranked.sort(key=lambda item: (surname != '' and _surname(item[2].rsplit(' · ', 1)[0]) == surname, item[0]), reverse=True)
+    is_new = is_known_phase and not is_close and not kin
     adding = (f'<option value="{NEW}"{" selected" if is_new else ""}>Add as a new homeowner (monthly dues only)</option>'
               if is_known_phase else '')
     options = ''.join(f'<option value="{ui.esc(value)}">{ui.esc(label)}</option>' for _, value, label in ranked)
-    tick = ' checked' if is_new and not newcomer.is_old and newcomer.until else ''
+    is_ticked = is_new and not newcomer.is_old and bool(newcomer.until)
+    tick = ' checked' if is_ticked else ''
     notes = [f'In the file: phase {newcomer.phase or "not written"}']
     if not is_known_phase:
         notes.append('This phase is not in the system: choose the homeowner')
     if is_close:
-        notes.append(f'A homeowner has a close name: {ranked[0][2]}. Check before adding a new one')
+        notes.append(f'A homeowner has a close name: {closest}. Check before adding a new one')
+    elif kin:
+        notes.append(f'Same surname as {kin[0]}' + (f' and {len(kin) - 1:,} more' if len(kin) > 1 else '') +
+                     '. Choose the homeowner, or "Add as a new homeowner" if it is another home')
     if newcomer.is_old:
         notes.append('Paid only for months before the system began')
     choose = (f'<input type="hidden" name="row[]" value="{key}"><input type="hidden" name="note_{key}" '
@@ -181,10 +217,17 @@ def _newcomer_row(index, newcomer, choices, is_known_phase):
               f'<input type="hidden" name="phase_{key}" value="{ui.esc(newcomer.phase)}">'
               f'<select name="account_{key}" aria-label="Save {ui.esc(newcomer.name)} as"><option value="">Choose ...</option>'
               f'{adding}{options}</select>')
-    return [ui.raw(f'<input class="tick" type="checkbox" name="pick_{key}" value="yes"{tick} aria-label="Save {ui.esc(newcomer.name)}">'),
-            ui.join([ui.raw(f'<strong>{ui.esc(newcomer.name)}</strong>'),
-                     *(ui.raw(f'<span class="trace-step">{ui.esc(note)}</span>') for note in notes)]),
-            ui.raw(choose), _month_input(key, newcomer.until, newcomer.name), _found_cell(newcomer.found)]
+    cells = [ui.raw(f'<input class="tick" type="checkbox" name="pick_{key}" value="yes"{tick} aria-label="Save {ui.esc(newcomer.name)}">'),
+             ui.join([ui.raw(f'<strong>{ui.esc(newcomer.name)}</strong>'),
+                      *(ui.raw(f'<span class="trace-step">{ui.esc(note)}</span>') for note in notes)]),
+             ui.raw(choose), _month_input(key, newcomer.until, newcomer.name), _found_cell(newcomer.found)]
+    return cells, is_ticked
+
+
+def _surname(name):
+    """The family name as the office writes it: before the comma ("DELA CRUZ, JUAN"), '' when there is no comma."""
+    family, comma, _ = name.partition(',')
+    return ' '.join(prepaid.name_words(family)) if comma else ''
 
 
 def _water_words(account):

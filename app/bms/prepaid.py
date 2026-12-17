@@ -14,7 +14,7 @@ import io
 import re
 from dataclasses import dataclass, field
 
-from . import UserError, audit, billing, ledger, statements
+from . import UserError, audit, billing, cashier, ledger, receipts, statements
 from .importer import workbook
 
 SOURCE_LIST = 'Monthly Due Payers list'
@@ -218,7 +218,9 @@ def suggest(c, found):
         else:
             grouped.setdefault(account['id'], (account, [], set()))[1].append(line)
             grouped[account['id']][2].add(how)
-    suggestions = [_suggestion(c, dict(account), lines, first_month, hows) for account, lines, hows in grouped.values()]
+    handled = _already_handled(c, grouped)
+    suggestions = [_suggestion(c, dict(account), lines, first_month, hows, handled.get(account['id'], ()))
+                   for account, lines, hows in grouped.values()]
     suggestions.sort(key=lambda s: (not s.is_ticked, s.account['account_no']))
     newcomers = [_newcomer(lines, first_month) for lines in unmatched.values()]
     newcomers.sort(key=lambda n: (n.is_old, n.phase, workbook.normalize_name(n.name)))
@@ -236,8 +238,8 @@ MATCH_WORDS, MATCH_SOME_WORDS = 'words', 'some words'
 def _match_name(line, accounts):
     """(account, how) for a list line within its phase, (None, '') when no single homeowner fits."""
     for how, fits in (('', lambda mine, theirs: mine == theirs),
-                      (MATCH_WORDS, lambda mine, theirs: sorted(_words(mine)) == sorted(_words(theirs))),
-                      (MATCH_SOME_WORDS, lambda mine, theirs: len(_words(mine)) >= 2 and set(_words(mine)) <= set(_words(theirs)))):
+                      (MATCH_WORDS, lambda mine, theirs: sorted(name_words(mine)) == sorted(name_words(theirs))),
+                      (MATCH_SOME_WORDS, lambda mine, theirs: len(name_words(mine)) >= 2 and set(name_words(mine)) <= set(name_words(theirs)))):
         mine = workbook.normalize_name(line.name)
         same = [account for account in accounts if fits(mine, workbook.normalize_name(account['name']))]
         if len(same) == 1:
@@ -247,16 +249,55 @@ def _match_name(line, accounts):
     return None, ''
 
 
-def _words(name):
+def name_words(name):
     return re.sub(r'[^A-ZÑ ]', ' ', name.upper()).split()
 
 
 def closeness(name, other):
     """0..1, how alike two names are with the word order ignored: puts the likely homeowner first in a list to choose from."""
-    return difflib.SequenceMatcher(None, ' '.join(sorted(_words(name))), ' '.join(sorted(_words(other)))).ratio()
+    return difflib.SequenceMatcher(None, ' '.join(sorted(name_words(name))), ' '.join(sorted(name_words(other)))).ratio()
 
 
-def _suggestion(c, account, lines, first_month, hows=frozenset()):
+def _already_handled(c, grouped):
+    """{account id: [note]} for homeowners whose paid-ahead dues the office already put in the system another way: the
+    list's own receipt typed at the cashier, or dues taken off by hand. Saving such a homeowner again would take back dues
+    that money already paid, a free month (office records, 2026-12-17: 10 typed receipts and 2 hand corrections). A few
+    batched queries for the whole list, never one per homeowner."""
+    owners_of_number = {}   # every written form of a list receipt number -> the homeowners whose lines name it
+    for account_id, (_, lines, _) in grouped.items():
+        for line in lines:
+            digits = re.sub(r'\D', '', line.receipt)
+            for form in cashier.number_forms(digits) if digits else ():
+                owners_of_number.setdefault(form, set()).add(account_id)
+    notes = {}
+    papers = tuple(receipts.RECEIPT_TYPES)   # named so the lookup uses the (receipt_type, receipt_no) index
+    for chunk in _chunks(sorted(owners_of_number)):
+        for row in c.all("SELECT account_id, receipt_type, receipt_no, paid_on FROM payments WHERE status = 'posted' "
+                         f"AND receipt_type IN ({_marks(papers)}) AND receipt_no IN ({_marks(chunk)})", (*papers, *chunk)):
+            if row['account_id'] in owners_of_number[row['receipt_no']]:
+                notes.setdefault(row['account_id'], []).append(
+                    f"The list's receipt is already in the system ({row['receipt_type']} {row['receipt_no']}, "
+                    f"{statements.long_date(row['paid_on'])}): its months may be paid already. Ticked, it takes back dues "
+                    'that money paid. Look at the homeowner first.')
+    for chunk in _chunks(sorted(grouped)):
+        for row in c.all("SELECT l.account_id, l.memo FROM ledger_entries l WHERE l.kind = 'adjustment' AND l.applies_to = 'dues' "
+                         f"AND l.amount_cents < 0 AND l.account_id IN ({_marks(chunk)}) "
+                         'AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', chunk):
+            notes.setdefault(row['account_id'], []).append(
+                f'Dues were already taken off by hand ("{row["memo"]}"). Ticked, they come off twice. Look at the homeowner first.')
+    return notes
+
+
+def _chunks(values, size=500):
+    """Slices small enough for one IN (...) list on every database the app runs on."""
+    return [values[start:start + size] for start in range(0, len(values), size)]
+
+
+def _marks(values):
+    return ', '.join('?' * len(values))
+
+
+def _suggestion(c, account, lines, first_month, hows=frozenset(), handled=()):
     readable = sorted({line.until for line in lines if line.until})
     suggestion = Suggestion(account, lines, until=readable[-1] if readable else '')
     if not readable:
@@ -282,8 +323,17 @@ def _suggestion(c, account, lines, first_month, hows=frozenset()):
     if account.get('on_water') and not account.get('readings'):
         suggestion.notes.append('No meter reading in the system: if the HOA gives this homeowner no water, set "Water from the '
                                 'HOA" to No on their page.')
+    if handled:
+        suggestion.notes += handled
+        suggestion.is_ticked = False
     if suggestion.until:
         suggestion.take_back = charges_to_take_back(c, account['id'], to_period(suggestion.until))
+    if suggestion.take_back:
+        open_ids = {charge.entry_id for charge in ledger.aging(c, account['id']).open_charges}
+        paid = [charge for charge in suggestion.take_back if charge['id'] not in open_ids]
+        if paid:
+            suggestion.notes.append(f'{len(paid):,} of the dues it takes back {"were" if len(paid) != 1 else "was"} already paid: the '
+                                    'homeowner keeps that money as dues credit for a later month.')
     return suggestion
 
 

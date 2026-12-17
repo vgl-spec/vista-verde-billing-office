@@ -324,7 +324,10 @@ def old_balance_period(memo, posted_period):
     if not year:  # 'BALANCE WATER ( SEPT. BILL )': the latest such month up to the one it was posted with
         year = int(posted_period[:4]) - (number > int(posted_period[5:]))
     period = f'{int(year):04d}-{number:02d}'
-    if _MEMO_WATER_MONTH.match(words):
+    # Only the import writes the month a period STARTED, and it always ends its words with "(Excel ... row N)". A line
+    # an administrator typed names the bill itself ("Water bill, OCTOBER 2026" is the October bill: office, 2026-12-17,
+    # it was read as November and paid as Current at the cashier).
+    if _MEMO_WATER_MONTH.match(words) and _MEMO_TRACE.search(memo.upper()):
         period = month_after(period)
     return min(period, posted_period)
 
