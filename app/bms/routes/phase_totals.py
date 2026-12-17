@@ -32,7 +32,7 @@ STATUS_WORDS = {'disconnected': 'Disconnected', 'closed': 'Closed'}
 # The office's own letters (the CATEGORY column of their sheets), which keep the table narrow.
 TYPE_LETTERS = {'residential': 'R', 'commercial': 'C'}
 _ROWS_SQL = (
-    'SELECT r.period, r.previous, r.present, a.phase_id, a.category, a.status, a.type_check, '
+    'SELECT r.period, r.previous, r.present, r.old_meter_used, a.phase_id, a.category, a.status, a.type_check, '
     'b.status AS bill_status, b.water_cents{extra} '
     'FROM readings r JOIN accounts a ON a.id = r.account_id '
     "LEFT JOIN bills b ON b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled' "
@@ -54,7 +54,7 @@ def water_amount(row, plan):
     if plan is None:
         return None, 'No water rate for this month'
     try:
-        return billing.calculate(row['previous'], row['present'], billing.plan_config(plan), row['category']).water_cents, 'worked out'
+        return billing.calculate_reading(row, billing.plan_config(plan), row['category']).water_cents, 'worked out'
     except UserError:
         return None, 'Present reading lower than the previous one'
 
@@ -85,7 +85,7 @@ def _maynilad_figures(c, periods):
 
 
 def _usage(row):
-    return Decimal(row['present']) - Decimal(row['previous'])
+    return billing.reading_usage(row)
 
 
 # --- the year ---------------------------------------------------------------------------------------------
@@ -596,7 +596,7 @@ def month_lines(c, period, phase):
         elif source == 'worked out':
             key = (row['category'], used)
             if key not in plan_lines:
-                calc = billing.calculate(row['previous'], row['present'], billing.plan_config(plan), row['category'])
+                calc = billing.calculate_reading(row, billing.plan_config(plan), row['category'])
                 plan_lines[key] = [step.to_dict() for step in calc.lines]
             steps = plan_lines[key]
         else:
@@ -610,6 +610,7 @@ def month_lines(c, period, phase):
         lines.append({
             'account_no': row['account_no'], 'name': row['name'], 'category': row['category'],
             'previous': row['previous'], 'present': row['present'], 'used': used, 'cents': cents, 'lines': steps,
+            'old_meter_used': billing.old_meter_usage(row),
             'amount_from': _amount_from(SOURCES.get(source, source), STATUS_WORDS.get(row['status'], '')),
             'statement_no': row['statement_no'] if row['bill_status'] == 'issued' else '',
             'rates': rates, 'is_month_rates': plan is not None and rates_id == plan['id'],

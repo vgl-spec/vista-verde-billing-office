@@ -142,8 +142,8 @@ def _reading_sheet(layout, homeowners, period):
             _put(row, layout.previous, previous)
             _put(row, layout.previous_on, _day(homeowner['previous_on']))
             _put(row, consumption, Cell(
-                _plain(Decimal(reading['present']) - Decimal(reading['previous'])), '',
-                f'{column_letter(layout.present - 1)}{number}-{column_letter(layout.previous - 1)}{number}'))
+                _plain(billing.reading_usage(reading)), '',
+                f'{column_letter(layout.present - 1)}{number}-{column_letter(layout.previous - 1)}{number}{_old_meter_term(reading)}'))
         rows.append(row)
     widths = [12] * max(consumption, layout.type)
     for column, words in heads.items():  # a date in a narrower column shows as ########
@@ -207,7 +207,7 @@ def _statement_block(layout, homeowner, period, base, first_row):
             put(line, 3, Cell(_quantity(reading[key]), '', f"{sheet}{column_letter(column - 1)}{homeowner['sheet_row']}"))
             put(line, 4, 'cu m')
         put(10, 0, 'CONSUMPTION ')
-        put(10, 3, Cell(_plain(Decimal(reading['present']) - Decimal(reading['previous'])), '', f'{at(8, 3)}-{at(9, 3)}'))
+        put(10, 3, Cell(_plain(billing.reading_usage(reading)), '', f'{at(8, 3)}-{at(9, 3)}{_old_meter_term(reading)}'))
         put(10, 4, 'cu m')
 
     line = 4
@@ -292,7 +292,8 @@ def _comparison_sheet(c, homeowners, period):
     ids = [homeowner['id'] for homeowner in homeowners]
     marks = ', '.join('?' for _ in ids)
     found = {(r['account_id'], r['period']): r for r in c.all(
-        f'SELECT account_id, period, previous, present FROM readings r WHERE r.period >= ? AND r.period <= ? AND {billing.READ} '
+        f'SELECT account_id, period, previous, present, old_meter_used FROM readings r '
+        f'WHERE r.period >= ? AND r.period <= ? AND {billing.READ} '
         f'AND r.account_id IN ({marks})', (months[-1], months[0], *ids))}
     heads = ['NO', 'NAME', 'ADDRESS']
     for month in months:
@@ -303,7 +304,7 @@ def _comparison_sheet(c, homeowners, period):
         for month in months:
             reading = found.get((homeowner['id'], month))
             row += ([Cell(_quantity(reading['present'])), Cell(_quantity(reading['previous'])),
-                     Cell(_plain(Decimal(reading['present']) - Decimal(reading['previous'])))] if reading else ['', '', ''])
+                     Cell(_plain(billing.reading_usage(reading)))] if reading else ['', '', ''])
         rows.append(row)
     return Sheet('3 MONTHS COMPARISON', rows, (6, 34, 32) + (20, 14, 16) * COMPARED_MONTHS, frozen_rows=2, landscape=True)
 
@@ -341,6 +342,13 @@ def _put(row, column, value):
 
 def _quantity(value):
     return _plain(Decimal(value))
+
+
+def _old_meter_term(reading):
+    """'+22' added to a consumption formula in the month a meter was replaced: the office's own sheets add the old meter's
+    last m³ by hand the same way. '' in any other month."""
+    used = billing.old_meter_usage(reading)
+    return f'+{_plain(used)}' if used else ''
 
 
 def _plain(number):

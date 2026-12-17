@@ -176,7 +176,8 @@ def _amount(line, plan, category):
     if plan is None:
         return None
     try:
-        return billing.calculate(line['previous'], line['present'], billing.plan_config(plan), category).water_cents
+        return billing.calculate(line['previous'], line['present'], billing.plan_config(plan), category,
+                                 old_meter_used=line['old_meter_used']).water_cents
     except UserError:
         return None
 

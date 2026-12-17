@@ -206,7 +206,8 @@ def _restore_meter(c, user, entry, before, after, reason):
     if before.get('old_meter_id'):
         c.update('meters', before['old_meter_id'], {'removed_on': None})
     if reading:
-        values = before.get('reading_row') or {'present': reading['previous'], 'flag': cycle.TAKEN_BACK}
+        values = before.get('reading_row') or {'present': reading['previous'], 'flag': cycle.TAKEN_BACK,
+                                               'old_meter_used': '', 'old_meters': ''}
         c.update('readings', reading['id'], values)
         if bill:
             cycle.refresh_draft(c, bill['id'], cycle.plan_for(c, reading['period']), statements.office_settings(c))

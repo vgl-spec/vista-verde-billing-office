@@ -220,11 +220,11 @@ def _unissued_notice(c, account):
 
 def _estimate(c, account, period):
     """What the month's bill will be, worked out from the reading: for each rate while the type is not checked."""
-    reading = c.one('SELECT previous, present FROM readings WHERE account_id = ? AND period = ?', (account['id'], period))
+    reading = c.one('SELECT previous, present, old_meter_used FROM readings WHERE account_id = ? AND period = ?', (account['id'], period))
     try:
         rates = billing.plan_config(cycle.plan_for(c, period))
         kinds = billing.CATEGORIES if account['type_check'] else (account['category'],)
-        bills = [(kind, billing.calculate(reading['previous'], reading['present'], rates, kind)) for kind in kinds]
+        bills = [(kind, billing.calculate_reading(reading, rates, kind)) for kind in kinds]
     except UserError:  # no rate for the month, or a reading that cannot be worked out: the payment is taken without a guide
         return ''
     loss = cycle.system_loss_line(bills[0][1].usage, billing.period_bulk_rates(c, period))
@@ -1350,6 +1350,8 @@ def bill_by_average(req, c):
                     (bill['account_id'], bill['period']))
     if reading is None:
         raise UserError('The reading of this bill was taken back. Enter the reading again first.')
+    if reading['old_meter_used'] != '':
+        raise UserError('The meter was replaced this month and both meters were read, so this bill is not an average.')
     average = {'m3': format_reading(m3), 'basis': basis}
     present = format_reading(Decimal(reading['previous']) + m3)
     target = f"/cycle/bills/{bill['id']}"

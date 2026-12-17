@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 from . import db, ledger, ui
 from .config import APP_DIR
+from .money import format_reading
 
 DOCX_TEMPLATE = APP_DIR.parent / 'templates' / 'Statement of Account Template.docx'
 DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -325,11 +326,27 @@ def _statement_copy(model, settings, copy_label):
     average_text = average_note(average) if average else ''
     average_line = f'<p class="soa-average">{e(average_text)}</p>' if average else ''
     usage_label = f"{detail['usage']} m³ (average)" if average else f"{detail['usage']} m³"
+    old = detail.get('old_meters', [])
+    if old:
+        new_usage = format_reading(Decimal(detail['present']) - Decimal(detail['previous']))
+        old_rows = ''.join(f'<tr><td>{e(_old_meter_label(index, len(old)))}</td><td class="num">{e(m["previous"])}</td>'
+                           f'<td class="num">{e(m["present"])}</td><td class="num">{e(m["usage"])} m³</td></tr>' for index, m in enumerate(old))
+        reading_table = f"""<table class="soa-table soa-reading">
+  <thead><tr><th>Meter</th><th class="num">Previous reading</th><th class="num">Present reading</th><th class="num">Consumption</th></tr></thead>
+  <tbody>{old_rows}
+  <tr><td>New meter</td><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(new_usage)} m³</td></tr>
+  <tr class="soa-sub"><td colspan="3">Total consumption</td><td class="num">{e(usage_label)}</td></tr></tbody>
+</table>"""
+    else:
+        reading_table = f"""<table class="soa-table soa-reading">
+  <thead><tr><th class="num">Previous reading</th><th class="num">Present reading</th><th class="num">Consumption</th></tr></thead>
+  <tbody><tr><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(usage_label)}</td></tr></tbody>
+</table>"""
 
     lines = (len(detail['lines']) + bool(loss) + bool(detail['dues_months']) + len(detail.get('other_lines', []))
              + max(1, len(model['prior_items'])) + len(model['payments']) + 2 * model['is_draft']
              + sum(1 + len(text) // NOTE_CHARACTERS_PER_LINE for text in note_texts)
-             + (1 + len(average_text) // NOTE_CHARACTERS_PER_LINE if average else 0))
+             + (1 + len(average_text) // NOTE_CHARACTERS_PER_LINE if average else 0) + (len(old) + 1 if old else 0))
     size = next((css for most, css in SHEET_SIZES if lines <= most), SMALLEST_SHEET)
     return f"""<section class="soa soa-copy {size}" aria-label="{e(copy_label)}">
 <p class="soa-copy-label">{e(copy_label)}</p>
@@ -348,10 +365,7 @@ def _statement_copy(model, settings, copy_label):
   <div><dt>Due date</dt><dd>{e(long_date(bill['due_on']))}</dd></div>
   <div><dt>Period covered</dt><dd>{e(period_span(period))}</dd></div></dl>
 </section>
-<table class="soa-table soa-reading">
-  <thead><tr><th class="num">Previous reading</th><th class="num">Present reading</th><th class="num">Consumption</th></tr></thead>
-  <tbody><tr><td class="num">{e(detail['previous'])}</td><td class="num">{e(detail['present'])}</td><td class="num">{e(usage_label)}</td></tr></tbody>
-</table>
+{reading_table}
 {average_line}
 <p class="soa-cap">Current charges</p>
 <table class="soa-table">
@@ -404,6 +418,23 @@ def average_note(average):
     return f"Average use, meter not read: {average['m3']} m³. {average['basis']}"
 
 
+def old_meter_note(detail):
+    """Every meter of a month the meter was replaced in, as the office's statement adds them ("OLD METER 22 CUM, NEW METER
+    25 CUM, TOTAL 47 CUM"); '' for any other month."""
+    old = detail.get('old_meters', [])
+    if not old:
+        return ''
+    new_usage = format_reading(Decimal(detail['present']) - Decimal(detail['previous']))
+    parts = [f"{_old_meter_label(index, len(old)).lower()} {m['previous']} to {m['present']} ({m['usage']} m³)" for index, m in enumerate(old)]
+    return (f"Meter replaced: {' plus '.join(parts)} plus new meter {detail['previous']} to {detail['present']} ({new_usage} m³) "
+            f"= {detail['usage']} m³.")
+
+
+def _old_meter_label(index, count):
+    """'Old meter', or 'Old meter 1', 'Old meter 2' when more than one came off in the month."""
+    return 'Old meter' if count == 1 else f'Old meter {index + 1}'
+
+
 def dues_ahead_note(cents):
     """Dues paid for later months are kept for those months' statements, so they are not taken off this total."""
     return f'{ui.money(cents)} is kept for the dues of the next months and is not taken off this statement.'
@@ -451,6 +482,7 @@ def render_docx(model, settings):
         'total_amount_due': ui.money(model['amount_due_cents']),
         'payment_instructions': settings['payment_instructions'],
         'billing_notes': '\n'.join(text for text, shown in (
+            (old_meter_note(detail), True),
             (f"Monthly dues paid ahead: {dues_ahead_note(model['dues_ahead_cents'])}", bool(model['dues_ahead_cents'])),
             (notes['note'], True), (penalty_note(settings), notes['penalty']),
             (settings['disconnection_note'], notes['disconnection'])) if shown and text),

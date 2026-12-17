@@ -72,15 +72,52 @@ class Bracket(NamedTuple):
     cents: int
 
 
-def calculate(previous, present, plan, category):
-    """Water charge for one meter reading pair. Raises UserError on bad input (fail closed)."""
+def calculate(previous, present, plan, category, *, old_meter_used=Decimal(0)):
+    """Water charge for one meter reading pair, plus the m³ of a meter removed that month (`old_meter_usage`).
+    Raises UserError on bad input (fail closed)."""
     if category not in CATEGORIES:
         raise UserError(f'Unknown account type: {category!r}.')
     usage = parse_reading(present) - parse_reading(previous)
     if usage < 0:
         raise UserError('Present reading cannot be lower than the previous reading. Check for a meter replacement or a typing mistake.')
+    usage += old_meter_used
     lines = water_lines(usage, plan_brackets(plan, category))
     return Calculation(usage, sum(line.amount_cents for line in lines), lines)
+
+
+def calculate_reading(reading, plan, category):
+    """`calculate` for a stored reading row, the old meter's last m³ included."""
+    return calculate(reading['previous'], reading['present'], plan, category, old_meter_used=old_meter_usage(reading))
+
+
+def old_meter_usage(reading):
+    """m³ the meter(s) taken off in the reading's month ran before they came off (readings.old_meter_used, '' when no
+    meter was replaced). The office bills them with the new meter's: 22 + 25 = 47 m³ (Jorell, 2026-12-17)."""
+    return Decimal(0) if reading['old_meter_used'] == '' else parse_reading(reading['old_meter_used'])
+
+
+def old_meters(reading):
+    """The meters taken off in the reading's month, oldest first: [{'meter_no', 'previous', 'present'}]."""
+    return json.loads(reading['old_meters']) if reading['old_meters'] else []
+
+
+def old_meter_columns(meters):
+    """readings.old_meter_used / old_meters for this list of meters taken off (see `old_meters`)."""
+    if not meters:
+        return {'old_meter_used': '', 'old_meters': ''}
+    used = sum(parse_reading(m['present']) - parse_reading(m['previous']) for m in meters)
+    return {'old_meter_used': format_reading(used), 'old_meters': json.dumps(meters)}
+
+
+def reading_usage(reading):
+    """All the water a reading row bills: the new (or only) meter's m³ plus the old meter's last m³."""
+    return parse_reading(reading['present']) - parse_reading(reading['previous']) + old_meter_usage(reading)
+
+
+def usage_sql(alias):
+    """`reading_usage` in SQL over the readings row `alias`."""
+    return (f'(CAST({alias}.present AS NUMERIC) - CAST({alias}.previous AS NUMERIC) '
+            f"+ CASE WHEN {alias}.old_meter_used = '' THEN 0 ELSE CAST({alias}.old_meter_used AS NUMERIC) END)")
 
 
 def water_lines(usage, brackets):

@@ -101,12 +101,13 @@ def load_readings(c, query):
         if not c.scalar('SELECT 1 FROM phases WHERE code = ?', (phase,)):
             raise UserError('Choose a phase code from the list, or all.')
         clause, params = ' AND p.code = ?', (phase,)
-    rows = c.all('SELECT a.account_no, a.name, p.code AS phase, r.previous, r.present, r.read_on, r.flag FROM readings r '
+    rows = c.all('SELECT a.account_no, a.name, p.code AS phase, r.previous, r.present, r.old_meter_used, '
+                 'r.read_on, r.flag FROM readings r '
                  'JOIN accounts a ON a.id = r.account_id JOIN phases p ON p.id = a.phase_id '
                  f'WHERE r.period = ? AND {billing.READ}{clause} ORDER BY p.code, a.account_no', (period,) + params)
     return (f'readings-{period}', ['Account no.', 'Name', 'Phase', 'Previous', 'Present', 'Used (m3)', 'Date read', 'Flag'],
             [[r['account_no'], r['name'], r['phase'], Decimal(r['previous']), Decimal(r['present']),
-              Decimal(r['present']) - Decimal(r['previous']), r['read_on'] or '', r['flag']] for r in rows])
+              billing.reading_usage(r), r['read_on'] or '', r['flag']] for r in rows])
 
 
 def load_bills(c, query):

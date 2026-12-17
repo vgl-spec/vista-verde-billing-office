@@ -212,10 +212,10 @@ def load_reading_context(c, account_ids, period):
     for meter in c.all('SELECT id, account_id, meter_no, start_reading, installed_on FROM meters '
                        f"WHERE removed_on IS NULL AND account_id IN ({marks}) ORDER BY COALESCE(installed_on, ''), id", ids):
         ctx['meters'][meter['account_id']] = meter  # newest installed meter wins
-    for row in c.all('SELECT r.account_id, r.previous, r.present FROM readings r '
+    for row in c.all('SELECT r.account_id, r.previous, r.present, r.old_meter_used FROM readings r '
                      f'WHERE r.period < ? AND r.period >= ? AND {READ} AND r.account_id IN ({marks})',
                      (period, statements.add_months(period, -3)) + ids):
-        ctx['history'][row['account_id']].append(Decimal(row['present']) - Decimal(row['previous']))
+        ctx['history'][row['account_id']].append(billing.reading_usage(row))
     ctx['bills'] = {r['account_id']: r for r in c.all(
         f"SELECT id, account_id, status FROM bills WHERE period = ? AND status <> 'cancelled' AND account_id IN ({marks})",
         (period,) + ids)}
@@ -827,9 +827,13 @@ def edit_reading_page(req):
         typed_by = c.scalar('SELECT display_name FROM users WHERE id = ?', (current['entered_by'],)) if current['entered_by'] else None
     bill = ctx['bills'].get(account['id'])
     used = Decimal(current['present']) - Decimal(current['previous'])
+    old_meter = [(f"Meter taken off, {m['meter_no'] or 'no number'}",
+                  f"{m['previous']} to {m['present']} ({format_reading(Decimal(m['present']) - Decimal(m['previous']))} m³, billed with this month)")
+                 for m in billing.old_meters(current)]
     facts = ui.facts([
         ('Homeowner', ui.raw(f'<a href="/accounts/{ui.esc(account["id"])}">{ui.esc(account["name"])}</a>')),
         ('Account no.', ui.copyable(account['account_no'])), ('Meter no.', _meter_no(ctx, account['id']) or '—'),
+        *old_meter,
         ('Previous reading', current['previous']), ('Saved present reading', current['present']),
         ('Used', f'{format_reading(used)} m³'), ('Flag', current['flag'].capitalize() or '—'),
         ('Typed by', f"{typed_by or '—'} · {db.office_minute(current['entered_at'])}"),
@@ -942,10 +946,12 @@ def meter_page(req):
         account = _load_account(c, req.query.get('account', ''))
         period = billing.current_period(c)
         ctx = load_reading_context(c, [account['id']], period)
+    old_final = _old_meter_field(ctx, account['id'])
     fields = ui.join([
         ui.raw(f'<input type="hidden" name="account_id" value="{ui.esc(account["id"])}">'),
         ui.facts([('Homeowner', f"{account['name']} ({account['account_no']})"), ('Old meter', _meter_no(ctx, account['id']) or '—'),
                   ('Old meter’s last reading', previous_reading(ctx, account['id']) or '—')]),
+        old_final,
         ui.field('New meter number', 'meter_no'),
         ui.field('New meter’s starting reading', 'start_reading', value='0', attrs='inputmode="decimal"',
                  hint='The number on the new meter when it was installed (often 0).'),
@@ -975,6 +981,7 @@ def replace_meter(req, c):
         raise UserError('This homeowner already has an issued bill for this month. Cancel it first.')
     if present is not None and Decimal(present) < Decimal(start):
         raise UserError('The present reading cannot be lower than the new meter’s starting reading.')
+    old_meter = _old_meter_reading(req, ctx, account['id'], present)
     old = ctx['meters'].get(account['id'])
     if old:
         c.update('meters', old['id'], {'removed_on': installed_on})
@@ -983,11 +990,12 @@ def replace_meter(req, c):
     reading_id, reading_before = None, None
     if present is not None:
         values = {'meter_id': meter_id, 'previous': start, 'present': present, 'read_on': installed_on,
-                  'flag': 'meter replaced', 'entered_by': req.user['id'], 'entered_at': db.now()}
+                  'flag': 'meter replaced', 'entered_by': req.user['id'], 'entered_at': db.now(), **old_meter}
         existing = ctx['current'].get(account['id']) or ctx['taken_back'].get(account['id'])
         if existing:
             reading_id = existing['id']
-            reading_before = {k: existing[k] for k in ('meter_id', 'previous', 'present', 'read_on', 'flag')}
+            reading_before = {k: existing[k] for k in ('meter_id', 'previous', 'present', 'read_on', 'flag',
+                                                       'old_meter_used', 'old_meters')}
             c.update('readings', existing['id'], values)
         else:
             reading_id = c.insert('readings', {'account_id': account['id'], 'period': period, **values})
@@ -997,8 +1005,52 @@ def replace_meter(req, c):
     audit.log(c, req.user, 'meter.replace', 'account', account['id'],
               {'meter_no': old['meter_no'] if old else '', 'old_meter_id': old['id'] if old else None, 'reading_row': reading_before},
               {'meter_no': meter_no, 'start_reading': start, 'installed_on': installed_on, 'present': present,
-               'new_meter_id': meter_id, 'reading_id': reading_id})
+               'new_meter_id': meter_id, 'reading_id': reading_id, **old_meter})
     return Redirect('/cycle/readings', ('success', f"New meter {meter_no} saved for {account['name']}."))
+
+
+def _is_second_this_month(ctx, account_id):
+    """This month's reading already comes from a replacement: the meter now on the house was put in this month."""
+    current = ctx['current'].get(account_id)
+    return current is not None and current['flag'] == 'meter replaced'
+
+
+def _old_meter_field(ctx, account_id):
+    """The box for the final reading of the meter coming off. The first replacement of a month needs it; a second one in the
+    same month leaves it optional, since saving again is also how a mistyped new meter is put right."""
+    old_from, old_no = previous_reading(ctx, account_id), _meter_no(ctx, account_id) or 'the old meter'
+    if old_from is None:
+        return ''
+    if _is_second_this_month(ctx, account_id):
+        return ui.field(f'Final reading of meter {old_no} (only if it is being taken off too)', 'old_meter_final', required=False,
+                        attrs='inputmode="decimal"',
+                        hint=f'Meter {old_no} was put in this month. If it is now replaced again, type the number it shows: its water '
+                             f'from {old_from} is billed too. Leave blank if you are only correcting the new meter’s details.')
+    current = ctx['current'].get(account_id)
+    return ui.field('Old meter’s final reading', 'old_meter_final', value=current['present'] if current else '', attrs='inputmode="decimal"',
+                    hint=f'The number on the old meter when it was taken off. Its water from {old_from} is billed with the new meter’s '
+                         f'(the office’s “old meter + new meter”). Type {old_from} if it did not move.')
+
+
+def _old_meter_reading(req, ctx, account_id, present):
+    """readings.old_meter_used / old_meters for the replacement: the last m³ of the meter coming off are billed with the
+    new meter's (Jorell, 2026-12-17: Excel bills "OLD METER 22 CUM + NEW METER 25 CUM = 47"). {} keeps what is saved."""
+    old_from = previous_reading(ctx, account_id)
+    if old_from is None:
+        return {}
+    second = _is_second_this_month(ctx, account_id)
+    if second and not req.form.get('old_meter_final', '').strip():
+        return {}
+    final = req.reading('old_meter_final', 'Old meter’s final reading')
+    if Decimal(final) < Decimal(old_from):
+        raise UserError(f'The final reading of the meter taken off cannot be lower than where it started this month ({old_from}).')
+    earlier = billing.old_meters(ctx['current'][account_id]) if second else []
+    if Decimal(final) == Decimal(old_from):
+        return {} if second else billing.old_meter_columns([])
+    if present is None:
+        raise UserError('Type the present reading on the new meter too: the water of the meter taken off is billed with it.')
+    taken_off = {'meter_no': _meter_no(ctx, account_id) or '', 'previous': old_from, 'present': final}
+    return billing.old_meter_columns(earlier + [taken_off])
 
 
 # --- bills: building -------------------------------------------------------------------------------------
@@ -1047,7 +1099,7 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
     balance; of the dues paid ahead in it (`dues_credit_cents`) only this bill's dues come off (ledger.dues_not_on_statement).
 
     `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it."""
-    calc = billing.calculate(reading['previous'], reading['present'], billing.plan_config(plan), account['category'])
+    calc = billing.calculate_reading(reading, billing.plan_config(plan), account['category'])
     dues_rate = int(settings['dues_cents'])
     dues = dues_rate * dues_months
     loss = system_loss_line(calc.usage, bulk)
@@ -1060,6 +1112,9 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
         'dues_months': dues_months, 'dues_rate_cents': dues_rate, 'other_lines': other_lines,
         'system_loss': loss,
     }
+    if reading['old_meter_used'] != '':
+        detail['old_meters'] = [{**m, 'usage': format_reading(Decimal(m['present']) - Decimal(m['previous']))}
+                                for m in billing.old_meters(reading)]
     if average:
         detail['average'] = {'m3': average['m3'], 'basis': average['basis']}
     return {
@@ -1076,7 +1131,7 @@ def carried_average(detail, reading):
     average = detail.get('average')
     if not average or reading['flag'] != AVERAGE_FLAG:
         return None
-    if Decimal(reading['present']) - Decimal(reading['previous']) != Decimal(average['m3']):
+    if billing.reading_usage(reading) != Decimal(average['m3']):
         return None
     return average
 
@@ -1509,10 +1564,10 @@ def average_suggestion(c, bill):
 
     The office's Excel may have averaged more months, so the form says the typed number is what counts."""
     rows = c.all(
-        f'SELECT r.period, r.previous, r.present FROM readings r WHERE r.account_id = ? AND r.period < ? AND {READ} '
-        'AND r.flag NOT IN (?, ?) ORDER BY r.period DESC LIMIT ?',
+        f'SELECT r.period, r.previous, r.present, r.old_meter_used FROM readings r '
+        f'WHERE r.account_id = ? AND r.period < ? AND {READ} AND r.flag NOT IN (?, ?) ORDER BY r.period DESC LIMIT ?',
         (bill['account_id'], bill['period'], AVERAGE_FLAG, PREVIOUS_ONLY_FLAG, AVERAGE_MONTHS))
-    used = [(r['period'], Decimal(r['present']) - Decimal(r['previous'])) for r in reversed(rows)]
+    used = [(r['period'], billing.reading_usage(r)) for r in reversed(rows)]
     used = [(period, m3) for period, m3 in used if m3 >= 0]
     if not used:
         return '', ''

@@ -55,10 +55,11 @@ class Unbilled:
     period: str
     previous: str
     present: str
+    old_meter_used: Decimal = Decimal(0)   # a meter replaced that month: the old meter's last m³
 
     @property
     def used(self):
-        return f'{Decimal(self.present) - Decimal(self.previous):f}'
+        return f'{Decimal(self.present) - Decimal(self.previous) + self.old_meter_used:f}'
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,8 @@ def load(c, account_id):
         'b.statement_no, b.detail AS bill_detail, u.display_name AS posted_by '
         'FROM ledger_entries l LEFT JOIN payments p ON p.id = l.payment_id LEFT JOIN bills b ON b.id = l.bill_id '
         'LEFT JOIN users u ON u.id = l.created_by WHERE l.account_id = ? ORDER BY l.posted_on, l.created_at, l.id', (account_id,))
-    readings = c.all(f'SELECT r.period, r.previous, r.present FROM readings r WHERE r.account_id = ? AND {billing.READ} '
+    readings = c.all(f'SELECT r.period, r.previous, r.present, r.old_meter_used FROM readings r '
+                     f'WHERE r.account_id = ? AND {billing.READ} '
                      'ORDER BY r.period', (account_id,))
     bill_ids = [row['id'] for row in c.all("SELECT id FROM bills WHERE account_id = ? AND status = 'issued'", (account_id,))]
     batch = c.one("SELECT b.filename, b.period FROM import_rows r JOIN import_batches b ON b.id = r.batch_id "
@@ -161,7 +163,7 @@ def unbilled_months(readings, billed_periods, charged, excel_through):
         return []
     newest = max(billed_periods)
     oldest = excel_through or min(billed_periods)
-    return [Unbilled(r['period'], r['previous'], r['present']) for r in readings
+    return [Unbilled(r['period'], r['previous'], r['present'], billing.old_meter_usage(r)) for r in readings
             if oldest < r['period'] < newest and r['period'] not in billed_periods and r['period'] not in charged]
 
 

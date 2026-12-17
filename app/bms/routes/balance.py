@@ -63,7 +63,8 @@ def unbilled_by_account(c):
     accounts = c.all(f'SELECT a.id, a.account_no, a.name, p.name AS phase_name, p.code FROM accounts a '
                      f'JOIN phases p ON p.id = a.phase_id WHERE {LISTED} ORDER BY p.code, a.account_no')
     readings, billed, entries, through = defaultdict(list), defaultdict(set), defaultdict(list), {}   # through: workbook month
-    for row in c.all(f'SELECT r.account_id, r.period, r.previous, r.present FROM readings r WHERE {billing.READ} ORDER BY r.period'):
+    for row in c.all(f'SELECT r.account_id, r.period, r.previous, r.present, r.old_meter_used '
+                     f'FROM readings r WHERE {billing.READ} ORDER BY r.period'):
         readings[row['account_id']].append(row)
     for row in c.all("SELECT account_id, period FROM bills WHERE status = 'issued'"):
         billed[row['account_id']].add(row['period'])

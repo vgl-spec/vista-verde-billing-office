@@ -469,11 +469,10 @@ def _filter_query(phase_id, search, **more):
 
 def _usage_order(months):
     read = billing.READ.replace('r.', 'u.')
-    used = ('(SELECT CAST(u.present AS NUMERIC) - CAST(u.previous AS NUMERIC) FROM readings u '
-            f'WHERE u.account_id = a.id AND u.period = ? AND {read})')
+    used = f"(SELECT {billing.usage_sql('u')} FROM readings u WHERE u.account_id = a.id AND u.period = ? AND {read})"
     return {'account': 'a.account_no', 'name': 'LOWER(a.name)',
             **{f'm{i}': (used, (month,)) for i, month in enumerate(months)},
-            'avg': ('(SELECT AVG(CAST(u.present AS NUMERIC) - CAST(u.previous AS NUMERIC)) FROM readings u '
+            'avg': (f"(SELECT AVG({billing.usage_sql('u')}) FROM readings u "
                     f'WHERE u.account_id = a.id AND u.period >= ? AND u.period <= ? AND {read})', (months[0], months[-1])),
             'flag': (f"(SELECT NULLIF(u.flag, '') FROM readings u WHERE u.account_id = a.id AND u.period = ? AND {read})", (months[-1],))}
 
@@ -663,7 +662,8 @@ def consumption_report(req):
             raise NotFound('That billing month is not valid.')
         settings = statements.office_settings(c)
         rows = c.all(
-            'SELECT a.phase_id, r.previous, r.present FROM readings r JOIN accounts a ON a.id = r.account_id '
+            'SELECT a.phase_id, r.previous, r.present, r.old_meter_used '
+            'FROM readings r JOIN accounts a ON a.id = r.account_id '
             f'WHERE r.period = ? AND {billing.READ}',
             (period,))
         phases = load_phases(c, water=True)
@@ -678,7 +678,7 @@ def consumption_report(req):
     per_phase = defaultdict(lambda: [0, Decimal(0)])
     for row in rows:
         per_phase[row['phase_id']][0] += 1
-        per_phase[row['phase_id']][1] += Decimal(row['present']) - Decimal(row['previous'])
+        per_phase[row['phase_id']][1] += billing.reading_usage(row)
     table_rows, bars, total_m3, total_cost, total_billed = [], [], Decimal(0), 0, 0
     for phase in phases:  # every phase in the database, in the office's order; phases with no readings are skipped
         if phase['id'] not in per_phase:
@@ -765,9 +765,10 @@ def usage_report(req):
         used = {}
         if accounts:
             marks = ', '.join('?' for _ in accounts)
-            for r in c.all('SELECT r.account_id, r.period, r.previous, r.present, r.flag FROM readings r '
+            for r in c.all('SELECT r.account_id, r.period, r.previous, r.present, r.old_meter_used, r.flag '
+                           'FROM readings r '
                            f'WHERE r.period >= ? AND r.period <= ? AND {billing.READ} AND r.account_id IN ({marks})', (months[0], period) + tuple(a['id'] for a in accounts)):
-                used[(r['account_id'], r['period'])] = (Decimal(r['present']) - Decimal(r['previous']), r['flag'])
+                used[(r['account_id'], r['period'])] = (billing.reading_usage(r), r['flag'])
     rows = []
     for a in accounts:
         cells = [used.get((a['id'], m)) for m in months]
