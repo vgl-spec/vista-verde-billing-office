@@ -1273,6 +1273,7 @@ def bills_page(req):
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
         unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
         maynilad = billing.get_bulk_water(c, period)
+        progress = None if account else phase_progress(c, period)
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
@@ -1281,7 +1282,10 @@ def bills_page(req):
         confirm='' if account else f'Make the draft bills of {statements.month_label(period)} for everyone with a reading? '
                                    'Nothing is charged until they are issued.')
     query.update(sort.params)
-    print_link = ui.button_link('/cycle/bills/print?' + urlencode({'period': period}), 'Print issued statements', kind='secondary')
+    chosen_phase = next((p for p in phases if p['id'] == phase_id), None)
+    print_link = ui.button_link('/cycle/bills/print?' + urlencode({'period': period, **({'phase': phase_id} if chosen_phase else {})}),
+                                f"Print issued statements of {chosen_phase['name']}" if chosen_phase else 'Print issued statements',
+                                kind='secondary')
     lead = f"{statements.month_label(period)}" + (f" · {account['name']} ({account['account_no']})" if account else '')
     # Opened from a homeowner's "Make bill" button: lead back to that homeowner.
     crumbs = [('Homeowners', '/accounts'), (account['name'], f"/accounts/{account_id}"), 'Bills'] if account else [CYCLE_CRUMB, 'Bills']
@@ -1298,6 +1302,8 @@ def bills_page(req):
                                action=ui.button_link('/payments/to-settle', 'Choose the homeowners', kind='secondary')))
     if summary['drafts'] and billing.bulk_missing(maynilad):
         parts.append(_no_system_loss_notice(maynilad, period, req.user))
+    if progress and len(progress) > 1:
+        parts.append(_phase_progress_section(progress, period, phase_id))
     if summary['to_make']:
         parts.append(ui.section('Step 1 · Make draft bills', make_form))
     if not account:
@@ -1323,6 +1329,50 @@ def _no_system_loss_notice(maynilad, period, user):
                      'Complete the figures before issuing.', 'warn',
                      action=ui.button_link(f'/admin/maynilad?period={period}', 'Open the Maynilad bill', kind='secondary')
                      if user['role'] == 'admin' else '')
+
+
+def phase_progress(c, period):
+    """Where each water phase stands in the month's billing, so whoever does a phase can print its statements as soon
+    as they are issued instead of waiting for the whole village. One grouped query per count, never one per phase."""
+    def per_phase(sql, params=()):
+        return {row['phase_id']: row['n'] for row in c.all(sql, params)}
+    homeowners = per_phase(f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} GROUP BY a.phase_id')
+    not_read = per_phase(
+        f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} AND NOT EXISTS '
+        f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {READ}) GROUP BY a.phase_id', (period,))
+    no_bill = per_phase(
+        f"SELECT a.phase_id, COUNT(*) AS n FROM readings r JOIN accounts a ON a.id = r.account_id WHERE r.period = ? AND {READ} "
+        f"AND a.status <> 'closed' AND {billing.HAS_WATER} AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.account_id = r.account_id "
+        "AND b.period = r.period AND b.status <> 'cancelled') GROUP BY a.phase_id", (period,))
+    bills = {}
+    for row in c.all("SELECT a.phase_id, b.status, COUNT(*) AS n FROM bills b JOIN accounts a ON a.id = b.account_id "
+                     "WHERE b.period = ? AND b.status IN ('draft', 'issued') GROUP BY a.phase_id, b.status", (period,)):
+        bills[(row['phase_id'], row['status'])] = row['n']
+    rows = []
+    for phase in load_phases(c):
+        pid = phase['id']
+        row = {'id': pid, 'name': phase['name'], 'not_read': not_read.get(pid, 0), 'no_bill': no_bill.get(pid, 0),
+               'drafts': bills.get((pid, 'draft'), 0), 'issued': bills.get((pid, 'issued'), 0)}
+        if homeowners.get(pid) or row['drafts'] or row['issued']:
+            rows.append(row)
+    return rows
+
+
+def _phase_progress_section(progress, period, chosen):
+    rows = []
+    for p in progress:
+        done = p['issued'] and not (p['not_read'] or p['no_bill'] or p['drafts'])
+        state = ui.pill('All issued', 'success') if done else ui.pill('Not done yet', 'neutral')
+        show = ui.button_link('/cycle/bills?' + urlencode({'period': period, 'phase': p['id']}),
+                              'Showing' if p['id'] == chosen else 'Show bills', kind='secondary')
+        printed = ui.button_link('/cycle/bills/print?' + urlencode({'period': period, 'phase': p['id']}),
+                                 f"Print {p['issued']:,} issued", kind='primary' if done else 'secondary') if p['issued'] else ''
+        rows.append([p['name'], f"{p['not_read']:,}", f"{p['no_bill']:,}", f"{p['drafts']:,}", f"{p['issued']:,}", state,
+                     ui.raw(f'<span class="btn-row">{show}{printed}</span>')])
+    table = ui.table(['Phase', 'Not read yet', 'Read, no bill yet', 'Drafts to check', 'Issued', 'Status', ''], rows,
+                     numeric_cols=(1, 2, 3, 4), keys=[p['id'] for p in progress], fixed_order=True)
+    return ui.section('Each phase', ui.raw(f'<div class="wide">{table}</div>'),
+                      lead='Print a phase’s statements once they are issued. The other phases do not have to be finished first.')
 
 
 def _issue_form(req, bills, period, sort, scopes, query):
@@ -1398,7 +1448,10 @@ def issue_bills(req, c):
     if scope not in ISSUE_SCOPES:
         raise UserError('Choose which bills to issue again.')
     ids = req.form_lists.get('bill[]', []) if scope == 'ticked' else _drafts_of_scope(req, c, period, scope)
-    back = '/cycle/bills?' + urlencode({'period': period})
+    # Whoever issues one phase stays on that phase's list, ready to print it.
+    phase_id = req.form.get('phase', 'all')
+    is_one_phase = phase_id in {p['id'] for p in load_phases(c)}
+    back = '/cycle/bills?' + urlencode({'period': period, **({'phase': phase_id} if is_one_phase else {})})
     if not ids:
         return Redirect(back, ('info', 'No bills were selected, so nothing was issued.'))
     if scope == 'ticked' and len(ids) > MAX_BILLS_PER_ISSUE or len(set(ids)) != len(ids):
@@ -1798,7 +1851,7 @@ def print_statements(req):
             ids = [part for part in raw_ids.split(',') if part]
             if len(ids) > MAX_PRINT_IDS or not all(_is_uuid(i) for i in ids):
                 raise NotFound('That list of bills is not valid.')
-        part_note = ''
+        part_note, title = '', 'Statements of account'
         if not raw_ids:
             # A whole month can exceed one printable page (Phase 1D alone is ~1,800 statements): print it in
             # numbered parts of MAX_PRINT_IDS, each telling the office which part it is and linking the next.
@@ -1807,6 +1860,9 @@ def print_statements(req):
                 raise NotFound('That billing month is not valid.')
             phase_id = req.query.get('phase', 'all')
             ids, total, part, parts = print_part(c, period, phase_id, _int_or(req.query.get('part'), 1))
+            phase_name = next((p['name'] for p in load_phases(c) if p['id'] == phase_id), '')
+            if phase_name:
+                title = f'Statements of account – {phase_name}'
             if parts > 1:
                 first = (part - 1) * MAX_PRINT_IDS + 1
                 part_note = ui.raw(f'<strong class="print-part">Part {part} of {parts}: statements {first:,} to {first + len(ids) - 1:,} '
@@ -1816,7 +1872,7 @@ def print_statements(req):
                     part_note += ui.raw(f' <a class="btn btn-secondary" href="/cycle/bills/print?{query}">After printing, open part {part + 1}</a>')
         models = statements.load_statements(c, ids)
         settings = statements.office_settings(c)
-    return _statement_document('Statements of account', models, settings, [CYCLE_CRUMB, BILLS_CRUMB, 'Print statements'], part_note)
+    return _statement_document(title, models, settings, [CYCLE_CRUMB, BILLS_CRUMB, 'Print statements'], part_note)
 
 
 @route('GET', '/cycle/bills/{id}/statement', roles=PRINT_ROLES)
