@@ -6,6 +6,7 @@ Entries are never edited or deleted: a correction posts a `reversal` that points
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from functools import lru_cache
 
 from . import UserError, db
@@ -43,6 +44,7 @@ _MONTH_NUMBERS = {name: number for number, name in enumerate(
     ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), start=1)}
 _MEMO_TRACE = re.compile(r'\(EXCEL (?:[^()]|\([^()]*\))*\)\s*$')   # where an imported balance came from; not part of its words
 _MEMO_MONTH = re.compile(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?(?:\s*\d{1,2}(?!\d))?(?:\s*,?\s*(20\d\d))?')
+_MEMO_KIND = re.compile(r'(WATER BILL|SYSTEM LOSS|PENALTY),', re.IGNORECASE)
 _MEMO_WATER_MONTH = re.compile(r'^WATER BILL, [A-Z]+ 20\d\d$')  # 'Water bill, September 2026': the month the period STARTED
 
 
@@ -199,6 +201,9 @@ def fifo_open_charges(entries):
     4. Untagged credits (payments recorded before tick boxes existed, adjustments) then pay whatever is still open,
        oldest first; penalties before principal within a period.
 
+    "Oldest first" is among the charges owed when the money came in. A charge added later takes only what is still unspent
+    then, even when it is for an older month (_pay_oldest).
+
     Reversed entries and their reversals cancel out and are skipped. Pure function over dicts with
     id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id and (optional) applies_to, part, pays_id.
     """
@@ -207,8 +212,8 @@ def fifo_open_charges(entries):
     charges = sorted((e for e in live if e['amount_cents'] > 0), key=_charge_order)
     remaining = {e['id']: e['amount_cents'] for e in charges}
 
-    # Credit is kept as pools of [credit entry id, cents still unspent], so what paid each charge can be told; the totals
-    # matched are those of spending each pool as one sum.
+    # Credit is kept as pools of [credit entry id, cents still unspent, when it came in], so what paid each charge can
+    # be told.
     paid = []
     targeted = defaultdict(list)
     kept = defaultdict(list)     # (purpose, month) -> money kept for that month's bill
@@ -225,7 +230,7 @@ def fifo_open_charges(entries):
                 paid.append((entry['id'], entry['pays_id'], applied))
         if not credit:
             continue
-        source = [entry['id'], credit]
+        source = [entry['id'], credit, _took_effect(entry)]
         if is_kept_for_month(entry):
             kept[entry['applies_to'], entry['period']].append(source)
         elif entry.get('part') == STATEMENT:
@@ -253,9 +258,9 @@ def fifo_open_charges(entries):
     open_charges = [OpenCharge(entry['id'], entry['kind'], charge_period(entry), entry['posted_on'], entry['memo'],
                                entry['amount_cents'], remaining[entry['id']], charge_purpose(entry))
                     for entry in charges if remaining[entry['id']]]
-    unspent = tuple((credit_id, purpose, cents) for purpose, pool in left_by_purpose.items() for credit_id, cents in pool)
-    unspent += tuple((credit_id, '', cents) for credit_id, cents in general)
-    credit_by_purpose = {purpose: total for purpose, pool in left_by_purpose.items() if (total := sum(cents for _, cents in pool))}
+    unspent = tuple((credit_id, purpose, cents) for purpose, pool in left_by_purpose.items() for credit_id, cents, _ in pool)
+    unspent += tuple((credit_id, '', cents) for credit_id, cents, _ in general)
+    credit_by_purpose = {purpose: total for purpose, pool in left_by_purpose.items() if (total := sum(cents for _, cents, _ in pool))}
     return Aging(open_charges, sum(cents for _, _, cents in unspent), credit_by_purpose, tuple(paid), unspent)
 
 
@@ -265,21 +270,27 @@ def is_kept_for_month(entry):
 
 
 def _pay_oldest(charges, remaining, pool, paid, is_payable):
-    """Spend the pool's credits, oldest first, on the payable charges, oldest first. Each match is added to `paid`;
-    what is left of the credits stays in `pool`."""
-    for entry in charges:
-        if not pool:
-            break
-        if not is_payable(entry):
-            continue
-        while pool and remaining[entry['id']]:
-            source = pool[0]
-            applied = min(source[1], remaining[entry['id']])
-            remaining[entry['id']] -= applied
-            source[1] -= applied
-            paid.append((source[0], entry['id'], applied))
+    """Spend the pool's credits, first received first, on the payable charges (`charges` is sorted oldest month first).
+    Each match is added to `paid`; what is left of the credits stays in `pool`.
+
+    A credit first pays the charges that were owed when it came in, oldest month first, then the later ones in the order
+    they were added. An old balance typed afterwards must not take back money that already paid something else
+    (office, 2026-12-17: an August system loss added by hand took over a November payment, so it read as paid and the
+    water bill went up by its amount)."""
+    payable = [entry for entry in charges if is_payable(entry) and remaining[entry['id']]]
+    pool.sort(key=lambda source: source[2])
+    for source in pool:
+        owed_then = [entry for entry in payable if _took_effect(entry) <= source[2]]
+        added_later = sorted((entry for entry in payable if _took_effect(entry) > source[2]), key=_took_effect)
+        for entry in owed_then + added_later:
             if not source[1]:
-                pool.pop(0)
+                break
+            applied = min(source[1], remaining[entry['id']])
+            if applied:
+                remaining[entry['id']] -= applied
+                source[1] -= applied
+                paid.append((source[0], entry['id'], applied))
+    pool[:] = [source for source in pool if source[1]]
 
 
 # --- which column of the office's daily sheet a charge belongs to ----------------------------------------
@@ -290,12 +301,19 @@ def water_part(charge, current_period):
     Current is the newest statement's month, Previous the month before it, Old everything earlier. System loss and
     penalties have columns of their own whatever their month. `charge` is an OpenCharge.
     """
-    words = _MEMO_TRACE.sub('', (charge.memo or '').upper()) if charge.kind == 'opening' else ''
+    words = old_balance_kind(_MEMO_TRACE.sub('', (charge.memo or '').upper())) if charge.kind == 'opening' else ''
     if charge.kind == 'system_loss' or 'LOSS' in words:
         return 'system_loss'
     if charge.kind == 'penalty' or 'PENALT' in words:
         return 'penalty'
     return month_part(charge.period, current_period)
+
+
+def old_balance_kind(memo):
+    """The words that say what an old balance is. A line that starts by naming its kind ("Water bill, see penalty letter,
+    October 2026") is that kind whatever its note says; any other line is told by all its words."""
+    named = _MEMO_KIND.match(memo)
+    return named.group(1) if named else memo
 
 
 def month_part(period, current_period):
@@ -340,6 +358,19 @@ def month_before(period):
 def month_after(period):
     year, month = int(period[:4]), int(period[5:])
     return f'{year + (month == 12):04d}-{month % 12 + 1:02d}'
+
+
+def _took_effect(entry):
+    """When a ledger line counts from, in UTC: the moment it was saved, or the start of its own day when it was saved on
+    another one. A receipt typed days later came in on its day, and a charge the office back-dates to a receipt
+    (cashier.settle_off_statement) was owed on that day, so the receipt pays it."""
+    start, end = _office_day_bounds(entry['posted_on'])
+    return entry['created_at'] if start <= entry['created_at'] < end else start
+
+
+@lru_cache(maxsize=4096)
+def _office_day_bounds(day):
+    return db.office_day_start(day), db.office_day_start((date.fromisoformat(day) + timedelta(days=1)).isoformat())
 
 
 def _charge_order(entry):

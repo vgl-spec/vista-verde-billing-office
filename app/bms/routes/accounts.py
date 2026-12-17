@@ -608,7 +608,8 @@ def _adjust_section(req, account):
     fields = ui.join([
         ui.select('What to do', 'direction', ADJUST_DIRECTIONS),
         ui.select('Which part of the balance', 'adjust_part', [('', 'Choose the part'), *ADJUST_PARTS.items()],
-                  hint='Water bill is paid on the Water Bills tab, monthly dues on the Monthly Dues tab.'),
+                  hint='A raised water bill is owed as Current. For a system loss, a penalty or an older month, use '
+                       'Add an old balance instead.'),
         ui.field('Amount', 'amount', attrs='inputmode="decimal" autocomplete="off"'),
         ui.reason(hint='Required, kept in the activity log. For example: board approved waiver of Sep penalty.'),
     ])
@@ -700,8 +701,7 @@ def add_old_balance(req, c):
     if 'old_bill' not in req.form and 'old_month' in req.form:
         # A page opened before the update: its month was free text, which is how October became November.
         raise UserError('This page is from before the update. Open the homeowner again and choose the bill from the list.')
-    bills = dict(old_bill_months(c))
-    period = req.choice('old_bill', bills, 'bill month')
+    period = req.choice('old_bill', dict(old_bill_months(c)), 'bill month')
     amount = req.pesos('amount', 'Amount')
     if amount <= 0:
         raise UserError('The amount must be more than zero.')
@@ -713,9 +713,11 @@ def add_old_balance(req, c):
     entry_id = ledger.post(c, account['id'], 'opening', amount, period=period, memo=memo, user=req.user, applies_to=purpose)
     audit.log(c, req.user, 'account.adjust', 'account', account['id'], None,
               {'amount_cents': amount, 'reason': reason, 'ledger_entry': entry_id, 'old_balance': memo})
-    column = bills[period].split(': ')[-1] if kind in ('water', 'other') else words
-    return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}. '
-                                                              f'At the cashier it is paid as {column}.'))
+    charge = next((ch for ch in ledger.aging(c, account['id']).open_charges if ch.entry_id == entry_id), None)
+    owed = charge.open_cents if charge else 0
+    column = f" At the cashier it is paid as {ledger.WATER_PARTS[ledger.water_part(charge, cashier.statement_period(c))]}." if charge else ''
+    ahead = f' {ui.money(amount - owed)} of it was paid at once by money this homeowner had paid ahead.' if owed < amount else ''
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Old balance added: {memo}, {ui.money(amount)}.{ahead}{column}'))
 
 
 def _add_old_dues(req, c, account):

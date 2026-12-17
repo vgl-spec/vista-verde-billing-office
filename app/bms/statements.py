@@ -188,7 +188,8 @@ def prior_line(charge):
         return f'{_PRIOR_KIND_WORDS[charge.kind]}, {charge_month(charge)}'
     memo = EXCEL_TRACE.sub('', charge.memo or '')
     if charge.kind == 'opening':
-        return next((words for pattern, words in _OLD_BALANCE_WORDS if pattern.search(memo)), memo or KIND_LABELS['opening'])
+        kind = ledger.old_balance_kind(memo)
+        return next((words for pattern, words in _OLD_BALANCE_WORDS if pattern.search(kind)), memo or KIND_LABELS['opening'])
     return describe_open_charge(charge)
 
 
