@@ -88,6 +88,72 @@ def _usage(row):
     return billing.reading_usage(row)
 
 
+# --- one month: the homeowners' side of the system loss --------------------------------------------------------
+
+@dataclass(frozen=True)
+class MonthUse:
+    """What the homeowners of every water phase used (m³) and are charged for water (centavos) in one billing month: the
+    HOA side of the system loss, which is the Maynilad bill less these (Jorell, 2026-12-18). phases: [{'code', 'name', 'm3',
+    'cents', 'readings', 'not_read', 'without'}]. `waiting` says, in words, why the totals are not final yet; empty = final."""
+    phases: list
+    m3: Decimal
+    cents: int
+    waiting: list
+
+
+def month_use(c, period):
+    """The month's totals per phase, worked out the same way as the yearly sheet (`year_sheet`): two grouped reads, never one
+    query per homeowner. Not final while a homeowner on water is not read, or a reading has no water amount yet (type to check):
+    the m³ or the pesos would be short, and the loss charged to every homeowner too high."""
+    rows = c.all(_ROWS_SQL.format(extra='', joins='') + 'AND r.period = ?', (period,))
+    plan = month_plan(c, period)
+    phases = load_phases(c, water=True)
+    # A homeowner added after the month's reading day (a new connection) was not there to be read that month.
+    not_read = {row['phase_id']: row['n'] for row in c.all(
+        f'SELECT a.phase_id, COUNT(*) AS n FROM accounts a WHERE {billing.ON_WATER} AND a.created_at < ? AND NOT EXISTS '
+        f'(SELECT 1 FROM readings r WHERE r.account_id = a.id AND r.period = ? AND {billing.READ}) GROUP BY a.phase_id',
+        ((statements.day_in(period, READING_DAY) + timedelta(days=1)).isoformat(), period))}
+    cells = {phase['id']: {'code': phase['code'], 'name': phase['name'], 'm3': Decimal(0), 'cents': 0, 'readings': 0,
+                           'not_read': not_read.get(phase['id'], 0), 'without': 0} for phase in phases}
+    for row in rows:
+        cell = cells.get(row['phase_id'])
+        if cell is None:
+            continue    # a phase with no HOA water
+        cell['readings'] += 1
+        cell['m3'] += _usage(row)
+        cents, _ = water_amount(row, plan)
+        if cents is not None:
+            cell['cents'] += cents
+        elif row['status'] != 'closed':     # a closed home is never billed: its water is lost water, not waiting
+            cell['without'] += 1
+    shown = [cell for cell in (cells[phase['id']] for phase in year_sheets.in_office_order(phases))
+             if cell['readings'] or cell['not_read']]
+    waiting = [f"{cell['name']}: {cell['not_read']:,} homeowner{'s' if cell['not_read'] != 1 else ''} not read yet"
+               for cell in shown if cell['not_read']]
+    waiting += [f"{cell['name']}: {cell['without']:,} reading{'s' if cell['without'] != 1 else ''} with no water amount yet (type to check)"
+                for cell in shown if cell['without']]
+    if not shown:
+        waiting.append('No phase has readings for this month yet')
+    return MonthUse(shown, sum((cell['m3'] for cell in shown), Decimal(0)), sum(cell['cents'] for cell in shown), waiting)
+
+
+def worked_out_loss(figures, use):
+    """(m³, centavos) of the system loss: the Maynilad bill less what the homeowners used and are charged. None while the
+    homeowners' totals are not final or the Maynilad bill and its m³ are not typed yet."""
+    figures = figures or {}
+    if use.waiting or figures.get('maynilad_bill_cents') is None or figures.get('maynilad_m3') is None:
+        return None
+    return Decimal(figures['maynilad_m3']) - use.m3, int(figures['maynilad_bill_cents']) - use.cents
+
+
+def saved_loss(figures):
+    """(m³, centavos) of the system loss saved for the month, or None."""
+    figures = figures or {}
+    if figures.get('loss_m3') is None or figures.get('loss_cents') is None:
+        return None
+    return Decimal(figures['loss_m3']), int(figures['loss_cents'])
+
+
 # --- the year ---------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)

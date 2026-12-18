@@ -38,6 +38,7 @@ BILL_STATUS = {
 BILL_SORT_COLUMNS = {1: 'account', 2: 'name', 3: 'flag', 4: 'water', 5: 'other', 6: 'previous', 7: 'due', 8: 'status'}
 BILL_ORDER = {
     'account': 'a.account_no', 'name': 'LOWER(a.name)', 'flag': "COALESCE(r.flag, '')", 'water': 'b.water_cents',
+    # NOTE: a draft is sorted by the balance stored when it was made; the list shows today's (statement_priors).
     'other': 'b.dues_cents + b.other_cents', 'previous': 'b.prior_balance_cents',
     'due': 'b.prior_balance_cents + b.total_cents', 'status': 'b.status',
 }
@@ -1307,16 +1308,18 @@ def bills_page(req):
         pages = max(1, math.ceil(total / BILL_PAGE_SIZE))
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
         bills = c.all(
-            'SELECT b.id, b.status, b.statement_no, b.water_cents, b.dues_cents, b.other_cents, b.total_cents, '
+            'SELECT b.id, b.account_id, b.status, b.statement_no, b.water_cents, b.dues_cents, b.other_cents, b.total_cents, '
             "b.prior_balance_cents, a.account_no, a.name, COALESCE(r.flag, '') AS flag "
             'FROM bills b JOIN accounts a ON a.id = b.account_id LEFT JOIN readings r ON r.id = b.reading_id '
             f"WHERE b.period = ? AND b.status <> 'cancelled'{only}{search_sql} "
             f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + search_params + order_params + (BILL_PAGE_SIZE, (page - 1) * BILL_PAGE_SIZE))
+        priors = statement_priors(c, bills)
         scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
         unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
         misused = len({row.account_id for find in (september_dues.find, early_receipts.find) for row in find(c)}) if req.user['role'] == 'admin' else 0
         maynilad = billing.get_bulk_water(c, period)
+        loss_notice = _system_loss_notice(c, maynilad, period, req.user) if summary['drafts'] else ''
         progress = None if account else phase_progress(c, period)
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
@@ -1348,8 +1351,7 @@ def bills_page(req):
         parts.append(ui.notice(f'{misused:,} homeowner{" has a receipt" if misused == 1 else "s have receipts"} of November 1 to 20 that the system used for '
                                'the wrong month or balance. The next statement would be wrong. Check them before issuing.', 'warn',
                                action=ui.button_link('/accounts/november-receipts', 'Check them', kind='secondary')))
-    if summary['drafts'] and billing.bulk_missing(maynilad):
-        parts.append(_no_system_loss_notice(maynilad, period, req.user))
+    parts.append(loss_notice)
     if progress and len(progress) > 1:
         parts.append(_phase_progress_section(progress, period, phase_id))
     if summary['to_make']:
@@ -1359,7 +1361,7 @@ def bills_page(req):
                                 _status_select('Status', 'status', BILL_STATUS, status)])
         parts.append(_filter_form('/cycle/bills', phases, phase=phase_id, search=search, hidden=sort.params,
                                   extra=bill_filters, filtered=status != 'all'))
-    parts.append(ui.section('Step 2 · Check and issue', _issue_form(req, bills, period, sort, scopes, query) if bills else ui.empty(
+    parts.append(ui.section('Step 2 · Check and issue', _issue_form(req, bills, priors, period, sort, scopes, query) if bills else ui.empty(
         'No bill matches these filters.' if search or len(query) > 1 else 'No bills yet for this month. Enter readings, then make draft bills.'),
         lead='Flagged readings are listed first and are not ticked: open them before issuing. '
              'Zero-use bills are issued by an administrator.'))
@@ -1368,13 +1370,32 @@ def bills_page(req):
                     live=('bills', 'readings', 'ledger_entries', 'accounts'))
 
 
-def _no_system_loss_notice(maynilad, period, user):
-    """Issuing is final, and a month saved with figures missing (or not saved) puts no system loss on its bills."""
+def _system_loss_notice(c, maynilad, period, user):
+    """Issuing is final, and a bill issued without its system loss (or with a loss worked out before a reading changed)
+    keeps it. '' when the month's system loss is in and still agrees with the readings."""
+    # NOTE: phase_totals imports this module, so it is imported here, when the page is drawn.
+    from . import phase_totals
     month = statements.month_label(period)
-    why = (f'The Maynilad figures of {month} are not complete. Still missing: {", ".join(billing.bulk_missing(maynilad))}.' if maynilad
-           else f'The Maynilad bill of {month} is not entered yet.')
-    return ui.notice(f'{why} These drafts have no system loss, and a bill already issued does not get it later. '
-                     'Complete the figures before issuing.', 'warn',
+    use = phase_totals.month_use(c, period) if maynilad else None
+    worked = phase_totals.worked_out_loss(maynilad, use) if use else None
+    if not billing.bulk_missing(maynilad):
+        if worked is None or worked == phase_totals.saved_loss(maynilad):
+            return ''
+        why = (f'The system loss saved for {month} is not what the readings give now (a reading changed after it was worked out). '
+               'An administrator opens the Maynilad bill and presses Save to work it out again.')
+    elif not maynilad:
+        why = f'The Maynilad bill of {month} is not entered yet.'
+    elif worked is not None:
+        why = (f'Every phase of {month} is read. An administrator opens the Maynilad bill and presses Save to work out the '
+               'system loss.')
+    elif worked is None and use.waiting and maynilad.get('maynilad_bill_cents') is not None and maynilad.get('maynilad_m3') is not None:
+        why = (f'The system loss of {month} is worked out once every phase is read. Waiting for: {"; ".join(use.waiting)}.')
+    else:
+        why = f'The Maynilad figures of {month} are not complete. Still missing: {", ".join(billing.bulk_missing(maynilad))}.'
+    stale = not billing.bulk_missing(maynilad)
+    after = ('A bill issued before that keeps the old system loss.' if stale
+             else 'These drafts have no system loss yet, and a bill issued now never gets it.')
+    return ui.notice(f'{why} {after}', 'warn',
                      action=ui.button_link(f'/admin/maynilad?period={period}', 'Open the Maynilad bill', kind='secondary')
                      if user['role'] == 'admin' else '')
 
@@ -1423,7 +1444,7 @@ def _phase_progress_section(progress, period, chosen):
                       lead='Print a phase’s statements once they are issued. The other phases do not have to be finished first.')
 
 
-def _issue_form(req, bills, period, sort, scopes, query):
+def _issue_form(req, bills, priors, period, sort, scopes, query):
     e = ui.esc
     rows, has_draft = [], False
     for b in bills:
@@ -1438,10 +1459,11 @@ def _issue_form(req, bills, period, sort, scopes, query):
         else:
             tick, state = '', ui.pill('Issued', 'success')
         flag = ui.pill(b['flag'].capitalize(), 'warn') if b['flag'] else ''
+        prior = priors.get(b['id'], b['prior_balance_cents'])   # a draft shows today's balance; an issued bill its own
         rows.append([tick, ui.copyable(b['account_no']),
                      ui.copyable(b['name'], ui.raw(f'<a href="/cycle/bills/{e(b["id"])}">{e(b["name"])}</a>')), flag,
-                     ui.money(b['water_cents']), ui.money(b['dues_cents'] + b['other_cents']), ui.money(b['prior_balance_cents']),
-                     ui.money(b['prior_balance_cents'] + b['total_cents']), state])
+                     ui.money(b['water_cents']), ui.money(b['dues_cents'] + b['other_cents']), ui.money(prior),
+                     ui.money(prior + b['total_cents']), state])
     table = ui.table(['Issue', 'Account', 'Name', 'Flag', 'Water', 'Dues & other', 'Previous balance', 'Amount due', 'Status'],
                      rows, numeric_cols=(4, 5, 6, 7), sort=sort, keys=[b['id'] for b in bills])
     if not has_draft:
@@ -1562,6 +1584,26 @@ def issue_bills(req, c):
 def statement_prior(c, bill):
     """The previous balance of this bill's statement if it were issued now."""
     return ledger.balance(c, bill['account_id']) + ledger.dues_not_on_statement(ledger.dues_credit(c, bill['account_id']), bill['dues_cents'])
+
+
+def statement_priors(c, bills):
+    """statement_prior of every draft in `bills` ({bill id: cents}), in one query for the whole page.
+
+    A draft stores the previous balance of the day it was made, but issuing takes the balance of the day it is issued.
+    The list showed the stored one, so a homeowner who paid after the draft was made still read as owing on the
+    printed list (Lucille, 2026-12-18: 1F-0018 paid ₱2,880 and the list still said ₱2,880 previous)."""
+    drafts = [bill for bill in bills if bill['status'] == 'draft']
+    if not drafts:
+        return {}
+    account_ids = tuple({bill['account_id'] for bill in drafts})
+    entries = defaultdict(list)
+    for entry in c.all('SELECT account_id, id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to, '
+                       f"part, pays_id FROM ledger_entries WHERE account_id IN ({', '.join('?' for _ in account_ids)})", account_ids):
+        entries[entry['account_id']].append(entry)
+    balance = {account_id: sum(entry['amount_cents'] for entry in rows) for account_id, rows in entries.items()}
+    credit = {account_id: ledger.fifo_open_charges(rows).credit_by_purpose.get('dues', 0) for account_id, rows in entries.items()}
+    return {bill['id']: balance.get(bill['account_id'], 0)
+            + ledger.dues_not_on_statement(credit.get(bill['account_id'], 0), bill['dues_cents']) for bill in drafts}
 
 
 def issue_one(c, user, bill, today, settings):
