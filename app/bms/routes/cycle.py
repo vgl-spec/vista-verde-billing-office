@@ -59,8 +59,6 @@ MAX_CLASHES_SHOWN = 50   # rows that two people typed differently, shown on one 
 # Per-statement choices stored in bills.detail (see statements.statement_notes).
 DRAFT_AMOUNTS = ('water_cents', 'dues_cents', 'other_cents', 'total_cents', 'rate_plan_id')     # what refresh_drafts reports as changed
 STATEMENT_NOTE_KEYS = ('show_penalty', 'show_disconnection', 'note')
-# A zero-use bill is still owed (monthly dues), but the office wants an administrator to accept it.
-ADMIN_ONLY_FLAG = 'zero use'
 # A reading whose meter was not read and whose usage the office billed as the average of earlier months.
 AVERAGE_FLAG = 'average'
 MAX_AVERAGE_M3 = Decimal(500)
@@ -1420,7 +1418,7 @@ def bills_page(req):
             f"WHERE b.period = ? AND b.status <> 'cancelled'{only}{search_sql} "
             f'ORDER BY {order_sql} LIMIT ? OFFSET ?', params + search_params + order_params + (BILL_PAGE_SIZE, (page - 1) * BILL_PAGE_SIZE))
         priors = statement_priors(c, bills)
-        scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}{_issuable(req.user)}',
+        scopes = {scope: c.scalar(f'SELECT COUNT(*) {_DRAFTS_FROM} AND b.period = ?{only}{search_sql}{extra}',
                                   params + search_params) for scope, extra in ISSUE_SCOPES.items() if scope != 'ticked'}
         unnamed = c.scalar("SELECT COUNT(*) FROM payments WHERE account_id = ? AND status = 'posted'", (cashier.NAME_LATER_ID,))
         misused = len({row.account_id for find in (september_dues.find, early_receipts.find) for row in find(c)}) if req.user['role'] == 'admin' else 0
@@ -1484,8 +1482,7 @@ def bills_page(req):
                                   extra=bill_filters, filtered=status != 'all'))
     parts.append(ui.section('Step 2 · Check and issue', _issue_form(req, bills, priors, period, sort, scopes, query) if bills else ui.empty(
         'No bill matches these filters.' if search or len(query) > 1 else 'No bills yet for this month. Enter readings, then make draft bills.'),
-        lead='Flagged readings are listed first and are not ticked: open them before issuing. '
-             'Zero-use bills are issued by an administrator.'))
+        lead='Flagged readings are listed first and are not ticked: open them before issuing.'))
     parts.append(ui.pagination(page, pages, '/cycle/bills?' + urlencode(query), total=total, noun='bill'))
     return req.page('Bills', ui.join(parts), active='cycle', dots={'cycle'} if can_make or summary['drafts'] else None,
                     live=('bills', 'readings', 'ledger_entries', 'accounts'))
@@ -1578,11 +1575,9 @@ def _issue_form(req, bills, priors, period, sort, scopes, query):
         if b['status'] == 'draft':
             has_draft = True
             checked = '' if b['flag'] else ' checked'
-            needs_admin = b['flag'] == ADMIN_ONLY_FLAG and req.user['role'] != 'admin'
             tick = ui.raw(f'<input class="tick" type="checkbox" name="bill[]" value="{e(b["id"])}"{checked}'
-                          f'{" disabled" if needs_admin else ""}{" data-flagged" if b["flag"] else ""} aria-label="Issue the bill for {e(b["name"])}">')
-            state = ui.join([ui.pill('Draft', 'info'), ui.pill('Administrator issues', 'neutral') if needs_admin else '',
-                             ui.dot('Check this bill') if b['flag'] else ''])
+                          f'{" data-flagged" if b["flag"] else ""} aria-label="Issue the bill for {e(b["name"])}">')
+            state = ui.join([ui.pill('Draft', 'info'), ui.dot('Check this bill') if b['flag'] else ''])
         else:
             tick, state = '', ui.pill('Issued', 'success')
         flag = ui.pill(b['flag'].capitalize(), 'warn') if b['flag'] else ''
@@ -1617,11 +1612,6 @@ def _issue_form(req, bills, priors, period, sort, scopes, query):
 _DRAFTS_FROM = ("FROM bills b JOIN accounts a ON a.id = b.account_id LEFT JOIN readings r ON r.id = b.reading_id WHERE b.status = 'draft'")
 
 
-def _issuable(user):
-    """Zero-use bills are issued by an administrator, so they are never part of anyone else's "all"."""
-    return '' if user['role'] == 'admin' else f" AND COALESCE(r.flag, '') <> '{ADMIN_ONLY_FLAG}'"
-
-
 def _drafts_of_scope(req, c, period, scope):
     """The ids of every draft of the list the form was drawn for (its filters, all pages). Refused when the list is no
     longer the size the person saw."""
@@ -1631,8 +1621,8 @@ def _drafts_of_scope(req, c, period, scope):
     account_id = req.form.get('account', '').strip()
     only, only_params = (' AND b.account_id = ?', (account_id,)) if account_id else ('', ())
     ids = [row['id'] for row in c.all(
-        f'SELECT b.id {_DRAFTS_FROM} AND b.period = ?{only}{phase_sql}{search_sql}{BILL_STATUS[status][1]}{ISSUE_SCOPES[scope]}'
-        f'{_issuable(req.user)} ORDER BY a.account_no, b.id', (period,) + only_params + phase_params + search_params)]
+        f'SELECT b.id {_DRAFTS_FROM} AND b.period = ?{only}{phase_sql}{search_sql}{BILL_STATUS[status][1]}{ISSUE_SCOPES[scope]} '
+        'ORDER BY a.account_no, b.id', (period,) + only_params + phase_params + search_params)]
     if str(len(ids)) != req.form.get('scope_count', ''):
         raise UserError(f'The list changed meanwhile: {len(ids):,} drafts would be issued now. Open Bills again, look at the list, then issue.')
     return ids
@@ -1664,11 +1654,6 @@ def issue_bills(req, c):
     changed = refresh_drafts(c, ids=[b['id'] for b in drafts if b['id'] not in unchecked])
     drafts = [b for b in c.all(f"SELECT * FROM bills WHERE id IN ({marks}) AND period = ? AND status = 'draft'", tuple(ids) + (period,))
               if b['id'] not in unchecked | changed]
-    held = []
-    if req.user['role'] != 'admin':
-        held = [b for b in drafts if json.loads(b['detail']).get('flag') == ADMIN_ONLY_FLAG]
-        held_ids = {b['id'] for b in held}
-        drafts = [b for b in drafts if b['id'] not in held_ids]
     today = db.today()
     settings = statements.office_settings(c)
     for bill in drafts:
@@ -1678,14 +1663,12 @@ def issue_bills(req, c):
     message = f'Issued {len(drafts)} bill{"s" if len(drafts) != 1 else ""}.'
     if skipped:
         message += f' {skipped} were already issued or cancelled and were left alone.'
-    if held:
-        message += f' {len(held)} zero-use bill{"s" if len(held) != 1 else ""} need an administrator to issue.'
     if unchecked:
         message += f' {len(unchecked)} not issued: the type of the homeowner is not checked yet.'
     if changed:
         message += (f' {len(changed)} not issued: the type, the reading, the rates or the dues paid changed after the draft was made, so the '
                     'amounts were worked out again. Check them, then issue.')
-    if held or unchecked or changed:
+    if unchecked or changed:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))
 
@@ -1788,8 +1771,7 @@ def bill_page(req):
     if detail.get('average'):
         parts.insert(1, ui.notice(f"Billed as an average of {detail['average']['m3']} m³ (meter not read): {detail['average']['basis']}", 'info'))
     elif detail.get('flag') and is_draft:
-        extra = ' An administrator issues zero-use bills.' if detail['flag'] == ADMIN_ONLY_FLAG else ''
-        parts.insert(1, ui.notice(f"This reading was flagged: {detail['flag']}. Check the meter reading before issuing.{extra}", 'warn'))
+        parts.insert(1, ui.notice(f"This reading was flagged: {detail['flag']}. Check the meter reading before issuing.", 'warn'))
     if bill['status'] == 'cancelled':
         # The next two steps after cancelling a bill whose reading was typed wrong.
         redo = ui.join([
