@@ -198,6 +198,8 @@ def save_settings(req, c):
         return Redirect('/admin', ('info', 'Nothing was changed.' + editing.kept_note(kept, SETTINGS_LABELS, who)))
     for key, value in changes.items():
         billing.set_setting(c, key, value, req.user)
+    if 'dues_cents' in changes:
+        cycle.refresh_drafts(c)
     audit.log(c, req.user, 'settings.update', 'settings', 'office', {key: current.get(key) for key in changes}, changes)
     if confirmed:
         alerts.resolve_alert(c, 'policy_unconfirmed', 'billing-policy', req.user)
@@ -646,7 +648,7 @@ def _save_rates(req, c):
                                       'note': note, 'created_at': db.now(), 'created_by': req.user['id']})
     audit.log(c, req.user, 'rate_plan.create', 'rate_plan', plan_id, None,
               {'label': label, 'effective_from': effective_from, 'config': config}, reason=note)
-    drafts = cycle.refresh_drafts_to_rates(c)
+    drafts = len(cycle.refresh_drafts(c))
     first = effective_from[:7] if int(effective_from[8:]) <= cycle.RATE_DAY else statements.add_months(effective_from[:7], 1)
     worked = f' {drafts} draft bill{"s" if drafts != 1 else ""} worked out again.' if drafts else ''
     return Redirect('/admin/rates', ('success', f'New rates saved. They apply from {statements.long_date(effective_from)}: '

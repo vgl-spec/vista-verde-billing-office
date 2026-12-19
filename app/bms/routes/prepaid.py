@@ -1,13 +1,11 @@
 """Homeowners > Dues paid before the system (prepaid.py): read the office's Monthly Due Payers list and SOA workbooks,
 let a person check every month, then save the ticked homeowners in one batch. Reading saves nothing and keeps no file."""
-import json
-
-from .. import UserError, audit, billing, cashier, db, prepaid, statements, ui
+from .. import UserError, audit, billing, cashier, db, prepaid, ui
 from ..http import MAX_BODY_UPLOAD, Redirect, route
 from ..importer import workbook
 from ..money import format_pesos
 from .accounts import EDIT_ROLES, next_account_numbers
-from .cycle import plan_for, refresh_draft
+from .cycle import refresh_drafts
 from .importer import _short_name, workbook_problem
 
 PAGE = '/accounts/dues-paid-before'
@@ -378,19 +376,15 @@ def _through(dues_month):
 
 
 def _save_all(c, user, picked, reason):
-    """Save every (account, billing month, note); drafts of the covered months lose their dues line at once."""
-    saved, taken_back, settings = 0, [], statements.office_settings(c)
+    """Save every (account, billing month, note); drafts lose (or get back) their dues line at once."""
+    saved, taken_back = 0, []
     for account_id, through, note in picked:
         result = prepaid.save(c, user, account_id, through, note, reason)
         if result is None:
             continue
         saved += 1
         taken_back += result
-        if through:
-            for bill in c.all("SELECT id, period, detail FROM bills WHERE account_id = ? AND status = 'draft' AND period <= ?",
-                              (account_id, through)):
-                if json.loads(bill['detail']).get('dues_months') == 1:
-                    refresh_draft(c, bill['id'], plan_for(c, bill['period']), settings, dues_months=0)
+        refresh_drafts(c, account_id=account_id)
     return saved, taken_back
 
 

@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from .. import UserError, alerts, audit, billing, db, ui
 from ..http import Redirect, route
 from .accounts import CATEGORY_OPTIONS, EDIT_ROLES, LISTED, STATUS_OPTIONS, load_phases, phase_field, search_clause
+from .cycle import refresh_drafts
 
 PAGE_SIZE = 40
 CHOICES = (('', 'Not checked yet'),) + CATEGORY_OPTIONS
@@ -77,6 +78,7 @@ def save_types(req, c):
         # Conditional: the second of two people saving the same homeowner matches nothing and changes nothing.
         if c.update('accounts', account['id'], {**after, 'updated_at': db.now(), 'updated_by': req.user['id']},
                     only_if={'type_check': account['type_check']}):
+            refresh_drafts(c, account_id=account['id'])
             audit.log(c, req.user, 'account.type_check', 'account', account['id'], before, after)
             saved += 1
     alerts.sync_type_checks(c)

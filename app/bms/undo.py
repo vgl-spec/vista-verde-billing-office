@@ -12,7 +12,7 @@ import json
 
 from . import UserError, alerts, audit, auth, billing, db, ledger, september_dues, spoiled, statements
 from .activity import load_snapshot
-from .routes import accounts, admin, archive, cycle, drawer, november_receipts, payments
+from .routes import accounts, admin, archive, cycle, drawer, payments
 
 MOVED_ON = 'This record was changed again after that entry. Undo the newer entry first, or correct the record itself.'
 
@@ -59,7 +59,7 @@ def _put_back_on_october(c, user, entry, before, after, reason):
     payment = payments.load_payment(c, entry['entity_id'])
     _require(payment['status'] == 'posted')
     september_dues.take_back(c, user, payment, after, reason)
-    november_receipts.refresh_drafts(c, payment['account_id'], dues_paid=after.get('month_moved', ''))
+    cycle.refresh_drafts(c, account_id=payment['account_id'])
     audit.log(c, user, 'payment.september_dues_undo', 'payment', payment['id'], None, {'october_cents': after['october_cents']},
               reason=reason, reverts_id=entry['id'])
 
@@ -153,7 +153,7 @@ def _restore_period(c, user, entry, before, after, reason):
 
 # --- readings and meters -------------------------------------------------------------------------------------------
 
-READING_FIELDS = ('previous', 'present', 'read_on', 'flag')
+READING_FIELDS = ('previous', 'present', 'read_on', 'flag', 'old_meter_used', 'old_meters')
 
 
 def _reading_to_change(c, entry, expected):
@@ -243,6 +243,7 @@ def _restore_account(c, user, entry, before, after, reason):
                                            (account['phase_id'], values['account_no'], account['id'])):
         raise UserError(f"Account number {values['account_no']} now belongs to someone else in this phase.")
     _require(c.update('accounts', account['id'], {**values, 'updated_at': db.now(), 'updated_by': user['id']}, expected_version=account['version']))
+    cycle.refresh_drafts(c, account_id=account['id'])
     audit.log(c, user, 'account.update', 'account', account['id'], {k: after[k] for k in values}, values, reason=reason, reverts_id=entry['id'])
 
 
@@ -295,6 +296,8 @@ def _restore_settings(c, user, entry, before, after, reason):
     values = {key: before.get(key) if before.get(key) is not None else statements.SETTING_DEFAULTS.get(key, '') for key in after}
     for key, value in values.items():
         billing.set_setting(c, key, value, user)
+    if 'dues_cents' in values:
+        cycle.refresh_drafts(c)
     audit.log(c, user, entry['action'], entry['entity'], entry['entity_id'], after, values, reason=reason, reverts_id=entry['id'])
 
 
@@ -329,7 +332,7 @@ def _restore_rates(c, user, entry, before, after, reason):
                                      'created_at': now, 'created_by': user['id']})
     audit.log(c, user, 'rate_plan.create', 'rate_plan', new_id, {'config': json.loads(plan['config'])},
               {'label': label, 'effective_from': plan['effective_from'], 'config': config}, reason=reason, reverts_id=entry['id'])
-    cycle.refresh_drafts_to_rates(c)
+    cycle.refresh_drafts(c)
 
 
 def _restore_role(c, user, entry, before, after, reason):

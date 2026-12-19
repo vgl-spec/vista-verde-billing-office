@@ -111,7 +111,21 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
     }
     if entry_id:
         row['id'] = entry_id
-    return c.insert('ledger_entries', row)
+    posted = c.insert('ledger_entries', row)
+    if kind == 'dues' and bill_id is None:
+        _refresh_draft_dues(c, account_id)
+    return posted
+
+
+def _refresh_draft_dues(c, account_id):
+    """A month's dues were charged or taken back outside its statement (a receipt, a void, an old balance): the homeowner's
+    draft SOA loses or gets back its dues line at once, whichever screen did it."""
+    # NOTE: cycle imports this module, so it is imported here, when a charge is posted.
+    from .routes import cycle
+    try:
+        cycle.refresh_drafts(c, account_id=account_id)
+    except UserError:
+        pass    # a draft that cannot be worked out never stops a payment at the window; issuing tries again and says why
 
 
 def reverse(c, entry_id, reason, user):
@@ -126,7 +140,7 @@ def reverse(c, entry_id, reason, user):
     if c.scalar('SELECT 1 FROM ledger_entries WHERE reverses_id = ?', (entry_id,)):
         raise UserError('That entry was already reversed.')
     try:
-        return c.insert('ledger_entries', {
+        reversal = c.insert('ledger_entries', {
             'account_id': entry['account_id'],
             'posted_on': db.today(),
             'kind': 'reversal',
@@ -142,6 +156,9 @@ def reverse(c, entry_id, reason, user):
     except db.IntegrityError:
         # Lost a race with a concurrent reversal of the same entry.
         raise UserError('That entry was already reversed.') from None
+    if entry['kind'] == 'dues' and entry['bill_id'] is None:
+        _refresh_draft_dues(c, entry['account_id'])
+    return reversal
 
 
 def balance(c, account_id):

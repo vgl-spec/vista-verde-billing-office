@@ -282,6 +282,10 @@ def update_account(req, c):
                     expected_version=account['version']):
         raise UserError('Someone saved this homeowner at the same moment. Open it again to see their change.')
     dropped = _drop_water_drafts(c, account['id'], req.text('reason', 'Reason', limit=ui.REASON_MAX)) if changes.get('has_water') == 0 else 0
+    if changes.keys() & {'category', 'type_check'}:     # residential and commercial have different rates
+        # NOTE: cycle imports this module, so it is imported here, when a type is saved.
+        from .cycle import refresh_drafts
+        refresh_drafts(c, account_id=account['id'])
     audit.log(c, req.user, 'account.update', 'account', account['id'],
               {name: account[name] for name in changes}, {**changes, **({'drafts_discarded': dropped} if dropped else {})})
     alerts.sync_type_checks(c)

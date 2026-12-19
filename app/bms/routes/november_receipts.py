@@ -1,11 +1,9 @@
 """Homeowners > November receipts to check (september_dues.py, early_receipts.py): an administrator ticks the receipts
 of November 1 to 20 that the system used for the wrong month or balance."""
-import json
-
 from .. import UserError, db, early_receipts, september_dues, statements, ui
 from ..http import Redirect, route
 from .accounts import load_phases, phase_field
-from .cycle import plan_for, refresh_draft
+from .cycle import refresh_drafts
 
 PAGE = '/accounts/november-receipts'
 TITLE = 'November receipts to check'
@@ -149,7 +147,7 @@ def put_november_receipts_right(req, c):
             c.execute('SAVEPOINT november_receipt')
             try:
                 rules.put_right(c, req.user, found, reason)
-                refresh_drafts(c, found.account_id, dues_charged_again=_month_charged_again(found))
+                refresh_drafts(c, account_id=found.account_id)
             except UserError as error:
                 c.execute('ROLLBACK TO SAVEPOINT november_receipt')
                 refused.append(str(error))
@@ -160,20 +158,3 @@ def put_november_receipts_right(req, c):
     if refused:
         return Redirect(target, ('warn', f'{message} Not changed: {" ".join(refused)}'))
     return Redirect(target, ('success', message) if done else ('info', 'Those receipts were already put right.'))
-
-
-def _month_charged_again(found):
-    later = getattr(found, 'later', None)
-    return later.period if later else ''
-
-
-def refresh_drafts(c, account_id, *, dues_charged_again='', dues_paid=''):
-    """Work the homeowner's drafts out again. A month whose dues are (no longer) paid by a receipt gains (loses) its line."""
-    settings = statements.office_settings(c)
-    for bill in c.all("SELECT id, period, detail FROM bills WHERE account_id = ? AND status = 'draft'", (account_id,)):
-        months = json.loads(bill['detail'])['dues_months']
-        if settings['dues_on_water_bill'] and bill['period'] == dues_charged_again:
-            months = 1
-        elif bill['period'] == dues_paid:
-            months = 0
-        refresh_draft(c, bill['id'], plan_for(c, bill['period']), settings, dues_months=months)

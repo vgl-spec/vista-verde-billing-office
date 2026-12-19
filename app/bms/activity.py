@@ -130,7 +130,7 @@ LABELS = {
     'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'type_check': 'Type to check', 'has_water': 'Water from the HOA (1 yes, 0 no)', 'drafts_discarded': 'Draft bills discarded', 'water_source': 'Water source',
     'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status', 'route': 'Route', 'meter_no': 'Meter no.',
     'start_reading': 'Starting reading', 'installed_on': 'Date installed', 'previous': 'Previous reading', 'present': 'Present reading',
-    'read_on': 'Date read', 'flag': 'Flag', 'm3': 'Average m³ billed', 'basis': 'How the average was worked out', 'receipt_type': 'Receipt', 'receipt_no': 'Receipt no.', 'amount_cents': 'Amount',
+    'read_on': 'Date read', 'flag': 'Flag', 'old_meter_used': 'Old meter’s m³', 'm3': 'Average m³ billed', 'basis': 'How the average was worked out', 'receipt_type': 'Receipt', 'receipt_no': 'Receipt no.', 'amount_cents': 'Amount',
     'paid_on': 'Date paid', 'method': 'Paid by', 'purpose': 'Kind of payment', 'for': 'For', 'dues_months': 'Dues months',
     'statement_no': 'Statement no.', 'total_cents': 'Amount of this bill', 'prior_balance_cents': 'Previous balance', 'due_on': 'Due date',
     'other_lines': 'Other charges', 'months': 'Months of dues', 'show_penalty': 'Penalty note', 'show_disconnection': 'Disconnection notice',
@@ -157,7 +157,7 @@ LABELS = {
 }
 _LABEL_ORDER = {key: index for index, key in enumerate(LABELS)}
 # Keys that only undo needs (record ids and moments): never shown as a change. `reason` has its own line.
-HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'closing_id', 'old_meter_id', 'new_meter_id', 'reading_id', 'reading_row',
+HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'closing_id', 'old_meter_id', 'old_meters', 'new_meter_id', 'reading_id', 'reading_row',
                     'restored_from', 'started_at', 'finished_at', 'made_at', 'entered_by', 'entered_at', 'policy_confirmed_by', 'reason',
                     'local_id', 'bill_ids', 'settled_entry', 'later_payment'})
 STORED_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')

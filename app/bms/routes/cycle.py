@@ -57,6 +57,7 @@ MAX_NOTE_LENGTH = 300
 MAX_REVIEW_ROWS = 3000
 MAX_CLASHES_SHOWN = 50   # rows that two people typed differently, shown on one choice page
 # Per-statement choices stored in bills.detail (see statements.statement_notes).
+DRAFT_AMOUNTS = ('water_cents', 'dues_cents', 'other_cents', 'total_cents', 'rate_plan_id')     # what refresh_drafts reports as changed
 STATEMENT_NOTE_KEYS = ('show_penalty', 'show_disconnection', 'note')
 # A zero-use bill is still owed (monthly dues), but the office wants an administrator to accept it.
 ADMIN_ONLY_FLAG = 'zero use'
@@ -741,11 +742,11 @@ def readings_resolve_page(req):
     return req.page('Choose readings', body, active='cycle', live=False)
 
 
-def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None, expected_version=None):
+def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None, expected_version=None, old_meters=None):
     """Validate then write one reading. Returns the reading id, or None if nothing changed.
     Raises UserError before any write, so a bad row never leaves half a change behind.
 
-    `previous` corrects a hand-typed first reading (edit page only)."""
+    `previous` corrects a hand-typed first reading, `old_meters` ({column: value}) the meters taken off (edit page only)."""
     account_id = account['id']
     try:
         present = format_reading(parse_reading(text))
@@ -767,7 +768,7 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
     if usage < 0:
         raise UserError(_lower_than_last_month(ctx, account_id, previous))
     existing = ctx['current'].get(account_id)
-    if existing and existing['present'] == present and existing['previous'] == previous and existing['read_on'] == read_on:
+    if existing and all(existing[k] == v for k, v in {'present': present, 'previous': previous, 'read_on': read_on, **(old_meters or {})}.items()):
         return None
     flag = reading_flag(usage, ctx['history'][account_id])
     taken_back = ctx['taken_back'].get(account_id)
@@ -777,7 +778,7 @@ def _save_reading(c, req, account, ctx, text, period, read_on, *, previous=None,
         flag = AVERAGE_FLAG  # only the date was corrected: the reading is still the billed average
     meter = ctx['meters'].get(account_id)
     values = {'previous': previous, 'present': present, 'read_on': read_on, 'flag': flag,
-              'entered_by': req.user['id'], 'entered_at': db.now()}
+              'entered_by': req.user['id'], 'entered_at': db.now(), **(old_meters or {})}
     if existing:
         changes = {k: v for k, v in values.items() if existing[k] != v}
         if not c.update('readings', existing['id'], changes, expected_version=expected_version):
@@ -874,6 +875,7 @@ def edit_reading_page(req):
     if _first_reading_on_file(ctx, account['id']):
         fields.append(ui.field('Previous reading', f"previous_{account['id']}", value=current['previous'], attrs='inputmode="decimal"',
                                hint='No earlier reading is on file, so this one was typed by hand and can be corrected too.'))
+    fields += _old_final_fields(current)
     fields += [
         ui.field('Correct present reading', 'present', value=current['present'], attrs='inputmode="decimal" autocomplete="off" autofocus',
                  hint='Type the number exactly as written on the reading sheet.'),
@@ -897,6 +899,34 @@ def _meters_taken_off(reading):
             for m in billing.old_meters(reading)]
 
 
+def _old_final_name(index):
+    return f'old_final_{index}'
+
+
+def _old_final_fields(reading):
+    """One box per meter taken off in the reading's month, so water added by mistake can be taken out again: the old meter of
+    1D-0219 was typed as ending 4 m³ higher, though November had already billed those 4 as an average (Gemma, 2026-12-19)."""
+    return [ui.field(f"Final reading of the old meter {m['meter_no']}".rstrip(), _old_final_name(index), value=m['present'],
+                     attrs='inputmode="decimal" autocomplete="off"',
+                     hint=f"It started this month at {m['previous']}. Type {m['previous']} if its water is already billed, for example "
+                          'when last month was billed by average: then only the new meter is billed.')
+            for index, m in enumerate(billing.old_meters(reading))]
+
+
+def _corrected_old_meters(req, reading):
+    """readings.old_meter_used / old_meters from the boxes of `_old_final_fields`. A meter that ends where it started has no
+    water to bill and leaves the list; a page opened before these boxes existed sends none and keeps what is saved."""
+    kept = []
+    for index, meter in enumerate(billing.old_meters(reading)):
+        typed = req.form.get(_old_final_name(index))
+        final = meter['present'] if typed is None else req.reading(_old_final_name(index), 'Final reading of the old meter')
+        if Decimal(final) < Decimal(meter['previous']):
+            raise UserError(f"The final reading of the old meter cannot be lower than where it started this month ({meter['previous']}).")
+        if Decimal(final) > Decimal(meter['previous']):
+            kept.append({**meter, 'present': final})
+    return billing.old_meter_columns(kept)
+
+
 def _usage_words(reading):
     """'25 m³', or '22 m³ old meter + 25 m³ new meter = 47 m³' for a month a meter was replaced in."""
     total, old_used = billing.reading_usage(reading), billing.old_meter_usage(reading)
@@ -911,7 +941,8 @@ READING_LABELS = {'present': 'Present reading', 'read_on': 'Date read'}
 
 def _reading_text(current, account_id, ctx):
     """The saved reading as the correction form shows it (raw text), for the merge."""
-    text = {'present': current['present'], 'read_on': current['read_on'] or ''}
+    text = {'present': current['present'], 'read_on': current['read_on'] or '',
+            **{_old_final_name(index): m['present'] for index, m in enumerate(billing.old_meters(current))}}
     if _first_reading_on_file(ctx, account_id):
         text[f'previous_{account_id}'] = current['previous']
     return text
@@ -935,7 +966,8 @@ def edit_reading(req, c):
     if version is None:
         raise UserError('This page is out of date. Open the reading again, then make your correction.')
     saved_text = _reading_text(current, account['id'], ctx)
-    labels = {**READING_LABELS, f"previous_{account['id']}": 'Previous reading'}
+    labels = {**READING_LABELS, f"previous_{account['id']}": 'Previous reading',
+              **{_old_final_name(index): 'Final reading of the old meter' for index in range(len(billing.old_meters(current)))}}
     kept, who = [], ''
     if version != current['version']:  # someone saved this reading since the page was drawn
         conflicts, kept = editing.merge_form(req, saved_text, saved_text.keys(),
@@ -948,6 +980,7 @@ def edit_reading(req, c):
                 labels=labels, conflicts=conflicts, saved_text=saved_text, version=current['version'], who=who, when=when,
                 cancel=back), active='cycle')
     read_on = req.date('read_on', 'Date read')
+    old_meters = _corrected_old_meters(req, current)
     previous = None
     if _first_reading_on_file(ctx, account['id']):
         typed_previous = req.form.get(f"previous_{account['id']}", '').strip()
@@ -957,7 +990,7 @@ def edit_reading(req, c):
             raise UserError('The previous reading must be a number.') from None
     try:
         reading_id = _save_reading(c, req, account, ctx, req.form.get('present', '').strip(), period, read_on,
-                                   previous=previous, expected_version=current['version'])
+                                   previous=previous, expected_version=current['version'], old_meters=old_meters)
     except UserError as error:
         raise UserError(f'This reading {error}') from None
     editing.release(c, 'readings', current['id'], req.user)
@@ -968,7 +1001,8 @@ def edit_reading(req, c):
     if bill:
         refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
     sync_readings_alert(c, period)
-    return Redirect(back, ('success', f"Reading for {account['name']} corrected. The change and its reason are in the activity log."
+    saved = c.one('SELECT previous, present, old_meter_used FROM readings WHERE id = ?', (reading_id,))
+    return Redirect(back, ('success', f"Reading for {account['name']} corrected: {_usage_words(saved)} to be billed. The change and its reason are in the activity log."
                            + editing.kept_note(kept, labels, who)))
 
 
@@ -1003,7 +1037,7 @@ def meter_page(req):
     ])
     crumbs = [CYCLE_CRUMB, ('Enter readings', '/cycle/readings'), 'Meter replaced']
     body = ui.heading('Meter replaced', 'Record the new meter so this month’s usage starts from its first reading.', crumbs=crumbs) + ui.form(
-        '/cycle/readings/meter', req.user['csrf'], fields, 'Save new meter',
+        '/cycle/readings/meter', req.user['csrf'], fields, 'Save new meter', attrs='data-sum',
         secondary=ui.button_link('/cycle/readings', 'Cancel', kind='secondary'))
     return req.page('Meter replaced', body, active='cycle', live=False)
 
@@ -1054,6 +1088,11 @@ def replace_meter(req, c):
     return Redirect('/cycle/readings', ('success', f"New meter {meter_no} saved for {account['name']}.{month}"))
 
 
+# Asked, never guessed: an average billed last month was typed as the old meter's last water and charged twice (2026-12-19).
+OLD_METER_WATER = {'yes': 'Yes, add the old meter’s last water',
+                   'no': 'No, bill the new meter only (already billed, or it did not move)'}
+
+
 def _is_second_this_month(ctx, account_id):
     """This month's reading already comes from a replacement: the meter now on the house was put in this month."""
     current = ctx['current'].get(account_id)
@@ -1070,11 +1109,31 @@ def _old_meter_field(ctx, account_id):
         return ui.field(f'Final reading of meter {old_no} (only if it is being taken off too)', 'old_meter_final', required=False,
                         attrs='inputmode="decimal"',
                         hint=f'Meter {old_no} was put in this month. If it is now replaced again, type the number it shows: its water '
-                             f'from {old_from} is billed too. Leave blank if you are only correcting the new meter’s details.')
+                             f'from {old_from} is billed too. Leave blank if you are only correcting the new meter’s details. To correct '
+                             'the meter taken off before it, use Edit on the readings page.')
     current = ctx['current'].get(account_id)
-    return ui.field('Old meter’s final reading', 'old_meter_final', value=current['present'] if current else '', attrs='inputmode="decimal"',
-                    hint=f'The number on the old meter when it was taken off. Its water from {old_from} is billed with the new meter’s '
-                         f'(the office’s “old meter + new meter”). Type {old_from} if it did not move.')
+    return ui.join([
+        _already_billed_notice(ctx['last'].get(account_id)),
+        ui.select('Does the old meter have water that is not billed yet?', 'old_meter_water', (('', 'Choose'),) + tuple(OLD_METER_WATER.items()),
+                  hint=f'The old meter is billed up to {old_from}.'),
+        ui.raw('<div data-if="old_meter_water=yes">'),
+        ui.field('Old meter’s final reading', 'old_meter_final', value=current['present'] if current else '', attrs='inputmode="decimal"',
+                 hint=f'The number on the old meter when it was taken off. Its water from {old_from} is billed with the new meter’s '
+                      '(the office’s “old meter + new meter”).'),
+        ui.raw('</div>'),
+    ])
+
+
+def _already_billed_notice(last):
+    """A meter that stood still last month was often billed by average, and that water must not be added again."""
+    if last is None or last['flag'] not in (AVERAGE_FLAG, 'zero use'):
+        return ''
+    month = statements.month_label(last['period'])
+    if last['flag'] == AVERAGE_FLAG:
+        return ui.notice(f"{month} was billed by average, up to {last['present']}. That water is already billed: choose No, unless the old "
+                         f"meter itself went past {last['present']}.", 'warn')
+    return ui.notice(f"The old meter did not move in {month} (it stayed at {last['present']}). If {month} was billed by average, also in "
+                     'Excel, that water is already billed: choose No.', 'warn')
 
 
 def _old_meter_reading(req, ctx, account_id, present):
@@ -1086,6 +1145,8 @@ def _old_meter_reading(req, ctx, account_id, present):
     second = _is_second_this_month(ctx, account_id)
     if second and not req.form.get('old_meter_final', '').strip():
         return {}
+    if not second and req.choice('old_meter_water', OLD_METER_WATER, 'answer about the old meter’s water') == 'no':
+        return billing.old_meter_columns([])
     final = req.reading('old_meter_final', 'Old meter’s final reading')
     if Decimal(final) < Decimal(old_from):
         raise UserError(f'The final reading of the meter taken off cannot be lower than where it started this month ({old_from}).')
@@ -1111,22 +1172,41 @@ def plan_for(c, period):
     return plan
 
 
-def refresh_drafts_to_rates(c):
-    """Work every draft out again whose month now falls under another rate version or another system loss; how many changed.
+def refresh_drafts(c, *, account_id=None, ids=None):
+    """Work drafts out again from what the records say now (reading, type, water rates, system loss, dues paid); returns the
+    ids of those whose amounts changed. All drafts, or one homeowner's, or `ids`.
 
-    A draft keeps the amounts it was made with and issuing posts them as they are, so a new (or corrected, or undone)
-    rate version must reach the drafts at once."""
-    drafts = c.all("SELECT id, period, rate_plan_id, detail FROM bills WHERE status = 'draft' ORDER BY period")
-    months, settings, changed = {}, None, 0
+    A draft keeps the amounts it was made with, and the draft SOA and issuing use them as they are. So whatever changes one
+    of those must call this at once: the draft of somebody who paid the dues a day later still asked for them
+    (Faye, 2026-12-19: 2-0129). Starting the server and issuing call it too, for a change that came another way (sync)."""
+    only, params = '', ()
+    if account_id is not None:
+        only, params = ' AND b.account_id = ?', (account_id,)
+    elif ids is not None:
+        if not ids:
+            return set()
+        only, params = f" AND b.id IN ({', '.join('?' for _ in ids)})", tuple(ids)
+    drafts = c.all("SELECT b.id, b.account_id, b.period, b.detail FROM bills b JOIN accounts a ON a.id = b.account_id "
+                   f"WHERE b.status = 'draft' AND a.type_check = ''{only}", params)
+    settings, months, changed = statements.office_settings(c), {}, set()
     for bill in drafts:
         if bill['period'] not in months:
-            months[bill['period']] = plan_for(c, bill['period']), billing.period_bulk_rates(c, bill['period'])
-        plan, bulk = months[bill['period']]
-        if bill['rate_plan_id'] != plan['id'] or has_old_loss(bill, bulk):
-            settings = settings or statements.office_settings(c)
-            refresh_draft(c, bill['id'], plan, settings)
-            changed += 1
+            months[bill['period']] = plan_for(c, bill['period']), dues_paid_ahead(c, bill['period'], account_id)
+        plan, paid_ahead = months[bill['period']]
+        dues_months, is_paid_ahead = dues_now(json.loads(bill['detail']), bill['account_id'] in paid_ahead, settings)
+        if refresh_draft(c, bill['id'], plan, settings, dues_months=dues_months, dues_paid_ahead=is_paid_ahead):
+            changed.add(bill['id'])
     return changed
+
+
+def dues_now(detail, is_paid_ahead, settings):
+    """(months of dues, whether they are left out because they are paid) a draft should carry now. A draft of several months,
+    or one somebody typed 0 on, is the office's own choice and stays. Pure."""
+    if is_paid_ahead and detail['dues_months'] <= 1:
+        return 0, True
+    if detail.get('dues_paid_ahead') and not is_paid_ahead and settings['dues_on_water_bill']:
+        return 1, False     # that payment was voided: the month is owed again
+    return detail['dues_months'], False
 
 
 def system_loss_line(usage, bulk):
@@ -1138,18 +1218,13 @@ def system_loss_line(usage, bulk):
             'amount_cents': round_half_up(usage * bulk.charged_loss_rate * 100)}
 
 
-def has_old_loss(bill, bulk):
-    """Whether a draft's system loss is not what its month charges now (the office stopped charging it, or the rate changed)."""
-    detail = json.loads(bill['detail'])
-    return detail.get('system_loss') != system_loss_line(parse_reading(detail['usage']), bulk)
-
-
 def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None, average=None,
-                dues_credit_cents=0):
+                dues_credit_cents=0, dues_paid_ahead=False):
     """All money columns + detail for a draft. The server's numbers are the only numbers. `prior_cents` is the ledger
     balance; of the dues paid ahead in it (`dues_credit_cents`) only this bill's dues come off (ledger.dues_not_on_statement).
 
-    `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it."""
+    `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it.
+    `dues_paid_ahead` marks a bill without dues because they are paid already, so they come back when that payment is voided."""
     calc = billing.calculate_reading(reading, billing.plan_config(plan), account['category'])
     dues_rate = int(settings['dues_cents'])
     dues = dues_rate * dues_months
@@ -1168,6 +1243,8 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
                                 for m in billing.old_meters(reading)]
     if average:
         detail['average'] = {'m3': average['m3'], 'basis': average['basis']}
+    if dues_paid_ahead:
+        detail['dues_paid_ahead'] = True
     return {
         'reading_id': reading['id'], 'rate_plan_id': plan['id'], 'water_cents': calc.water_cents, 'dues_cents': dues,
         'other_cents': other, 'total_cents': calc.water_cents + dues + other,
@@ -1187,21 +1264,26 @@ def carried_average(detail, reading):
     return average
 
 
-def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=None, average=None):
-    """Recalculate a draft from its reading (and optionally new dues/other lines). Draft-only."""
+def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=None, average=None, dues_paid_ahead=False):
+    """Recalculate a draft from its reading (and optionally new dues/other lines). Draft-only. True when an amount or the
+    rate version changed. `dues_paid_ahead` goes with `dues_months` (bill_values)."""
     bill = c.one("SELECT * FROM bills WHERE id = ? AND status = 'draft'", (bill_id,))
     if bill is None:
         raise UserError('This bill is no longer a draft, so it cannot be changed. Reload the page.')
     account = c.one('SELECT id, category FROM accounts WHERE id = ?', (bill['account_id'],))
     reading = c.one('SELECT * FROM readings WHERE account_id = ? AND period = ?', (bill['account_id'], bill['period']))
     detail = json.loads(bill['detail'])
+    if reading is None:
+        raise UserError('A draft bill has no reading any more. Discard that draft on Bills, then try again.')
+    if dues_months is None:
+        dues_months, dues_paid_ahead = detail['dues_months'], detail.get('dues_paid_ahead', False)
     values = bill_values(
         account, reading, plan, settings,
-        dues_months=detail['dues_months'] if dues_months is None else dues_months,
+        dues_months=dues_months,
         other_lines=detail['other_lines'] if other_lines is None else other_lines,
         prior_cents=ledger.balance(c, bill['account_id']), dues_credit_cents=ledger.dues_credit(c, bill['account_id']),
         meter_no=detail.get('meter_no', ''),
-        bulk=billing.period_bulk_rates(c, bill['period']), average=average or carried_average(detail, reading))
+        bulk=billing.period_bulk_rates(c, bill['period']), average=average or carried_average(detail, reading), dues_paid_ahead=dues_paid_ahead)
     # bill_values rebuilds detail from scratch; the office's per-statement note choices must survive it.
     kept = {k: detail[k] for k in STATEMENT_NOTE_KEYS if k in detail}
     if kept:
@@ -1209,18 +1291,21 @@ def refresh_draft(c, bill_id, plan, settings, *, dues_months=None, other_lines=N
     changes = {k: v for k, v in values.items() if bill[k] != v}
     if changes and not c.update('bills', bill_id, changes, only_if={'status': 'draft'}):
         raise UserError('This bill is no longer a draft, so it cannot be changed. Reload the page.')
-    return bill
+    return not changes.keys().isdisjoint(DRAFT_AMOUNTS)
 
 
-def dues_paid_ahead(c, period):
+def dues_paid_ahead(c, period, account_id=None):
     """Accounts whose dues of this month are already charged outside a statement: by a receipt (dues paid ahead) or as an
     old balance typed by month (accounts.old_dues_months), or paid before the system in the Excel days
-    (accounts.dues_prepaid_through, prepaid.py). Their statement must not charge the same month again."""
+    (accounts.dues_prepaid_through, prepaid.py). Their statement must not charge the same month again. With `account_id`,
+    only that homeowner is looked at."""
+    one_line, one_account, params = (' AND l.account_id = ?', ' AND id = ?', (period, account_id)) if account_id else ('', '', (period,))
     charged = {row['account_id'] for row in c.all(
-        "SELECT l.account_id FROM ledger_entries l WHERE l.kind = 'dues' AND l.period = ? "
+        f"SELECT l.account_id FROM ledger_entries l WHERE l.kind = 'dues' AND l.period = ?{one_line} "
         'AND (l.payment_id IS NOT NULL OR l.bill_id IS NULL) '
-        'AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', (period,))}
-    before_the_system = {row['id'] for row in c.all("SELECT id FROM accounts WHERE dues_prepaid_through <> '' AND dues_prepaid_through >= ?", (period,))}
+        'AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_id = l.id)', params)}
+    before_the_system = {row['id'] for row in c.all(
+        f"SELECT id FROM accounts WHERE dues_prepaid_through <> '' AND dues_prepaid_through >= ?{one_account}", params)}
     return charged | before_the_system
 
 
@@ -1269,7 +1354,7 @@ def make_drafts(req, c):
                              dues_months=0 if reading['account_id'] in paid_ahead else dues_months, other_lines=[],
                              prior_cents=balances.get(reading['account_id'], 0), dues_credit_cents=dues_credits.get(reading['account_id'], 0),
                              meter_no=meter['meter_no'] if meter else '',
-                             bulk=bulk)
+                             bulk=bulk, dues_paid_ahead=reading['account_id'] in paid_ahead)
         bill_id = db.new_id()
         # statement_no is NOT NULL UNIQUE; the real number is given only when the bill is issued.
         c.insert('bills', {'id': bill_id, 'statement_no': f'DRAFT-{bill_id}', 'account_id': reading['account_id'],
@@ -1566,29 +1651,14 @@ def issue_bills(req, c):
     marks = ', '.join('?' for _ in ids)
     drafts = c.all(f"SELECT * FROM bills WHERE id IN ({marks}) AND period = ? AND status = 'draft'", tuple(ids) + (period,))
     found = len(drafts)
-    types = {row['id']: row for row in c.all(
-        f"SELECT id, category, type_check FROM accounts WHERE id IN (SELECT account_id FROM bills WHERE id IN ({marks}))", tuple(ids))}
-    unchecked = [b for b in drafts if types[b['account_id']]['type_check']]
-    # The type was changed after the draft was made, so its amounts are at the other rate: work them out again and let
-    # somebody look before they are issued.
-    stale = [b for b in drafts if not types[b['account_id']]['type_check']
-             and json.loads(b['detail'])['category'] != types[b['account_id']]['category']]
-    # The month's dues were paid at the cashier after the draft was made (a draft of several months is the office's own
-    # catch-up and is left as it is).
-    paid_ahead = dues_paid_ahead(c, period)
-    looked_at = {b['id'] for b in unchecked + stale}
-    dues_paid = [b for b in drafts if b['id'] not in looked_at and b['account_id'] in paid_ahead
-                 and json.loads(b['detail'])['dues_months'] == 1]
-    looked_at |= {b['id'] for b in dues_paid}
-    # Made under another rate version or system loss (saved or undone since, or brought in by sync): never issue old prices.
-    month_plan, month_loss = (plan_for(c, period), billing.period_bulk_rates(c, period)) if drafts else (None, None)
-    old_rates = [b for b in drafts if b['id'] not in looked_at and (b['rate_plan_id'] != month_plan['id'] or has_old_loss(b, month_loss))]
-    waiting = {b['id'] for b in unchecked + stale + dues_paid + old_rates}
-    drafts = [b for b in drafts if b['id'] not in waiting]
-    for bill in stale + old_rates:
-        refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c))
-    for bill in dues_paid:
-        refresh_draft(c, bill['id'], plan_for(c, period), statements.office_settings(c), dues_months=0)
+    to_check = {row['id'] for row in c.all(
+        f"SELECT id FROM accounts WHERE type_check <> '' AND id IN (SELECT account_id FROM bills WHERE id IN ({marks}))", tuple(ids))}
+    unchecked = {b['id'] for b in drafts if b['account_id'] in to_check}
+    # Issuing is final and posts a draft's amounts as they are, so each one is worked out again first. One that comes out
+    # different is not issued: somebody looks at the new amounts, then issues it.
+    changed = refresh_drafts(c, ids=[b['id'] for b in drafts if b['id'] not in unchecked])
+    drafts = [b for b in c.all(f"SELECT * FROM bills WHERE id IN ({marks}) AND period = ? AND status = 'draft'", tuple(ids) + (period,))
+              if b['id'] not in unchecked | changed]
     held = []
     if req.user['role'] != 'admin':
         held = [b for b in drafts if json.loads(b['detail']).get('flag') == ADMIN_ONLY_FLAG]
@@ -1607,13 +1677,10 @@ def issue_bills(req, c):
         message += f' {len(held)} zero-use bill{"s" if len(held) != 1 else ""} need an administrator to issue.'
     if unchecked:
         message += f' {len(unchecked)} not issued: the type of the homeowner is not checked yet.'
-    if stale:
-        message += f' {len(stale)} not issued: the type was changed, so the amounts were worked out again. Check them, then issue.'
-    if dues_paid:
-        message += f' {len(dues_paid)} not issued: the dues were paid at the cashier meanwhile, so they were taken off. Check them, then issue.'
-    if old_rates:
-        message += f' {len(old_rates)} not issued: the water rates or the system loss changed, so the amounts were worked out again. Check them, then issue.'
-    if held or unchecked or stale or dues_paid or old_rates:
+    if changed:
+        message += (f' {len(changed)} not issued: the type, the reading, the rates or the dues paid changed after the draft was made, so the '
+                    'amounts were worked out again. Check them, then issue.')
+    if held or unchecked or changed:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))
 
@@ -1951,7 +2018,10 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None, average=None
         raise UserError(f"{old['name']} is in the archive. Bring the homeowner back first.")
     if account['type_check']:
         raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
-    values = bill_values(account, reading, plan_for(c, old['period']), settings, dues_months=detail['dues_months'],
+    # The dues may have been paid since the old bill was made.
+    dues_months, is_paid_ahead = dues_now(detail, old['account_id'] in dues_paid_ahead(c, old['period'], old['account_id']), settings)
+    values = bill_values(account, reading, plan_for(c, old['period']), settings,
+                         dues_months=dues_months, dues_paid_ahead=is_paid_ahead,
                          other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
                          dues_credit_cents=ledger.dues_credit(c, old['account_id']),
                          meter_no=detail.get('meter_no', ''), bulk=billing.period_bulk_rates(c, old['period']),

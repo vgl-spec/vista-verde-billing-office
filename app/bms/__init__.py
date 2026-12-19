@@ -107,7 +107,7 @@ def _run_startup_maintenance(c):
     both = billing.charge_both_minimums(c)
     if both:
         print(f'{both} water rate version(s) now charge 0–5 m³ and 6–10 m³ both (Jorell, December 15).', flush=True)
-    _drafts_follow_rates(c)
+    _refresh_drafts(c)
 
 
 def _fees_to_ar():
@@ -189,15 +189,15 @@ def _add_sealed_member_list():
         print(f'{added} Phase 2A homeowners added from the member list that came with the update.', flush=True)
 
 
-def _drafts_follow_rates(c):
-    """A rate version or a month's system loss can change without anyone saving it on this computer (an update, sync), and a draft
-    keeps the amounts it was made with: work such drafts out again now. Never stops the server from starting; issuing
+def _refresh_drafts(c):
+    """What a draft was worked out from can change without anyone saving it on this computer (an update, sync), and a draft
+    keeps the amounts it was made with: work them out again now. Never stops the server from starting; issuing
     holds and refreshes any draft still left behind."""
     from .routes import cycle
     try:
-        changed = cycle.refresh_drafts_to_rates(c)
+        changed = len(cycle.refresh_drafts(c))
     except UserError as error:
         print(f'Draft bills were not worked out again: {error}', flush=True)
         return
     if changed:
-        print(f'{changed:,} draft bills were worked out again with the water rates and system loss now in force.', flush=True)
+        print(f'{changed:,} draft bills were worked out again: their rates, system loss, type or dues paid changed after they were made.', flush=True)
