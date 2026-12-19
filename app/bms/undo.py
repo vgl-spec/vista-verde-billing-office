@@ -227,7 +227,7 @@ def _restore_meter(c, user, entry, before, after, reason):
 
 # --- homeowners ------------------------------------------------------------------------------------------------------
 
-ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'has_water', 'water_source', 'former_owner', 'notes', 'status', 'route')
+ACCOUNT_FIELDS = ('account_no', 'name', 'address', 'category', 'type_check', 'has_water', 'has_dues', 'water_source', 'former_owner', 'notes', 'status', 'route')
 
 
 def _restore_account(c, user, entry, before, after, reason):
@@ -239,10 +239,14 @@ def _restore_account(c, user, entry, before, after, reason):
     if values.get('type_check') and c.scalar("SELECT 1 FROM bills WHERE account_id = ? AND status <> 'cancelled' AND created_at >= ?",
                                              (account['id'], entry['at'])):
         raise UserError('A bill was already made with this type. Cancel or discard that bill first.')
+    if not {**account, **values}['has_water'] and not {**account, **values}['has_dues']:
+        raise UserError('This homeowner would have neither water nor monthly dues. Press “Charge monthly dues” on its page first.')
     if 'account_no' in values and c.scalar('SELECT 1 FROM accounts WHERE phase_id = ? AND account_no = ? AND id <> ?',
                                            (account['phase_id'], values['account_no'], account['id'])):
         raise UserError(f"Account number {values['account_no']} now belongs to someone else in this phase.")
     _require(c.update('accounts', account['id'], {**values, 'updated_at': db.now(), 'updated_by': user['id']}, expected_version=account['version']))
+    if after.get('dues_taken_off_cents'):   # switched to water only: the dues it took off are owed again
+        ledger.reverse(c, after['ledger_entry'], f'Switch to water only taken back: {reason}', user)
     cycle.refresh_drafts(c, account_id=account['id'])
     audit.log(c, user, 'account.update', 'account', account['id'], {k: after[k] for k in values}, values, reason=reason, reverts_id=entry['id'])
 

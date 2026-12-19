@@ -147,9 +147,12 @@ def _account_card(req, c, account, tab):
     owed = {purpose: sum(ch.open_cents for ch in aging.open_charges if ch.purpose == purpose) for purpose in PAY_PURPOSES}
     water = cashier.water_owed(aging, current)
     takes_water = cashier.takes_water_payment(c, account['id'], owed['bill'])
+    takes_dues = cashier.takes_dues_payment(c, account['id'], owed['dues'])
     ticked = TICKED_BY_TAB[tab or ('both' if owed['dues'] > 0 else 'bill')]
     if not takes_water and 'bill' in ticked:
         ticked = ('dues',)
+    if not takes_dues and 'dues' in ticked:
+        ticked = ('bill',)
     start = cashier.dues_start(c, account['id'])
     # The dues receipt taken with a water bill is the handwritten one, dues alone start on the AR (Jorell, 2026-12-05).
     dues_paper = HANDWRITTEN if 'bill' in ticked else TAB_RECEIPTS['dues'][0]
@@ -158,7 +161,7 @@ def _account_card(req, c, account, tab):
         'dues': lambda: [_dues_range_fields(c, entries, aging, rate, start, paid_through, prepaid), _dues_amount_field(),
                          _receipt_fields(c, 'dues', name='dues_', paper=dues_paper)],
         'misc': lambda: [_misc_fields(), _receipt_fields(c, 'misc', name='misc_')]}
-    offered = [purpose for purpose in PAY_PURPOSES if takes_water or purpose != 'bill']
+    offered = [purpose for purpose in PAY_PURPOSES if {'bill': takes_water, 'dues': takes_dues}.get(purpose, True)]
     prefill = _check_prefill(req)
     fields = [hidden('account_id', account['id']), _pay_ticks(offered, ticked, owed),
               *(_pay_section(purpose, sections[purpose]()) for purpose in offered),
@@ -168,7 +171,8 @@ def _account_card(req, c, account, tab):
                   statements.describe_open_charge(ch), ui.money(ch.open_cents)] for ch in open_charges]
     facts = [*([('Last statement', last_text)] if takes_water else [('Water from the HOA', 'No: monthly dues and misc only')]),
              ('Status', account['status'].title()),
-             ('Monthly dues paid through', statements.month_label(statements.dues_month(paid_through)) if paid_through else 'No dues paid yet')]
+             ('Monthly dues paid through', statements.month_label(statements.dues_month(paid_through)) if paid_through else 'No dues paid yet')
+             if takes_dues else ('Monthly dues', 'No: water bill only')]
     return ui.join([
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}",
                    actions=ui.button_link('/payments/cashier', 'Different homeowner', kind='secondary'), crumbs=[CASHIER_CRUMB, account['name']]),
@@ -597,9 +601,12 @@ def _record_payment(req, c):
         account = c.one('SELECT id, name, account_no FROM accounts WHERE id = ? AND is_hidden = 0', (req.form.get('account_id', ''),))
         if account is None:
             raise UserError('Choose the homeowner again; that account was not found.')
-        if papers[0].purpose == 'bill' and not cashier.takes_water_payment(c, account['id'], _water_still_owed(c, account['id'])):
+        if papers[0].purpose == 'bill' and not cashier.takes_water_payment(c, account['id'], cashier.still_owed(c, account['id'], 'bill')):
             raise UserError(f"{account['name']} has no water from the HOA: take the payment on Monthly Dues or Miscellaneous. If they do "
                             'have water, set "Water from the HOA" to Yes on their page first.')
+        if any(paper.purpose == 'dues' for paper in papers) and not cashier.takes_dues_payment(c, account['id'], cashier.still_owed(c, account['id'], 'dues')):
+            raise UserError(f"{account['name']} has no monthly dues: take the payment on Water Bills or Miscellaneous. If they do pay dues, "
+                            'the office presses “Charge monthly dues” on their page first.')
     first = papers[0]
     recorded = _recorded_already(c, first.type, first.number, account, payer_name)
     if recorded:
@@ -659,11 +666,6 @@ def _record_paper(req, c, who, account, paper, receipt, confirmed):
     if paper.purpose == 'dues':
         return _record_dues_tab(req, c, account, receipt, confirmed)
     return cashier.record_misc(c, req.user, account, _typed_fees(req), receipt)
-
-
-def _water_still_owed(c, account_id):
-    aging = ledger.fifo_open_charges(cashier.account_entries(c, account_id))
-    return sum(charge.open_cents for charge in aging.open_charges if charge.purpose == 'bill')
 
 
 _NUMBER_SQL = ('SELECT p.id, p.account_id, p.status, p.receipt_no, p.amount_cents, p.paid_on, p.payer_name, '

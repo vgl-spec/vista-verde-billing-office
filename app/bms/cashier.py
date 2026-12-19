@@ -106,6 +106,12 @@ def account_entries(c, account_id):
     return c.all(f'SELECT {statements.LEDGER_COLUMNS} FROM ledger_entries WHERE account_id = ?', (account_id,))
 
 
+def still_owed(c, account_id, purpose):
+    """Centavos still owed of one purpose ('bill', 'dues' or 'misc')."""
+    aging = ledger.fifo_open_charges(account_entries(c, account_id))
+    return sum(charge.open_cents for charge in aging.open_charges if charge.purpose == purpose)
+
+
 def find_receipt(c, receipt_type, number):
     """The id of the payment already recorded under this receipt, or None."""
     return c.scalar('SELECT id FROM payments WHERE receipt_type = ? AND receipt_no = ?', (receipt_type, number))
@@ -209,6 +215,12 @@ def takes_water_payment(c, account_id, owed_cents):
     """Whether the cashier offers Water Bills for this homeowner. One who pays monthly dues only has the dues and the fees
     (office, 2026-12-12), except while an old water bill is still owed: that money must stay payable."""
     return owed_cents > 0 or bool(c.scalar(f'SELECT 1 FROM accounts a WHERE a.id = ? AND {billing.HAS_WATER}', (account_id,)))
+
+
+def takes_dues_payment(c, account_id, owed_cents):
+    """Whether the cashier offers Monthly Dues: not for a homeowner with a water bill only (accounts.has_dues), except while old
+    dues are still owed."""
+    return owed_cents > 0 or bool(c.scalar('SELECT has_dues FROM accounts WHERE id = ?', (account_id,)))
 
 
 def water_owed(aging, period):

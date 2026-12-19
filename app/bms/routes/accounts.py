@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
+from ..money import format_pesos
 
 READ_ROLES = ('admin', 'staff', 'cashier')
 EDIT_ROLES = ('admin', 'staff')
@@ -17,7 +18,9 @@ LEDGER_ROWS_SHOWN = 100
 READING_ROWS_SHOWN = 24
 CATEGORY_OPTIONS = (('residential', 'Residential'), ('commercial', 'Commercial'))
 TYPE_TO_CHECK = 'check'  # list filter: the type is not certain (accounts.type_check)
+WATER_ONLY = 'water_only'  # list filter: a water bill without monthly dues (accounts.has_dues)
 STATUS_OPTIONS = (('active', 'Active'), ('disconnected', 'Disconnected'), ('closed', 'Closed'))
+# accounts.has_dues = 0 is the opposite: a water bill without dues (club houses, HOA offices, 2026-12-19).
 # accounts.has_water: a homeowner who pays only monthly dues gets no reading, no water bill and no dues charge (office, 2026-12-12).
 WATER_OPTIONS = (('yes', 'Yes: meter reading and water bill'), ('no', 'No: monthly dues and misc only'))
 # The edit form's fields, for locking, versions and the merge (editing.py).
@@ -49,16 +52,18 @@ LISTED = "a.is_hidden = 0 AND a.archived_status = ''"
 def account_list(req):
     search = req.query.get('q', '').strip()[:80]
     status = req.list_filter('status', ('all',) + tuple(value for value, _ in STATUS_OPTIONS))
-    category = req.list_filter('type', ('all', TYPE_TO_CHECK) + tuple(value for value, _ in CATEGORY_OPTIONS))
+    category = req.list_filter('type', ('all', TYPE_TO_CHECK, WATER_ONLY) + tuple(value for value, _ in CATEGORY_OPTIONS))
     where, params = search_clause(search)
     where += (' AND' if where else ' WHERE') + f' {LISTED}'
     with db.connect() as c:
         phases = load_phases(c)
         phase_id = req.list_filter('phase', ('all',) + tuple(p['id'] for p in phases))
-        if category != 'all':  # a type nobody confirmed counts as neither residential nor commercial
+        if category == WATER_ONLY:
+            where += ' AND a.has_dues = 0'
+        elif category != 'all':  # a type nobody confirmed counts as neither residential nor commercial
             where += " AND a.type_check " + ('<>' if category == TYPE_TO_CHECK else '=') + " ''"
         for column, value in (('a.phase_id', phase_id), ('a.status', status), ('a.category', category)):
-            if value not in ('all', TYPE_TO_CHECK):
+            if value not in ('all', TYPE_TO_CHECK, WATER_ONLY):
                 where, params = where + f' AND {column} = ?', params + (value,)
         query = {k: v for k, v in (('q', search), ('phase', phase_id), ('status', status), ('type', category)) if v and v != 'all'}
         sort = ui.Sort.from_query(req.query, '/accounts' + ('?' + urlencode(query) if query else ''), LIST_SORT_COLUMNS)
@@ -68,7 +73,7 @@ def account_list(req):
         page = min(max(_int_or(req.query.get('page'), 1), 1), pages)
         order_sql, order_params = sort.order(LIST_ORDER, 'LOWER(a.name), a.id', 'LOWER(a.name), a.id')
         rows = c.all(
-            'SELECT a.id, a.account_no, a.name, a.address, a.category, a.type_check, a.status, p.code AS phase, '
+            'SELECT a.id, a.account_no, a.name, a.address, a.category, a.type_check, a.has_dues, a.status, p.code AS phase, '
             f'CASE WHEN {billing.HAS_WATER} THEN 1 ELSE 0 END AS on_water, '
             '(SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l WHERE l.account_id = a.id) AS balance_cents '
             f'FROM accounts a JOIN phases p ON p.id = a.phase_id{where} ORDER BY {order_sql} LIMIT ? OFFSET ?',
@@ -86,7 +91,8 @@ def account_list(req):
     filters = ui.join([
         phase_field(phases, phase_id),
         ui.select('Status', 'status', [('all', 'Any status')] + list(STATUS_OPTIONS), value=status),
-        ui.select('Type', 'type', [('all', 'Any type'), *CATEGORY_OPTIONS, (TYPE_TO_CHECK, 'To check')], value=category),
+        ui.select('Type', 'type', [('all', 'Any type'), *CATEGORY_OPTIONS, (WATER_ONLY, 'Water only, no monthly dues'),
+                                  (TYPE_TO_CHECK, 'To check')], value=category),
     ])
     body = ui.join([
         ui.heading('Homeowners', actions=actions),
@@ -102,7 +108,9 @@ def account_list(req):
 def _type_cell(row):
     if not row['on_water']:
         return 'Monthly dues only'
-    return ui.pill('Check type', 'warn') if row['type_check'] else row['category'].title()
+    if row['type_check']:
+        return ui.pill('Check type', 'warn')
+    return row['category'].title() + ('' if row['has_dues'] else ', water only')
 
 
 def types_notice(count, user):
@@ -269,6 +277,8 @@ def update_account(req, c):
     new_values = {**_read_account_fields(req, account), 'status': req.choice('status', [s for s, _ in STATUS_OPTIONS], 'status')}
     if account['phase_dues_only']:
         new_values['has_water'] = 0
+    if not new_values['has_water'] and not account['has_dues']:
+        raise UserError('This homeowner is set to water only, without monthly dues. Press “Charge monthly dues” on its page first.')
     changes = {name: value for name, value in new_values.items() if account[name] != value}
     target = f"/accounts/{account['id']}"
     editing.release(c, 'accounts', account['id'], req.user)
@@ -306,14 +316,20 @@ class Connection:
 CONNECTIONS = {
     'disconnected': Connection('Disconnect water', {'status': 'disconnected'},
                                'No more meter reading and no new water bill. What is owed stays owed and can be paid. A draft bill already '
-                               'made stays, so the water used before today can still be billed. Monthly dues go on: they are charged when '
-                               'you press Reconnect water.', 'Water disconnected.'),
+                               'made stays, so the water used before today can still be billed. Monthly dues, if any, go on: they are '
+                               'charged when you press Reconnect water.', 'Water disconnected.'),
     'active': Connection('Reconnect water', {'status': 'active'},
                          'The homeowner is active again: back on the reading sheet and the water bills.', 'Water reconnected.'),
     'dues_only': Connection('Switch to monthly dues only', {'has_water': 0, 'status': 'active'},
                             'The homeowner stays active with monthly dues and misc fees only: no meter reading, no notice, no water bill, and '
                             'no dues are charged by a statement. A draft water bill is discarded. What is owed stays owed and can be paid.',
                             'Now monthly dues and misc only.'),
+    'water_only': Connection('Switch to water only', {'has_dues': 0},
+                             'The homeowner keeps the meter reading and the water bill, but no monthly dues are charged from now on. A draft '
+                             'SOA loses its monthly dues at once; an SOA already issued stays as it is.', 'Now water only, no monthly dues.'),
+    'with_dues': Connection('Charge monthly dues', {'has_dues': 1},
+                            'Monthly dues are charged with the water bill again, starting with the draft SOA if there is one. Months already '
+                            'passed are not charged.', 'Monthly dues are charged again.'),
     'water': Connection('Give HOA water', {'has_water': 1, 'status': 'active'},
                         'The homeowner gets HOA water: on the reading sheet and the water bills from now on.', 'Now with HOA water.'),
 }
@@ -325,7 +341,8 @@ def connection_choices(account):
         return ()
     if not account['has_water']:
         return ('water',)
-    return ('active' if account['status'] == 'disconnected' else 'disconnected', 'dues_only')
+    connect = 'active' if account['status'] == 'disconnected' else 'disconnected'
+    return (connect, 'water_only', 'dues_only') if account['has_dues'] else (connect, 'with_dues')
 
 
 @route('GET', '/accounts/{id}/connection', roles=EDIT_ROLES)
@@ -333,7 +350,8 @@ def connection_page(req):
     key = req.query.get('to', '')
     with db.connect() as c:
         account = _load_account(c, req.params['id'])
-        dues_off = dues_while_off(c, account['id']) if key == 'active' else None
+        dues_off = dues_while_off(c, account['id']) if key == 'active' and account['has_dues'] else None
+        dues_owed = cashier.still_owed(c, account['id'], 'dues') if key == 'water_only' else 0
     refuse_archived(account)
     target = f"/accounts/{account['id']}"
     if key not in CONNECTIONS:
@@ -343,7 +361,9 @@ def connection_page(req):
         raise UserError('This homeowner is already changed. Open the homeowner again to see it.')
     fields = ui.join([ui.raw(f'<input type="hidden" name="to" value="{ui.esc(key)}">'), editing.version_fields(account['version'], {}),
                       _dues_while_off_fields(dues_off) if dues_off else '',
-                      ui.reason('Why?', hint='Required. For example: moved out; unpaid 3 months; uses own deep well.')])
+                      ui.checkbox(f'Take off the monthly dues still owed, {format_pesos(dues_owed)}', 'clear_dues', checked=True,
+                                  hint='Untick it if those months must still be paid.') if dues_owed else '',
+                      ui.reason('Why?', hint='Required. For example: moved out; unpaid 3 months; club house, no dues.')])
     # data-sum: app.js shows and sends the months only while their box is ticked (data-if).
     body = ui.join([
         ui.heading(f"{change.button}: {account['name']}", f"Account {account['account_no']} · {account['address']}",
@@ -374,10 +394,28 @@ def change_connection(req, c):
         raise UserError('Someone saved this homeowner after you opened this page. Open it again to see their change.')
     reason = req.text('reason', 'Reason', limit=ui.REASON_MAX)
     dropped = _drop_water_drafts(c, account['id'], reason) if changes.get('has_water') == 0 else 0
+    cleared = _take_off_open_dues(c, req.user, account, reason) if key == 'water_only' and req.form.get('clear_dues') == 'yes' else {}
+    if 'has_dues' in changes:
+        # NOTE: cycle imports this module, so it is imported here, when the dues change.
+        from .cycle import refresh_drafts
+        refresh_drafts(c, account_id=account['id'])
     audit.log(c, req.user, 'account.update', 'account', account['id'], {name: account[name] for name in changes},
-              {**changes, **({'drafts_discarded': dropped} if dropped else {})})
-    dues = _charge_dues_while_off(req, c, account, reason) if key == 'active' and req.form.get('with_dues') == 'yes' else ''
+              {**changes, **({'drafts_discarded': dropped} if dropped else {}), **cleared})
+    if cleared:
+        return Redirect(target, ('success', f"{change.done} {format_pesos(cleared['dues_taken_off_cents'])} of unpaid dues was taken off."))
+    dues = _charge_dues_while_off(req, c, account, reason) if key == 'active' and account['has_dues'] and req.form.get('with_dues') == 'yes' else ''
     return Redirect(target, ('success', change.done + dues + (' Its draft water bill was discarded.' if dropped else '')))
+
+
+def _take_off_open_dues(c, user, account, reason):
+    """One credit for all the dues still owed, so what was already paid or taken off by hand is not credited twice. Returns
+    what the activity entry keeps: undo takes the credit back with it."""
+    owed = cashier.still_owed(c, account['id'], 'dues')
+    if not owed:
+        return {}
+    entry_id = ledger.post(c, account['id'], 'adjustment', -owed, period=None, memo=f'No monthly dues, water only: {reason}',
+                           user=user, applies_to='dues')
+    return {'dues_taken_off_cents': owed, 'ledger_entry': entry_id}
 
 
 DUES_WHILE_OFF_MEMO = 'Monthly dues while the water was off'
@@ -553,6 +591,7 @@ def account_detail(req):
             ('Account no.', ui.copyable(account['account_no'])), ('Phase', account['phase_name']),
             ('Type', ui.pill('To check', 'warn') if account['type_check'] else account['category'].title()), ('Status', account['status'].title()),
             ('Water from the HOA', 'Yes' if on_water else 'No, monthly dues and misc only'),
+            ('Monthly dues', 'Yes' if account['has_dues'] else 'No, water bill only'),
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
         ui.figures([_balance_figure(balance)]),

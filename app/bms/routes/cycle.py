@@ -1186,22 +1186,25 @@ def refresh_drafts(c, *, account_id=None, ids=None):
         if not ids:
             return set()
         only, params = f" AND b.id IN ({', '.join('?' for _ in ids)})", tuple(ids)
-    drafts = c.all("SELECT b.id, b.account_id, b.period, b.detail FROM bills b JOIN accounts a ON a.id = b.account_id "
+    drafts = c.all("SELECT b.id, b.account_id, b.period, b.detail, a.has_dues FROM bills b JOIN accounts a ON a.id = b.account_id "
                    f"WHERE b.status = 'draft' AND a.type_check = ''{only}", params)
     settings, months, changed = statements.office_settings(c), {}, set()
     for bill in drafts:
         if bill['period'] not in months:
             months[bill['period']] = plan_for(c, bill['period']), dues_paid_ahead(c, bill['period'], account_id)
         plan, paid_ahead = months[bill['period']]
-        dues_months, is_paid_ahead = dues_now(json.loads(bill['detail']), bill['account_id'] in paid_ahead, settings)
+        dues_months, is_paid_ahead = dues_now(json.loads(bill['detail']), bill['account_id'] in paid_ahead, settings, bill['has_dues'])
         if refresh_draft(c, bill['id'], plan, settings, dues_months=dues_months, dues_paid_ahead=is_paid_ahead):
             changed.add(bill['id'])
     return changed
 
 
-def dues_now(detail, is_paid_ahead, settings):
-    """(months of dues, whether they are left out because they are paid) a draft should carry now. A draft of several months,
-    or one somebody typed 0 on, is the office's own choice and stays. Pure."""
+def dues_now(detail, is_paid_ahead, settings, has_dues):
+    """(months of dues, whether they are left out because they are paid or not due at all) a draft should carry now. A draft
+    of several months, or one somebody typed 0 on, is the office's own choice and stays, except that a homeowner without
+    monthly dues (accounts.has_dues) never has any. Pure."""
+    if not has_dues:
+        return 0, True
     if is_paid_ahead and detail['dues_months'] <= 1:
         return 0, True
     if detail.get('dues_paid_ahead') and not is_paid_ahead and settings['dues_on_water_bill']:
@@ -1224,7 +1227,8 @@ def bill_values(account, reading, plan, settings, *, dues_months, other_lines, p
     balance; of the dues paid ahead in it (`dues_credit_cents`) only this bill's dues come off (ledger.dues_not_on_statement).
 
     `average` ({'m3', 'basis'}) marks a reading the office billed as an average; the statement prints it.
-    `dues_paid_ahead` marks a bill without dues because they are paid already, so they come back when that payment is voided."""
+    `dues_paid_ahead` marks a bill without dues because they are paid already or the homeowner has none (accounts.has_dues), so
+    they come back when that payment is voided or the homeowner gets dues again."""
     calc = billing.calculate_reading(reading, billing.plan_config(plan), account['category'])
     dues_rate = int(settings['dues_cents'])
     dues = dues_rate * dues_months
@@ -1319,7 +1323,7 @@ def make_drafts(req, c):
     only_account = ' AND r.account_id = ?' if account_id else ''
     params = (period, account_id) if account_id else (period,)
     to_bill = c.all(
-        'SELECT r.*, a.category, a.type_check, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
+        'SELECT r.*, a.category, a.type_check, a.has_dues, a.name FROM readings r JOIN accounts a ON a.id = r.account_id '
         f"WHERE r.period = ?{only_account} AND {READ} AND a.status <> 'closed' AND {billing.HAS_WATER} AND NOT EXISTS "
         "(SELECT 1 FROM bills b WHERE b.account_id = r.account_id AND b.period = r.period AND b.status <> 'cancelled')",
         params)
@@ -1350,11 +1354,12 @@ def make_drafts(req, c):
     paid_ahead = dues_paid_ahead(c, period) if dues_months else set()
     for reading in readings:
         meter = meters.get(reading['account_id'])
+        is_without_dues = reading['account_id'] in paid_ahead or not reading['has_dues']
         values = bill_values({'category': reading['category']}, reading, plan, settings,
-                             dues_months=0 if reading['account_id'] in paid_ahead else dues_months, other_lines=[],
+                             dues_months=0 if is_without_dues else dues_months, other_lines=[],
                              prior_cents=balances.get(reading['account_id'], 0), dues_credit_cents=dues_credits.get(reading['account_id'], 0),
                              meter_no=meter['meter_no'] if meter else '',
-                             bulk=bulk, dues_paid_ahead=reading['account_id'] in paid_ahead)
+                             bulk=bulk, dues_paid_ahead=is_without_dues)
         bill_id = db.new_id()
         # statement_no is NOT NULL UNIQUE; the real number is given only when the bill is issued.
         c.insert('bills', {'id': bill_id, 'statement_no': f'DRAFT-{bill_id}', 'account_id': reading['account_id'],
@@ -1957,6 +1962,8 @@ def set_dues_months(req, c):
     months = _int_or(req.form.get('months'), -1)
     if not 0 <= months <= MAX_DUES_MONTHS:
         raise UserError(f'Months of dues must be a whole number from 0 to {MAX_DUES_MONTHS}.')
+    if months and not c.scalar('SELECT has_dues FROM accounts WHERE id = ?', (bill['account_id'],)):
+        raise UserError('This homeowner is set to water only, without monthly dues. Press “Charge monthly dues” on the homeowner’s page first.')
     refresh_draft(c, bill['id'], plan_for(c, bill['period']), statements.office_settings(c), dues_months=months)
     audit.log(c, req.user, 'bill.dues_months', 'bill', bill['id'], {'months': json.loads(bill['detail'])['dues_months']}, {'months': months})
     return Redirect(f"/cycle/bills/{bill['id']}", ('success', 'Dues updated.' + editing.kept_note(kept, BILL_LABELS, who)))
@@ -2013,13 +2020,14 @@ def remake_draft(c, user, cancelled_id, reason, *, reverts_id=None, average=None
     if reading is None:
         raise UserError('The reading of this bill was taken back. Enter the reading again, then make the draft bill.')
     detail, settings = json.loads(old['detail']), statements.office_settings(c)
-    account = c.one('SELECT id, category, type_check, archived_status FROM accounts WHERE id = ?', (old['account_id'],))
+    account = c.one('SELECT id, category, type_check, has_dues, archived_status FROM accounts WHERE id = ?', (old['account_id'],))
     if account['archived_status']:
         raise UserError(f"{old['name']} is in the archive. Bring the homeowner back first.")
     if account['type_check']:
         raise UserError(f"The type of {old['name']} is not checked yet. Choose it in Homeowners > Check types, then make the draft bill.")
     # The dues may have been paid since the old bill was made.
-    dues_months, is_paid_ahead = dues_now(detail, old['account_id'] in dues_paid_ahead(c, old['period'], old['account_id']), settings)
+    dues_months, is_paid_ahead = dues_now(detail, old['account_id'] in dues_paid_ahead(c, old['period'], old['account_id']), settings,
+                                          account['has_dues'])
     values = bill_values(account, reading, plan_for(c, old['period']), settings,
                          dues_months=dues_months, dues_paid_ahead=is_paid_ahead,
                          other_lines=detail['other_lines'], prior_cents=ledger.balance(c, old['account_id']),
