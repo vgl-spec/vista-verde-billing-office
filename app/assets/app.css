@@ -954,6 +954,11 @@ html.sheet-open { overflow: hidden; }
 
 .pager-info { color: var(--muted); }
 
+/* Links to the sections of one long page, and the room the sticky top bar needs above the section they open. */
+.jump { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; margin-top: 1rem; }
+.jump a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.jump-target { scroll-margin-top: calc(var(--topbar) + 0.5rem); }
+
 /* ---------- 10. Forms ---------- */
 
 .form { display: grid; gap: 1.1rem; max-width: 36rem; }

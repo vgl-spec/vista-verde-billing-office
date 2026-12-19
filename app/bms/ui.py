@@ -363,21 +363,26 @@ def steps(items: Iterable[Mapping]) -> Safe:
     return Safe(f'<ol class="steps">{"".join(entries)}</ol>')
 
 
-def pagination(page: int, pages: int, base: str, *, total: int | None = None, noun: str = "record") -> Safe:
-    """Previous / Next with a plain-words position. `base` is a path, optionally with a query."""
+def pagination(page: int, pages: int, base: str, *, total: int | None = None, noun: str = "record", param: str = "page",
+               anchor: str = "", label: str = "Pages") -> Safe:
+    """Previous / Next with a plain-words position. `base` is a path, optionally with a query.
+
+    A page with several lists gives each its own `param` (its page number in the address), `anchor` (the id the browser
+    returns to, so the press does not jump to the top) and `label` (what a screen reader calls it)."""
     if pages <= 1:
         return Safe("")
     page = min(max(int(page), 1), pages)
     joiner = "&" if "?" in base else "?"
+    fragment = f"#{anchor}" if anchor else ""
 
-    def link(target: int, label: str) -> str:
-        return f'<a class="btn btn-secondary" href="{_href(f"{base}{joiner}page={target}")}">{label}</a>'
+    def link(target: int, words: str) -> str:
+        return f'<a class="btn btn-secondary" href="{_href(f"{base}{joiner}{param}={target}{fragment}")}">{words}</a>'
 
     previous = link(page - 1, "← Previous") if page > 1 else ""
     following = link(page + 1, "Next →") if page < pages else ""
     count = f" · {total:,} {noun}{'' if total == 1 else 's'}" if total is not None else ""
     return Safe(
-        f'<nav class="pager" aria-label="Pages">{previous}'
+        f'<nav class="pager" aria-label="{_text(label)}">{previous}'
         f'<span class="pager-info">Page {page} of {pages}{_text(count)}</span>{following}</nav>'
     )
 

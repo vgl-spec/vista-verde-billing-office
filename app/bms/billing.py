@@ -122,6 +122,12 @@ def reading_usage(reading):
     return parse_reading(reading['present']) - parse_reading(reading['previous']) + old_meter_usage(reading)
 
 
+def never_ran(reading):
+    """A meter still at 0: no water went through it yet (a new connection, or a month typed 0 to 0 from before the homeowner
+    was connected). Such a month says nothing about what the homeowner uses, so no average counts it."""
+    return parse_reading(reading['present']) == 0 and reading_usage(reading) == 0
+
+
 def usage_sql(alias):
     """`reading_usage` in SQL over the readings row `alias`."""
     return (f'(CAST({alias}.present AS NUMERIC) - CAST({alias}.previous AS NUMERIC) '

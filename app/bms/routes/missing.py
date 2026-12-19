@@ -383,7 +383,8 @@ def _meter_at(meters, day):
 def _write(c, user, account, month, values, rows, meters, *, reason=''):
     """Save one month's reading and log it. `rows` (month -> reading) is brought up to date."""
     row = rows.get(month)
-    history = [_used(r) for m, r in rows.items() if statements.add_months(month, -3) <= m < month and _is_read(r) and is_real(r)]
+    history = [_used(r) for m, r in rows.items()
+               if statements.add_months(month, -3) <= m < month and _is_read(r) and is_real(r) and not billing.never_ran({'old_meter_used': '', **r})]
     used = _used({**(row or {}), **values})
     flag = 'meter replaced' if row and row['flag'] == 'meter replaced' else cycle.reading_flag(used, history)
     values = {**values, 'flag': flag}

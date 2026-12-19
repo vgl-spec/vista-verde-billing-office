@@ -11,7 +11,7 @@ SEVERITIES = ('info', 'warn', 'urgent')
 
 # Raised again by just opening a report: marked as done, they stay done until the numbers in them change.
 STAYS_DONE = ('overdue', 'disconnect_candidate')
-STATES = {'all': '', 'open': ' WHERE a.resolved_at IS NULL', 'done': ' WHERE a.resolved_at IS NOT NULL'}
+STATES = {'all': '', 'open': ' AND a.resolved_at IS NULL', 'done': ' AND a.resolved_at IS NOT NULL'}
 
 
 def raise_alert(c, kind, key, title, link, severity='warn'):
@@ -64,22 +64,32 @@ def resolve_alert(c, kind, key, user):
     return affected == 1
 
 
+def resolve_older_months(c, kind, period):
+    """Close the open alerts of `kind` for months before `period` (their key is the month): the report behind them shows one
+    month only, so an older one can never be acted on and would stay under the bell for good."""
+    c.execute('UPDATE alerts SET resolved_at = ?, resolved_by = NULL WHERE kind = ? AND key < ? AND resolved_at IS NULL',
+              (db.now(), kind, period))
+
+
 def reopen(c, alert_id):
     """Put an alert marked as done back among the open ones. Returns True if it was done."""
     return c.execute('UPDATE alerts SET resolved_at = NULL, resolved_by = NULL WHERE id = ? AND resolved_at IS NOT NULL',
                      (alert_id,)).rowcount == 1
 
 
-def listed(c, state, limit, offset=0):
-    """Open alerts first (most severe first), then the done ones, newest first. Nothing leaves the list."""
+def listed(c, state, kind, limit, offset=0):
+    """The alerts of one kind: open ones first (most severe first), then the done ones, newest first. Nothing leaves the list."""
     return c.all(
-        'SELECT a.*, u.display_name AS resolved_by_name FROM alerts a LEFT JOIN users u ON u.id = a.resolved_by' + STATES[state] +
+        'SELECT a.*, u.display_name AS resolved_by_name FROM alerts a LEFT JOIN users u ON u.id = a.resolved_by WHERE a.kind = ?'
+        + STATES[state] +
         " ORDER BY CASE WHEN a.resolved_at IS NOT NULL THEN 3 WHEN a.severity = 'urgent' THEN 0 WHEN a.severity = 'warn' THEN 1 ELSE 2 END, "
-        'COALESCE(a.resolved_at, a.created_at) DESC, a.id LIMIT ? OFFSET ?', (limit, offset))
+        'COALESCE(a.resolved_at, a.created_at) DESC, a.id LIMIT ? OFFSET ?', (kind, limit, offset))
 
 
-def count_all(c):
-    return c.scalar('SELECT COUNT(*) FROM alerts')
+def counts_by_kind(c):
+    """{kind: {'all': n, 'open': n, 'done': n}}."""
+    rows = c.all('SELECT kind, COUNT(*) AS n, COUNT(resolved_at) AS done FROM alerts GROUP BY kind')
+    return {row['kind']: {'all': row['n'], 'open': row['n'] - row['done'], 'done': row['done']} for row in rows}
 
 
 def count_open(c):

@@ -1,6 +1,7 @@
 """Reports, disconnection notices, the alerts page and CSV/XLSX exports."""
 import json
 import math
+import re
 from collections import defaultdict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -29,13 +30,28 @@ USAGE_FLAGS = {'all': 'Everyone', 'flagged': 'Flagged this month', 'zero use': '
 AGING_AGES = {'all': ('Any age', 0), '30': ('Over 30 days', 1), '60': ('Over 60 days', 2), '90': ('Over 90 days', 3)}
 MAX_LETTERS = 300
 MAX_LISTED_PAID_OUT = 200
-ALERTS_PAGE_SIZE = 100
+ALERTS_PAGE_SIZE = 10     # per section: each kind of alert has its own pages
+# Where Done goes back to: the Alerts page only, with its filter, page numbers and section.
+ALERTS_ADDRESS = re.compile(r'/alerts(\?[\w=&]*)?(#alerts-[a-z_]+)?')
 REPORTS_CRUMB = ('Reports', '/reports')
+# Every kind of alert: its section title and what the person reading it has to do. Sections show in this order.
 ALERT_GROUPS = {
-    'readings_missing': 'Readings still needed', 'reading_flag': 'Readings to double-check', 'bills_draft': 'Bills waiting',
-    'overdue': 'Overdue balances', 'disconnect_candidate': 'Possible disconnections', 'import_issue': 'Import problems',
-    'sync_conflict': 'Sync conflicts', 'sync_error': 'Sync problems', 'policy_unconfirmed': 'Rules to confirm',
-    'type_check': 'Types to check', 'to_settle': 'Cashier: to settle', 'copy_failed': 'Backups and Excel copies',
+    'readings_missing': ('Readings still needed', 'Open the list and type the readings. This closes by itself when everybody is read.'),
+    'reading_flag': ('Readings to double-check', 'The water used is zero, or much lower or higher than usual. Compare it with the reading '
+                     'sheet. Right: press “Mark as done”. Wrong: correct it in Reading & SOA > Enter readings, and it closes by itself '
+                     'when the use is normal.'),
+    'bills_draft': ('Bills waiting', 'Open the list, check the draft bills and issue them. This closes by itself when no draft is left.'),
+    'overdue': ('Overdue balances', 'For information: open the list to see who still owes. Nothing is charged by this alert.'),
+    'disconnect_candidate': ('Possible disconnections', 'Open the list, confirm each homeowner with the office and print the notice letters. '
+                             'The system never disconnects anybody: after the water is cut, a person presses “Disconnect water” on the '
+                             'homeowner’s page.'),
+    'import_issue': ('Import problems', 'Open the import and settle each item. It cannot be applied before that.'),
+    'sync_conflict': ('Sync conflicts', 'An administrator opens it and chooses which record is right.'),
+    'sync_error': ('Sync problems', 'An administrator opens it, or calls for support.'),
+    'policy_unconfirmed': ('Rules to confirm', 'An administrator opens it and confirms the billing rules.'),
+    'type_check': ('Types to check', 'Open the list and choose residential or commercial. These homeowners get no water bill until then.'),
+    'to_settle': ('Cashier: to settle', 'Open the list, give each payment its homeowner and answer the notes of the cashier.'),
+    'copy_failed': ('Backups and Excel copies', 'An administrator opens it, checks the free disk space and presses “Save copies now”.'),
 }
 EXPORT_TYPES = {'csv': 'text/csv; charset=utf-8',
                 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}
@@ -520,6 +536,7 @@ def _sync_overdue_alert(c, rows, period):
         alerts.raise_alert(c, 'overdue', period, f'{overdue:,} homeowners have balances unpaid for more than 30 days.', '/reports/aging', 'warn')
     else:
         alerts.resolve_alert(c, 'overdue', period, None)
+    alerts.resolve_older_months(c, 'overdue', period)
 
 
 def disconnection_candidates(rows, period, settings):
@@ -542,6 +559,7 @@ def disconnections_report(req):
                                '/reports/disconnections', 'urgent')
         else:
             alerts.resolve_alert(c, 'disconnect_candidate', period, None)
+        alerts.resolve_older_months(c, 'disconnect_candidate', period)
     phase_id, search = _list_filters(req, phases)
     query = _filter_query(phase_id, search)
     sort = ui.Sort.from_query(req.query, '/reports/disconnections' + ('?' + urlencode(query) if query else ''), DISCONNECT_SORT_COLUMNS)
@@ -797,41 +815,61 @@ def usage_report(req):
 def alerts_page(req):
     state = req.list_filter('show', tuple(alerts.STATES))
     with db.connect() as c:
-        waiting, every = alerts.count_open(c), alerts.count_all(c)
-        counts = {'all': every, 'open': waiting, 'done': every - waiting}
-        pages = max(1, math.ceil(counts[state] / ALERTS_PAGE_SIZE))
-        page_text = req.query.get('page', '')
-        page = min(max(int(page_text) if page_text.isascii() and page_text.isdigit() else 1, 1), pages)
-        rows = alerts.listed(c, state, ALERTS_PAGE_SIZE, (page - 1) * ALERTS_PAGE_SIZE)
-    can_resolve = req.user['role'] in RESOLVE_ROLES
-    grouped = defaultdict(list)
-    for row in rows:
-        grouped[row['kind']].append(row)
-    sections = [ui.section(label, ui.table(['', 'What', 'Since', '', ''], [_alert_row(req, alert, can_resolve) for alert in grouped[kind]]))
-                for kind, label in ALERT_GROUPS.items() if kind in grouped]
-    tabs = ui.tabs([{'label': f'{label} ({counts[key]:,})', 'href': '/alerts' if key == 'all' else f'/alerts?show={key}', 'current': key == state}
+        by_kind = alerts.counts_by_kind(c)
+        totals = {name: sum(counts[name] for counts in by_kind.values()) for name in alerts.STATES}
+        shown = [kind for kind in ALERT_GROUPS if by_kind.get(kind, {}).get(state)]
+        pages = {kind: max(1, math.ceil(by_kind[kind][state] / ALERTS_PAGE_SIZE)) for kind in shown}
+        at = {kind: min(max(_int_or(req.query.get(kind), 1), 1), pages[kind]) for kind in shown}
+        # One small query per section: at most as many as there are kinds of alert.
+        rows = {kind: alerts.listed(c, state, kind, ALERTS_PAGE_SIZE, (at[kind] - 1) * ALERTS_PAGE_SIZE) for kind in shown}
+    here = {**({} if state == 'all' else {'show': state}), **{kind: at[kind] for kind in shown if at[kind] > 1}}
+    sections = [_alert_section(req, kind, rows[kind], at[kind], pages[kind], by_kind[kind], state, here) for kind in shown]
+    jump = ui.raw('<nav class="jump" aria-label="Go to a section">' + ''.join(
+        f'<a href="#alerts-{kind}">{ui.esc(ALERT_GROUPS[kind][0])} ({by_kind[kind][state]:,})</a>' for kind in shown) + '</nav>')
+    tabs = ui.tabs([{'label': f'{label} ({totals[key]:,})', 'href': '/alerts' if key == 'all' else f'/alerts?show={key}', 'current': key == state}
                     for key, label in (('all', 'All'), ('open', 'Open'), ('done', 'Done'))])
     nothing = ui.empty('No alert was marked as done yet.' if state == 'done' else 'Nothing needs attention right now.')
     body = ui.join([
-        ui.heading('Alerts', f'{waiting:,} open. Each one links to the page where it can be fixed. Done alerts stay in the list.',
+        ui.heading('Alerts', f'{totals["open"]:,} open. Each section says what to do. Done alerts stay in the list.',
                    crumbs=[('Home', '/'), 'Alerts']),
-        tabs, *(sections or [nothing]),
-        ui.pagination(page, pages, '/alerts' + ('' if state == 'all' else f'?show={state}'), total=counts[state], noun='alert'),
+        tabs, jump if len(shown) > 1 else '', *(sections or [nothing]),
     ])
     return req.page('Alerts', body)
 
 
-def _alert_row(req, alert, can_resolve):
+def _alert_section(req, kind, rows, page, pages, counts, state, here):
+    """One kind of alert with its own pages: turning them leaves the other sections where they are."""
+    label, what_to_do = ALERT_GROUPS[kind]
+    anchor = f'alerts-{kind}'
+    can_resolve = req.user['role'] in RESOLVE_ROLES
+    back = '/alerts' + (f'?{urlencode(here)}' if here else '') + f'#{anchor}'
+    others = urlencode({name: value for name, value in here.items() if name != kind})
+    body = ui.join([
+        # On more than one page, the browser's own search and sorting would cover only the rows shown.
+        ui.table(['', 'What', 'Since', '', ''], [_alert_row(req, alert, can_resolve, back) for alert in rows], fixed_order=pages > 1),
+        ui.pagination(page, pages, '/alerts' + (f'?{others}' if others else ''), total=counts[state], noun='alert', param=kind, anchor=anchor,
+                      label=f'Pages of {label}')])
+    return ui.raw(f'<div class="jump-target" id="{anchor}">{ui.section(label, body, lead=what_to_do)}</div>')
+
+
+def _back_to_alerts(req):
+    """The Alerts page as the person left it; anything else in the form is ignored."""
+    back = req.form.get('back', '')
+    return back if ALERTS_ADDRESS.fullmatch(back) else '/alerts'
+
+
+def _alert_row(req, alert, can_resolve, back):
+    back_field = ui.raw(f'<input type="hidden" name="back" value="{ui.esc(back)}">')
     link = ui.button_link(alert['link'], 'Open', kind='secondary') if alert['link'] else ''
     since = db.office_day(alert['created_at'])
     if alert['resolved_at']:
         # What ended by itself (all readings entered, for example) is done without a name.
         who = f"by {alert['resolved_by_name']}, " if alert['resolved_by_name'] else ''
         what = ui.raw(f'{ui.esc(alert["title"])}<span class="grid-sub">Done {ui.esc(who)}{ui.esc(db.office_day(alert["resolved_at"]))}</span>')
-        action = ui.form(f"/alerts/{alert['id']}/reopen", req.user['csrf'], '', 'Not done yet', quiet=True) if can_resolve else ''
+        action = ui.form(f"/alerts/{alert['id']}/reopen", req.user['csrf'], back_field, 'Not done yet', quiet=True) if can_resolve else ''
         return [ui.pill('Done', 'neutral'), what, since, link, action]
     severity = {'urgent': ui.pill('Urgent', 'danger'), 'warn': ui.pill('Check', 'warn'), 'info': ui.pill('Note', 'info')}[alert['severity']]
-    action = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.remarks(), 'Mark as done',
+    action = ui.form(f"/alerts/{alert['id']}/resolve", req.user['csrf'], ui.join([back_field, ui.remarks()]), 'Mark as done',
                      confirm=f'Mark “{alert["title"]}” as done for everyone? It leaves the bell on every computer. '
                              'You can open it again from Alerts, Done.') if can_resolve else ''
     return [severity, alert['title'], since, link, action]
@@ -842,9 +880,9 @@ def reopen_alert(req, c):
     if c.scalar('SELECT 1 FROM alerts WHERE id = ?', (req.params['id'],)) is None:
         raise NotFound('That alert was not found.')
     if not alerts.reopen(c, req.params['id']):
-        return Redirect('/alerts', ('info', 'That alert is already open.'))
+        return Redirect(_back_to_alerts(req), ('info', 'That alert is already open.'))
     audit.log(c, req.user, 'alert.reopen', 'alert', req.params['id'], {'alert_state': 'done'}, {'alert_state': 'open'})
-    return Redirect('/alerts', ('success', 'The alert is open again.'))
+    return Redirect(_back_to_alerts(req), ('success', 'The alert is open again.'))
 
 
 @route('POST', '/alerts/{id}/resolve', roles=RESOLVE_ROLES)
@@ -853,9 +891,9 @@ def resolve_alert(req, c):
     if alert is None:
         raise NotFound('That alert was not found.')
     if not alerts.resolve_alert(c, alert['kind'], alert['key'], req.user):
-        return Redirect('/alerts', ('info', 'That alert was already marked as done.'))
+        return Redirect(_back_to_alerts(req), ('info', 'That alert was already marked as done.'))
     audit.log(c, req.user, 'alert.resolve', 'alert', req.params['id'], {'alert_state': 'open'}, {'alert_state': 'done'})
-    return Redirect('/alerts', ('success', 'Alert marked as done. It stays in the list.'))
+    return Redirect(_back_to_alerts(req), ('success', 'Alert marked as done. It stays in the list.'))
 
 
 # --- exports -------------------------------------------------------------------------------------------------

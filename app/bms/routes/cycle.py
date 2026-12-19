@@ -214,9 +214,10 @@ def load_reading_context(c, account_ids, period):
                        f"WHERE removed_on IS NULL AND account_id IN ({marks}) ORDER BY COALESCE(installed_on, ''), id", ids):
         ctx['meters'][meter['account_id']] = meter  # newest installed meter wins
     for row in c.all('SELECT r.account_id, r.previous, r.present, r.old_meter_used FROM readings r '
-                     f'WHERE r.period < ? AND r.period >= ? AND {READ} AND r.account_id IN ({marks})',
-                     (period, statements.add_months(period, -3)) + ids):
-        ctx['history'][row['account_id']].append(billing.reading_usage(row))
+                     f'WHERE r.period < ? AND r.period >= ? AND {READ} AND r.flag <> ? AND r.account_id IN ({marks})',
+                     (period, statements.add_months(period, -3), PREVIOUS_ONLY_FLAG) + ids):
+        if not billing.never_ran(row):
+            ctx['history'][row['account_id']].append(billing.reading_usage(row))
     ctx['bills'] = {r['account_id']: r for r in c.all(
         f"SELECT id, account_id, status FROM bills WHERE period = ? AND status <> 'cancelled' AND account_id IN ({marks})",
         (period,) + ids)}
@@ -1221,6 +1222,9 @@ def dues_paid_ahead(c, period):
 def make_drafts(req, c):
     period = req.period('period')
     account_id = req.form.get('account_id', '').strip()
+    if not account_id and period < billing.current_period(c):
+        # One homeowner's bill of an old month can be made again after it was cancelled; everybody's never is.
+        return Redirect('/cycle/bills?' + urlencode({'period': period}), ('warn', f'No draft bill was made. {_old_month_words(c, period)}'))
     only_account = ' AND r.account_id = ?' if account_id else ''
     params = (period, account_id) if account_id else (period,)
     to_bill = c.all(
@@ -1274,6 +1278,12 @@ def make_drafts(req, c):
 
 # --- bills: review and issue -------------------------------------------------------------------------------
 
+def _old_month_words(c, period):
+    month, current = statements.month_label(period), statements.month_label(billing.current_period(c))
+    return (f'{month} is an old month: what was owed for it is already in the balances, so its bills are not made for everyone. '
+            f'The billing month is {current}.')
+
+
 @route('GET', '/cycle/bills', roles=READ_ROLES)
 def bills_page(req):
     with db.connect() as c:
@@ -1321,22 +1331,34 @@ def bills_page(req):
         maynilad = billing.get_bulk_water(c, period)
         loss_notice = _system_loss_notice(c, maynilad, period, req.user) if summary['drafts'] else ''
         progress = None if account else phase_progress(c, period)
+        old_month = _old_month_words(c, period) if period < billing.current_period(c) else ''
+    month = statements.month_label(period)
+    if not account:
+        make_confirm = f'Make the draft bills of {month} for everyone with a reading? Nothing is charged until they are issued.'
+    elif old_month:
+        make_confirm = (f'{month} is an old month. A bill charges its water and monthly dues, also when no water was used. '
+                        'Make it only if this month was never billed.')
+    else:
+        make_confirm = ''
     make_form = ui.form('/cycle/bills/make', req.user['csrf'], ui.raw(
         f'<input type="hidden" name="period" value="{ui.esc(period)}">'
         + (f'<input type="hidden" name="account_id" value="{ui.esc(account_id)}">' if account else '')) + ui.remarks(),
         ui.join(['Make draft bill for this homeowner' if account else 'Make draft bills for everyone with a reading',
                  ui.dot('Do this next')]),
-        confirm='' if account else f'Make the draft bills of {statements.month_label(period)} for everyone with a reading? '
-                                   'Nothing is charged until they are issued.')
+        confirm=make_confirm)
     query.update(sort.params)
     chosen_phase = next((p for p in phases if p['id'] == phase_id), None)
     print_link = ui.button_link('/cycle/bills/print?' + urlencode({'period': period, **({'phase': phase_id} if chosen_phase else {})}),
                                 f"Print issued statements of {chosen_phase['name']}" if chosen_phase else 'Print issued statements',
                                 kind='secondary')
+    waiting = summary['drafts'] if account or not chosen_phase else next(p['drafts'] for p in progress if p['id'] == phase_id)
+    drafts_link = ui.button_link(_drafts_url(period, chosen_phase['id'] if chosen_phase else ''),
+                                 f"See draft SOAs of {chosen_phase['name'] if chosen_phase else 'all phases'} ({waiting:,})",
+                                 kind='secondary') if waiting and not account else ''
     lead = f"{statements.month_label(period)}" + (f" · {account['name']} ({account['account_no']})" if account else '')
     # Opened from a homeowner's "Make bill" button: lead back to that homeowner.
     crumbs = [('Homeowners', '/accounts'), (account['name'], f"/accounts/{account_id}"), 'Bills'] if account else [CYCLE_CRUMB, 'Bills']
-    parts = [ui.heading('Bills', lead, actions=print_link if summary['issued'] else '', crumbs=crumbs),
+    parts = [ui.heading('Bills', lead, actions=ui.join([drafts_link, print_link if summary['issued'] else '']), crumbs=crumbs),
              ui.figures([('Readings without a bill', f"{summary['to_make']:,}"), ('Drafts to check', f"{summary['drafts']:,}"),
                          ('Issued', f"{summary['issued']:,}")])]
     parts.append(account_routes.types_notice(summary['held'], req.user))
@@ -1354,8 +1376,11 @@ def bills_page(req):
     parts.append(loss_notice)
     if progress and len(progress) > 1:
         parts.append(_phase_progress_section(progress, period, phase_id))
-    if summary['to_make']:
+    can_make = summary['to_make'] and (account or not old_month)
+    if can_make:
         parts.append(ui.section('Step 1 · Make draft bills', make_form))
+    elif summary['to_make']:
+        parts.append(ui.notice(old_month, 'info'))
     if not account:
         bill_filters = ui.join([ui.field('Billing month', 'period', type='month', value=period),
                                 _status_select('Status', 'status', BILL_STATUS, status)])
@@ -1366,7 +1391,7 @@ def bills_page(req):
         lead='Flagged readings are listed first and are not ticked: open them before issuing. '
              'Zero-use bills are issued by an administrator.'))
     parts.append(ui.pagination(page, pages, '/cycle/bills?' + urlencode(query), total=total, noun='bill'))
-    return req.page('Bills', ui.join(parts), active='cycle', dots={'cycle'} if summary['to_make'] or summary['drafts'] else None,
+    return req.page('Bills', ui.join(parts), active='cycle', dots={'cycle'} if can_make or summary['drafts'] else None,
                     live=('bills', 'readings', 'ledger_entries', 'accounts'))
 
 
@@ -1427,6 +1452,10 @@ def phase_progress(c, period):
     return rows
 
 
+def _drafts_url(period, phase_id=''):
+    return '/cycle/bills/print?' + urlencode({'period': period, 'status': 'draft', **({'phase': phase_id} if phase_id else {})})
+
+
 def _phase_progress_section(progress, period, chosen):
     rows = []
     for p in progress:
@@ -1434,14 +1463,16 @@ def _phase_progress_section(progress, period, chosen):
         state = ui.pill('All issued', 'success') if done else ui.pill('Not done yet', 'neutral')
         show = ui.button_link('/cycle/bills?' + urlencode({'period': period, 'phase': p['id']}),
                               'Showing' if p['id'] == chosen else 'Show bills', kind='secondary')
+        drafts = ui.button_link(_drafts_url(period, p['id']), 'See draft SOAs', kind='secondary') if p['drafts'] else ''
         printed = ui.button_link('/cycle/bills/print?' + urlencode({'period': period, 'phase': p['id']}),
                                  f"Print {p['issued']:,} issued", kind='primary' if done else 'secondary') if p['issued'] else ''
         rows.append([p['name'], f"{p['not_read']:,}", f"{p['no_bill']:,}", f"{p['drafts']:,}", f"{p['issued']:,}", state,
-                     ui.raw(f'<span class="btn-row">{show}{printed}</span>')])
+                     ui.raw(f'<span class="btn-row">{show}{drafts}{printed}</span>')])
     table = ui.table(['Phase', 'Not read yet', 'Read, no bill yet', 'Drafts to check', 'Issued', 'Status', ''], rows,
                      numeric_cols=(1, 2, 3, 4), keys=[p['id'] for p in progress], fixed_order=True)
     return ui.section('Each phase', ui.raw(f'<div class="wide">{table}</div>'),
-                      lead='Print a phase’s statements once they are issued. The other phases do not have to be finished first.')
+                      lead='Check a phase’s draft SOAs before issuing: nothing is charged by looking. Print its statements once they are '
+                           'issued. The other phases do not have to be finished first.')
 
 
 def _issue_form(req, bills, priors, period, sort, scopes, query):
@@ -1710,7 +1741,7 @@ def average_suggestion(c, bill):
         f'SELECT r.period, r.previous, r.present, r.old_meter_used FROM readings r '
         f'WHERE r.account_id = ? AND r.period < ? AND {READ} AND r.flag NOT IN (?, ?) ORDER BY r.period DESC LIMIT ?',
         (bill['account_id'], bill['period'], AVERAGE_FLAG, PREVIOUS_ONLY_FLAG, AVERAGE_MONTHS))
-    used = [(r['period'], billing.reading_usage(r)) for r in reversed(rows)]
+    used = [(r['period'], billing.reading_usage(r)) for r in reversed(rows) if not billing.never_ran(r)]
     used = [(period, m3) for period, m3 in used if m3 >= 0]
     if not used:
         return '', ''
@@ -1942,6 +1973,7 @@ def print_statements(req):
             if len(ids) > MAX_PRINT_IDS or not all(_is_uuid(i) for i in ids):
                 raise NotFound('That list of bills is not valid.')
         part_note, title = '', 'Statements of account'
+        status = req.list_filter('status', ('issued', 'draft'), default='issued')
         if not raw_ids:
             # A whole month can exceed one printable page (Phase 1D alone is ~1,800 statements): print it in
             # numbered parts of MAX_PRINT_IDS, each telling the office which part it is and linking the next.
@@ -1949,20 +1981,26 @@ def print_statements(req):
             if not billing.PERIOD_PATTERN.fullmatch(period):
                 raise NotFound('That billing month is not valid.')
             phase_id = req.query.get('phase', 'all')
-            ids, total, part, parts = print_part(c, period, phase_id, _int_or(req.query.get('part'), 1))
+            ids, total, part, parts = print_part(c, period, phase_id, _int_or(req.query.get('part'), 1), status=status)
             phase_name = next((p['name'] for p in load_phases(c) if p['id'] == phase_id), '')
+            if status == 'draft':
+                title = 'Draft statements of account'
             if phase_name:
-                title = f'Statements of account – {phase_name}'
+                title += f' – {phase_name}'
             if parts > 1:
                 first = (part - 1) * MAX_PRINT_IDS + 1
                 part_note = ui.raw(f'<strong class="print-part">Part {part} of {parts}: statements {first:,} to {first + len(ids) - 1:,} '
                                    f'of {total:,}.</strong>')
                 if part < parts:
-                    query = urlencode({'period': period, 'phase': phase_id, 'part': part + 1})
-                    part_note += ui.raw(f' <a class="btn btn-secondary" href="/cycle/bills/print?{query}">After printing, open part {part + 1}</a>')
+                    query = urlencode({'period': period, 'phase': phase_id, 'part': part + 1, **({'status': status} if status == 'draft' else {})})
+                    words = 'Open' if status == 'draft' else 'After printing, open'
+                    part_note += ui.raw(f' <a class="btn btn-secondary" href="/cycle/bills/print?{ui.esc(query)}">{words} part {part + 1}</a>')
         models = statements.load_statements(c, ids)
         settings = statements.office_settings(c)
-    return _statement_document(title, models, settings, [CYCLE_CRUMB, BILLS_CRUMB, 'Print statements'], part_note)
+    if status == 'draft':
+        part_note = ui.raw('<strong class="print-part">Drafts to check, not yet issued: do not deliver.</strong> ') + part_note
+    return _statement_document(title, models, settings,
+                               [CYCLE_CRUMB, BILLS_CRUMB, 'Draft SOAs' if status == 'draft' else 'Print statements'], part_note, status)
 
 
 @route('GET', '/cycle/bills/{id}/statement', roles=PRINT_ROLES)
@@ -1991,26 +2029,27 @@ def word_statement(req):
     return Response.download(data, statements.DOCX_TYPE, f"statement-{bill['account_no']}-{bill['period']}.docx")
 
 
-def print_part(c, period, phase_id, part, size=None):
-    """Issued bills of one month (and phase) for one printable part: (ids, total, part, parts). Every bill is on
+def print_part(c, period, phase_id, part, size=None, status='issued'):
+    """Issued (or draft) bills of one month (and phase) for one printable part: (ids, total, part, parts). Every bill is on
     exactly one part, in account-number order."""
     size = size or MAX_PRINT_IDS
     clause, params = _phase_clause(phase_id, load_phases(c))
-    base_sql = f"FROM bills b JOIN accounts a ON a.id = b.account_id WHERE b.period = ? AND b.status = 'issued'{clause}"
-    total = c.scalar(f'SELECT COUNT(*) {base_sql}', (period,) + params)
+    base_sql = f"FROM bills b JOIN accounts a ON a.id = b.account_id WHERE b.period = ? AND b.status = ?{clause}"
+    params = (period, status) + params
+    total = c.scalar(f'SELECT COUNT(*) {base_sql}', params)
     parts = max(1, math.ceil(total / size))
     part = min(max(part, 1), parts)
     ids = [row['id'] for row in c.all(f'SELECT b.id {base_sql} ORDER BY a.account_no, b.id LIMIT ? OFFSET ?',
-                                      (period,) + params + (size, (part - 1) * size))]
+                                      params + (size, (part - 1) * size))]
     return ids, total, part, parts
 
 
-def _statement_document(title, models, settings, crumbs, part_note=''):
+def _statement_document(title, models, settings, crumbs, part_note='', status='issued'):
     toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}<button class="btn btn-primary" type="button" data-print>Print</button>'
                      f'{part_note}<span class="muted">{len(models)} statement{"s" if len(models) != 1 else ""}: one A4 sheet each, printed landscape, '
                      'with the member’s copy and the HOA copy side by side. Cut down the middle.</span></div>')
     pages = ui.join(statements.render_statement(model, settings) for model in models) if models else ui.empty(
-        'There are no issued statements to print for this choice.', ui.button_link('/cycle/bills', 'Back to bills'))
+        f'There are no {status} statements for this choice.', ui.button_link('/cycle/bills', 'Back to bills'))
     return Response(200, ui.document(title, toolbar + pages, stylesheet='print-landscape.css').encode('utf-8'))
 
 
