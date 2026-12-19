@@ -750,7 +750,7 @@ def _maynilad_section(bulk, loss_billed, period):
         ('Maynilad rate this month', f'₱{bulk.maynilad_rate} per m³'),
         ('System loss rate', f'₱{bulk.loss_rate} per m³'),
         *([('HOA subsidy', f'{bulk.subsidy_percent}%')] if bulk.subsidy_percent else []),
-        ('Charged to homeowners', f'₱{bulk.charged_loss_rate} per m³'),
+        ('Charged to homeowners', f'₱{bulk.charged_loss_rate} per m³' if bulk.is_charged else 'No'),
         ('System loss billed on issued statements', ui.money(loss_billed)),
     ]), lead=f'From Admin > Maynilad bill for {statements.month_label(period)}.')
 

@@ -1112,17 +1112,17 @@ def plan_for(c, period):
 
 
 def refresh_drafts_to_rates(c):
-    """Work every draft out again whose month now falls under another rate version; how many changed.
+    """Work every draft out again whose month now falls under another rate version or another system loss; how many changed.
 
     A draft keeps the amounts it was made with and issuing posts them as they are, so a new (or corrected, or undone)
     rate version must reach the drafts at once."""
-    drafts = c.all("SELECT id, period, rate_plan_id FROM bills WHERE status = 'draft' ORDER BY period")
-    plans, settings, changed = {}, None, 0
+    drafts = c.all("SELECT id, period, rate_plan_id, detail FROM bills WHERE status = 'draft' ORDER BY period")
+    months, settings, changed = {}, None, 0
     for bill in drafts:
-        if bill['period'] not in plans:
-            plans[bill['period']] = plan_for(c, bill['period'])
-        plan = plans[bill['period']]
-        if bill['rate_plan_id'] != plan['id']:
+        if bill['period'] not in months:
+            months[bill['period']] = plan_for(c, bill['period']), billing.period_bulk_rates(c, bill['period'])
+        plan, bulk = months[bill['period']]
+        if bill['rate_plan_id'] != plan['id'] or has_old_loss(bill, bulk):
             settings = settings or statements.office_settings(c)
             refresh_draft(c, bill['id'], plan, settings)
             changed += 1
@@ -1136,6 +1136,12 @@ def system_loss_line(usage, bulk):
     return {'m3': format_reading(usage), 'rate_cents': int(bulk.charged_loss_rate * 100),
             'full_rate_cents': int(bulk.loss_rate * 100), 'subsidy_percent': bulk.subsidy_percent,
             'amount_cents': round_half_up(usage * bulk.charged_loss_rate * 100)}
+
+
+def has_old_loss(bill, bulk):
+    """Whether a draft's system loss is not what its month charges now (the office stopped charging it, or the rate changed)."""
+    detail = json.loads(bill['detail'])
+    return detail.get('system_loss') != system_loss_line(parse_reading(detail['usage']), bulk)
 
 
 def bill_values(account, reading, plan, settings, *, dues_months, other_lines, prior_cents, meter_no, bulk=None, average=None,
@@ -1397,19 +1403,19 @@ def bills_page(req):
 
 def _system_loss_notice(c, maynilad, period, user):
     """Issuing is final, and a bill issued without its system loss (or with a loss worked out before a reading changed)
-    keeps it. '' when the month's system loss is in and still agrees with the readings."""
+    keeps it. '' when the month charges no system loss, or when it is in and still agrees with the readings."""
+    if not billing.charges_loss(maynilad):
+        return ''
     # NOTE: phase_totals imports this module, so it is imported here, when the page is drawn.
     from . import phase_totals
     month = statements.month_label(period)
-    use = phase_totals.month_use(c, period) if maynilad else None
-    worked = phase_totals.worked_out_loss(maynilad, use) if use else None
+    use = phase_totals.month_use(c, period)
+    worked = phase_totals.worked_out_loss(maynilad, use)
     if not billing.bulk_missing(maynilad):
         if worked is None or worked == phase_totals.saved_loss(maynilad):
             return ''
         why = (f'The system loss saved for {month} is not what the readings give now (a reading changed after it was worked out). '
                'An administrator opens the Maynilad bill and presses Save to work it out again.')
-    elif not maynilad:
-        why = f'The Maynilad bill of {month} is not entered yet.'
     elif worked is not None:
         why = (f'Every phase of {month} is read. An administrator opens the Maynilad bill and presses Save to work out the '
                'system loss.')
@@ -1574,9 +1580,9 @@ def issue_bills(req, c):
     dues_paid = [b for b in drafts if b['id'] not in looked_at and b['account_id'] in paid_ahead
                  and json.loads(b['detail'])['dues_months'] == 1]
     looked_at |= {b['id'] for b in dues_paid}
-    # Made under another rate version (one saved or undone since, or brought in by sync): never issue old prices.
-    month_plan = plan_for(c, period) if drafts else None
-    old_rates = [b for b in drafts if b['id'] not in looked_at and b['rate_plan_id'] != month_plan['id']]
+    # Made under another rate version or system loss (saved or undone since, or brought in by sync): never issue old prices.
+    month_plan, month_loss = (plan_for(c, period), billing.period_bulk_rates(c, period)) if drafts else (None, None)
+    old_rates = [b for b in drafts if b['id'] not in looked_at and (b['rate_plan_id'] != month_plan['id'] or has_old_loss(b, month_loss))]
     waiting = {b['id'] for b in unchecked + stale + dues_paid + old_rates}
     drafts = [b for b in drafts if b['id'] not in waiting]
     for bill in stale + old_rates:
@@ -1606,7 +1612,7 @@ def issue_bills(req, c):
     if dues_paid:
         message += f' {len(dues_paid)} not issued: the dues were paid at the cashier meanwhile, so they were taken off. Check them, then issue.'
     if old_rates:
-        message += f' {len(old_rates)} not issued: the water rates changed, so the amounts were worked out again. Check them, then issue.'
+        message += f' {len(old_rates)} not issued: the water rates or the system loss changed, so the amounts were worked out again. Check them, then issue.'
     if held or unchecked or stale or dues_paid or old_rates:
         return Redirect(back, ('warn', message))
     return Redirect(back, ('success', message))

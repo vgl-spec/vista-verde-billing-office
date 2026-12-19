@@ -707,7 +707,7 @@ def _rate_jumps(old_config, new_config):
 # readings (Jorell, 2026-12-18: "hindi inii-input, kino-compute ng system").
 MAYNILAD_LABELS = {'maynilad_bill': 'Total Maynilad bill', **{f'{key}_m3': f'{label} mother meter' for key, label in billing.MOTHER_METERS},
                    'maynilad_m3': 'Total Maynilad cubic metres',
-                   'has_subsidy': 'The HOA pays part of the system loss', 'subsidy_percent': 'HOA subsidy'}
+                   'charge_loss': 'Charge the system loss to the homeowners', 'has_subsidy': 'The HOA pays part of the system loss', 'subsidy_percent': 'HOA subsidy'}
 MAYNILAD_CANONICAL = {'maynilad_bill': parse_pesos, 'subsidy_percent': int,
                       **{name: lambda text: billing.parse_cubic_meters(text, 'Cubic metres')
                          for name in ('maynilad_m3', *(f'{key}_m3' for key, _ in billing.MOTHER_METERS))}}
@@ -719,7 +719,7 @@ def _maynilad_text(figures):
     meters, subsidy = figures.get('meters') or {}, int(figures.get('subsidy_percent', 0))
     return {'maynilad_bill': _money_text(figures.get('maynilad_bill_cents')),
             **{f'{key}_m3': _cubic_text(meters.get(key)) for key, _ in billing.MOTHER_METERS},
-            'maynilad_m3': _cubic_text(figures.get('maynilad_m3')), 'has_subsidy': 'yes' if subsidy else '',
+            'maynilad_m3': _cubic_text(figures.get('maynilad_m3')), 'charge_loss': 'yes' if billing.charges_loss(figures) else '', 'has_subsidy': 'yes' if subsidy else '',
             'subsidy_percent': str(subsidy) if subsidy else ''}
 
 
@@ -748,11 +748,11 @@ def maynilad_page(req):
         result = ui.notice((f'The system loss saved for {month} ({saved_loss[0]:,} m³, {format_pesos(saved_loss[1])}) is not what the '
                             f'readings give now ({worked[0]:,} m³, {format_pesos(worked[1])}). Press Save below to work it out again'
                             if saved_loss else f'Every phase of {month} is read. Press Save below to work out the system loss')
-                           + ' and put it on the draft bills, before they are issued.', 'warn')
+                           + (' and put it on the draft bills, before they are issued.' if billing.charges_loss(figures) else '.'), 'warn')
     elif figures and not rates and (typed_missing := [label for label in billing.bulk_missing(figures) if 'system loss' not in label]):
         # The loss itself is never typed: what keeps it out is in the breakdown below.
         result = ui.notice(f'{month} is saved but not complete. Still missing: {", ".join(typed_missing)}. '
-                           'No system loss is charged until these are filled in.', 'warn')
+                           'No system loss is worked out until these are filled in.', 'warn')
     if rates:
         result = ui.join([result, ui.section(f'Rates for {month}', ui.facts([
             ('Maynilad rate', f"{format_pesos(figures['maynilad_bill_cents'])} ÷ {figures['maynilad_m3']} m³ = ₱{rates.maynilad_rate} per m³"),
@@ -761,7 +761,8 @@ def maynilad_page(req):
             *([('Mother meters', ' + '.join(f"{label} {Decimal(figures['meters'][key]):,} m³" for key, label in billing.MOTHER_METERS
                                              if key in figures['meters']))]
               if figures.get('meters') else []),
-            ('Charged to homeowners', f'₱{rates.charged_loss_rate} per m³ of water used, as a separate "System loss" line'),
+            ('Charged to homeowners', f'₱{rates.charged_loss_rate} per m³ of water used, as a separate "System loss" line' if rates.is_charged
+             else 'No. The bills of this month have no system loss. What is still owed from older months stays on the statement'),
         ]))])
     fields = ui.join([
         ui.raw(f'<input type="hidden" name="period" value="{ui.esc(period)}">'),
@@ -773,12 +774,16 @@ def maynilad_page(req):
                    attrs='inputmode="decimal"', required=False) for key, label in billing.MOTHER_METERS],
         ui.field('Total Maynilad cubic metres', 'maynilad_m3', value=text['maynilad_m3'], attrs='inputmode="decimal"',
                  required=False, optional_tag=LATER, hint='Leave empty to add the two mother meters. For example 55,619'),
+        ui.checkbox(MAYNILAD_LABELS['charge_loss'], 'charge_loss', checked=bool(text['charge_loss']),
+                    hint='Leave it unticked when the homeowners do not pay system loss this month. Unpaid system loss of older months '
+                         'stays on their statements either way.'),
+        ui.raw('<div data-if="charge_loss">'),
         # Office, 2026-12-12: a subsidy is decided now and then; unticked, the box is hidden (and not sent) and it is 0.
         ui.checkbox('The HOA pays part of the system loss (subsidy)', 'has_subsidy', checked=bool(text['has_subsidy'])),
         ui.raw('<div data-if="has_subsidy">'),
         ui.field('HOA subsidy (% of system loss the HOA pays)', 'subsidy_percent', value=text['subsidy_percent'] or '0',
                  attrs='inputmode="numeric"', hint='June 2026 was 50.'),
-        ui.raw('</div>'),
+        ui.raw('</div></div>'),
         ui.reason('Where are these figures from?', required=False, hint='For example: Maynilad bill received November 20.'),
     ])
     pick = ui.join([ui.raw('<form class="form filters" method="get" action="/admin/maynilad">'),
@@ -794,10 +799,11 @@ def maynilad_page(req):
     body = ui.join([
         ui.notice('Type the Maynilad bill each month. The system works out the system loss itself: the Maynilad bill less '
                   'what every phase used and is charged, once every phase is read. Then the rate per m³ the way the office does: '
-                  'total bill ÷ cubic metres, and system loss amount ÷ its cubic metres.'),
+                  'total bill ÷ cubic metres, and system loss amount ÷ its cubic metres. Homeowners are charged only in a month where '
+                  'you tick it.'),
         pick, result, _loss_breakdown(month, figures, use),
         ui.section(f'Figures for {month}', ui.form('/admin/maynilad', req.user['csrf'], fields, 'Save and update draft bills',
-                                                           confirm='Save the Maynilad bill? The system loss of every draft bill of this month is worked out again.', attrs='data-sum'),
+                                                           confirm='Save the Maynilad bill? Every draft bill of this month is worked out again.', attrs='data-sum'),
                    lead="Save what you have now and add the rest later. Saving also recalculates this month's draft bills. "
                         'Issued bills never change.'),
         ui.section('Saved months', ui.table(['Billing month', 'Maynilad rate', 'System loss', *(['Subsidy'] if with_subsidy else []),
@@ -827,9 +833,10 @@ def save_maynilad(req, c):
     rates = billing.bulk_rates(figures)
     if rates is None:
         return Redirect(target, ('warn', f'Saved. {why_no_loss or "Still missing for " + month + ": " + ", ".join(billing.bulk_missing(figures)) + "."} '
-                                         f'No system loss is charged until it is worked out. {updated}'))
+                                         f'{"No system loss is charged until it is worked out. " if billing.charges_loss(figures) else ""}{updated}'))
     return Redirect(target, ('success', (
-        f'Saved. Maynilad rate ₱{rates.maynilad_rate}, system loss ₱{rates.loss_rate}, charged ₱{rates.charged_loss_rate} per m³. {updated}')))
+        f'Saved. Maynilad rate ₱{rates.maynilad_rate}, system loss ₱{rates.loss_rate}, '
+        + (f'charged ₱{rates.charged_loss_rate} per m³' if rates.is_charged else 'not charged to the homeowners') + f'. {updated}')))
 
 
 def _merge_maynilad(req, c, period, saved):
@@ -869,10 +876,14 @@ def _typed_maynilad(req):
         figures['maynilad_m3'] = format_reading(total_m3)
     if meters:
         figures['meters'] = {key: format_reading(m3) for key, m3 in meters.items()}
+    if not figures:
+        return {}
+    if not req.checkbox('charge_loss'):
+        return {**figures, 'subsidy_percent': 0, 'charge_loss': False}     # nothing is charged, so there is nothing to subsidize
     # The subsidy box is sent only while it is ticked (a hidden box is not sent): no box, no subsidy. Ticked and empty is
     # refused: it would charge the homeowners the whole loss.
     subsidy = _whole(req, 'subsidy_percent', 'HOA subsidy', 0, 100) if req.checkbox('has_subsidy') or req.form.get('subsidy_percent', '').strip() else 0
-    return {**figures, 'subsidy_percent': subsidy} if figures else {}
+    return {**figures, 'subsidy_percent': subsidy, 'charge_loss': True}
 
 
 def _with_worked_out_loss(c, period, figures):
@@ -946,7 +957,7 @@ def _rate_cells(figures, with_subsidy):
     shown = [billing.rate_per_m3(figures.get('maynilad_bill_cents'), figures.get('maynilad_m3')),
              billing.rate_per_m3(figures.get('loss_cents'), figures.get('loss_m3'))]
     return [*(f'₱{rate}' if rate is not None else '—' for rate in shown),
-            *([f"{int(figures.get('subsidy_percent', 0))}%"] if with_subsidy else []), f'₱{rates.charged_loss_rate}' if rates else '—']
+            *([f"{int(figures.get('subsidy_percent', 0))}%"] if with_subsidy else []), '—' if rates is None else f'₱{rates.charged_loss_rate}' if rates.is_charged else 'Not charged']
 
 
 # --- backup ----------------------------------------------------------------------------------------------------

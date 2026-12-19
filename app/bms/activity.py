@@ -144,7 +144,7 @@ LABELS = {
     'kept': 'Records before it kept as', 'from': 'From', 'to': 'To', 'bytes': 'File size (bytes)', 'files': 'Files', 'type': 'Picture type', 'hub_url': 'Online server',
     'choice': 'Decision', 'owed': 'Old balance to carry', 'penalties': 'Penalties', 'posted': 'Balance line',
     'maynilad_bill_cents': 'Total Maynilad bill', 'maynilad_m3': 'Maynilad cubic metres', 'loss_cents': 'System loss amount', 'meters': 'Mother meters',
-    'loss_m3': 'System loss cubic metres', 'subsidy_percent': 'HOA subsidy (%)', 'dues_cents': 'Monthly dues (per month)',
+    'loss_m3': 'System loss cubic metres', 'subsidy_percent': 'HOA subsidy (%)', 'charge_loss': 'System loss charged to homeowners', 'dues_cents': 'Monthly dues (per month)',
     'penalty_rate_percent': 'Penalty rate (%)', 'policy_confirmed': 'Billing rules confirmed',
     'policy_confirmed_at': 'Rules confirmed at', 'association_name': 'Association name', 'association_address': 'Association address',
     'association_contact': 'Contact number or email', 'penalty_note': 'Penalty note text', 'disconnection_note': 'Disconnection note text',

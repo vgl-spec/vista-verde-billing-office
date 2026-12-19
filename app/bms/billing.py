@@ -359,6 +359,10 @@ def set_setting(c, key, value, user):
 # (₱439,773.24 ÷ 21,692 = ₱20.27). Homeowners pay consumption × system loss rate as a separate line,
 # less any HOA subsidy (June 2026 SOA: HOA paid 50% of ₱26.54, homeowner charged 16 m³ × ₱13.27).
 # Rates are rounded to the centavo once, the way the office writes them on the statement.
+#
+# Homeowners pay it only in a month whose `charge_loss` is ticked (office, 2026-12-19: it was charged for the bills of May to
+# August 2026 and not since). Left out, the figures are kept for the reports and no bill has a system loss line; system loss
+# still owed from older months is in the ledger and stays on the statement.
 
 BULK_KEY_PREFIX = 'bulk_water:'
 # The village's two Maynilad mother meters, as the office names them on its "Total consumption per phase" sheet
@@ -370,8 +374,9 @@ CENTAVO = Decimal('0.01')
 class BulkRates(NamedTuple):
     maynilad_rate: Decimal      # pesos per m³, 2 dp
     loss_rate: Decimal          # full system loss, pesos per m³, 2 dp
-    charged_loss_rate: Decimal  # what a homeowner pays per m³ after the subsidy, 2 dp
+    charged_loss_rate: Decimal  # what a homeowner pays per m³ after the subsidy, 2 dp; 0 when the month does not charge it
     subsidy_percent: int
+    is_charged: bool
 
 
 def bulk_key(period):
@@ -395,6 +400,11 @@ def bulk_missing(figures):
     return [label for key, label in BULK_FIGURES.items() if (figures or {}).get(key) is None]
 
 
+def charges_loss(figures):
+    """Whether the homeowners pay the month's system loss. A month saved without the choice does not charge it."""
+    return (figures or {}).get('charge_loss') is True
+
+
 def rate_per_m3(cents, m3):
     """Pesos per m³, rounded to the centavo once; None while either figure is missing."""
     if cents is None or m3 is None:
@@ -408,9 +418,9 @@ def bulk_rates(figures):
         return None
     maynilad = rate_per_m3(figures['maynilad_bill_cents'], figures['maynilad_m3'])
     loss = rate_per_m3(figures['loss_cents'], figures['loss_m3'])
-    subsidy = int(figures.get('subsidy_percent', 0))
-    charged = (loss * (100 - subsidy) / 100).quantize(CENTAVO, 'ROUND_HALF_UP')
-    return BulkRates(maynilad, loss, charged, subsidy)
+    subsidy, is_charged = int(figures.get('subsidy_percent', 0)), charges_loss(figures)
+    charged = (loss * (100 - subsidy) / 100).quantize(CENTAVO, 'ROUND_HALF_UP') if is_charged else Decimal(0)
+    return BulkRates(maynilad, loss, charged, subsidy, is_charged)
 
 
 def period_bulk_rates(c, period):

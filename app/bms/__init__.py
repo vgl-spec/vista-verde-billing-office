@@ -190,7 +190,7 @@ def _add_sealed_member_list():
 
 
 def _drafts_follow_rates(c):
-    """A rate version can arrive without anyone saving it on this computer (an update's migration, sync), and a draft
+    """A rate version or a month's system loss can change without anyone saving it on this computer (an update, sync), and a draft
     keeps the amounts it was made with: work such drafts out again now. Never stops the server from starting; issuing
     holds and refreshes any draft still left behind."""
     from .routes import cycle
@@ -200,4 +200,4 @@ def _drafts_follow_rates(c):
         print(f'Draft bills were not worked out again: {error}', flush=True)
         return
     if changed:
-        print(f'{changed:,} draft bills were worked out again with the water rates now in force.', flush=True)
+        print(f'{changed:,} draft bills were worked out again with the water rates and system loss now in force.', flush=True)
