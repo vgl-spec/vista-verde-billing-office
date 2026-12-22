@@ -278,14 +278,21 @@ def sync_drafts_alert(c, period):
 # --- route sheets ---------------------------------------------------------------------------------
 
 # How the homeowners are listed on a reading sheet (office, 2026-12-10: by name, A to Z). key -> (words, ORDER BY).
-SHEET_ORDERS = {'account': ('Account number', 'a.account_no'), 'name': ('Name, A to Z', 'LOWER(a.name), a.account_no')}
+# Ñ counts as N, as the office files it: SQLite alone puts PEÑA after PEREZ.
+_BY_NAME = "LOWER(REPLACE(REPLACE(a.name, 'Ñ', 'N'), 'ñ', 'n')), a.account_no"
+SHEET_ORDERS = {'account': ('Account number', 'a.account_no'), 'name': ('Name, A to Z', _BY_NAME)}
+# The same choice for printed SOAs (owner, 2026-12-22). All phases together stay one pile per phase: each is delivered by itself.
+STATEMENT_COPIES = {'both': 'Members copy and HOA copy', 'hoa': 'HOA copy only, 2 homeowners per sheet'}
+STATEMENT_ORDERS = {'account': 'a.account_no, b.id', 'name': f'p.code, {_BY_NAME}, b.id'}
 
 
-def _sheet_order_form(action, order, hidden=()):
-    """The order of the sheet, chosen before printing; a choice reloads the page (app.js, form.filters)."""
+def _sheet_order_form(action, order, hidden=(), label='List the homeowners by', more=()):
+    """The order of the sheet, chosen before printing; a choice reloads the page (app.js, form.filters). `more`: further
+    choices of the same form."""
     inputs = ''.join(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">' for name, value in hidden)
     return ui.join([ui.raw(f'<form class="form filters no-print" method="get" action="{ui.esc(action)}">{inputs}'),
-                    ui.select('List the homeowners by', 'order', [(key, words) for key, (words, _) in SHEET_ORDERS.items()], value=order),
+                    ui.select(label, 'order', [(key, words) for key, (words, _) in SHEET_ORDERS.items()], value=order),
+                    *more,
                     ui.raw('<noscript><button class="btn btn-secondary" type="submit">Show</button></noscript></form>')])
 
 
@@ -1565,7 +1572,8 @@ def _phase_progress_section(progress, period, chosen):
                      numeric_cols=(1, 2, 3, 4), keys=[p['id'] for p in progress], fixed_order=True)
     return ui.section('Each phase', ui.raw(f'<div class="wide">{table}</div>'),
                       lead='Check a phase’s draft SOAs before issuing: nothing is charged by looking. Print its statements once they are '
-                           'issued. The other phases do not have to be finished first.')
+                           'issued. The other phases do not have to be finished first. At the top of the page that opens, choose the '
+                           'order (by name, A to Z) and what to print (both copies, or the HOA copy only).')
 
 
 def _issue_form(req, bills, priors, period, sort, scopes, query):
@@ -2038,8 +2046,10 @@ def print_statements(req):
             ids = [part for part in raw_ids.split(',') if part]
             if len(ids) > MAX_PRINT_IDS or not all(_is_uuid(i) for i in ids):
                 raise NotFound('That list of bills is not valid.')
-        part_note, title = '', 'Statements of account'
+        part_note, title, order_form = '', 'Statements of account', ''
         status = req.list_filter('status', ('issued', 'draft'), default='issued')
+        order = req.list_filter('order', STATEMENT_ORDERS, 'account')
+        copies = req.list_filter('copies', STATEMENT_COPIES, 'both')
         if not raw_ids:
             # A whole month can exceed one printable page (Phase 1D alone is ~1,800 statements): print it in
             # numbered parts of MAX_PRINT_IDS, each telling the office which part it is and linking the next.
@@ -2047,7 +2057,10 @@ def print_statements(req):
             if not billing.PERIOD_PATTERN.fullmatch(period):
                 raise NotFound('That billing month is not valid.')
             phase_id = req.query.get('phase', 'all')
-            ids, total, part, parts = print_part(c, period, phase_id, _int_or(req.query.get('part'), 1), status=status)
+            ids, total, part, parts = print_part(c, period, phase_id, _int_or(req.query.get('part'), 1), status=status, order=order)
+            order_form = _sheet_order_form('/cycle/bills/print', order, [('period', period), ('phase', phase_id), ('status', status)],
+                                           label='Arrange the SOAs by',
+                                           more=[ui.select('What to print', 'copies', list(STATEMENT_COPIES.items()), value=copies)])
             phase_name = next((p['name'] for p in load_phases(c) if p['id'] == phase_id), '')
             if status == 'draft':
                 title = 'Draft statements of account'
@@ -2058,15 +2071,19 @@ def print_statements(req):
                 part_note = ui.raw(f'<strong class="print-part">Part {part} of {parts}: statements {first:,} to {first + len(ids) - 1:,} '
                                    f'of {total:,}.</strong>')
                 if part < parts:
-                    query = urlencode({'period': period, 'phase': phase_id, 'part': part + 1, **({'status': status} if status == 'draft' else {})})
+                    query = urlencode({'period': period, 'phase': phase_id, 'order': order, 'copies': copies, 'part': part + 1,
+                                       **({'status': status} if status == 'draft' else {})})
                     words = 'Open' if status == 'draft' else 'After printing, open'
                     part_note += ui.raw(f' <a class="btn btn-secondary" href="/cycle/bills/print?{ui.esc(query)}">{words} part {part + 1}</a>')
-        models = statements.load_statements(c, ids)
+        # load_statements puts Phase 1D's old North and South routes first; the pages follow the order chosen here.
+        place = {bill_id: n for n, bill_id in enumerate(ids)}
+        models = sorted(statements.load_statements(c, ids), key=lambda model: place[model['bill']['id']])
         settings = statements.office_settings(c)
     if status == 'draft':
         part_note = ui.raw('<strong class="print-part">Drafts to check, not yet issued: do not deliver.</strong> ') + part_note
     return _statement_document(title, models, settings,
-                               [CYCLE_CRUMB, BILLS_CRUMB, 'Draft SOAs' if status == 'draft' else 'Print statements'], part_note, status)
+                               [CYCLE_CRUMB, BILLS_CRUMB, 'Draft SOAs' if status == 'draft' else 'Print statements'], part_note, status, order_form,
+                               office_only=copies == 'hoa')
 
 
 @route('GET', '/cycle/bills/{id}/statement', roles=PRINT_ROLES)
@@ -2095,27 +2112,37 @@ def word_statement(req):
     return Response.download(data, statements.DOCX_TYPE, f"statement-{bill['account_no']}-{bill['period']}.docx")
 
 
-def print_part(c, period, phase_id, part, size=None, status='issued'):
+def print_part(c, period, phase_id, part, size=None, status='issued', order='account'):
     """Issued (or draft) bills of one month (and phase) for one printable part: (ids, total, part, parts). Every bill is on
-    exactly one part, in account-number order."""
+    exactly one part, in the order chosen (STATEMENT_ORDERS)."""
     size = size or MAX_PRINT_IDS
     clause, params = _phase_clause(phase_id, load_phases(c))
-    base_sql = f"FROM bills b JOIN accounts a ON a.id = b.account_id WHERE b.period = ? AND b.status = ?{clause}"
+    base_sql = ('FROM bills b JOIN accounts a ON a.id = b.account_id JOIN phases p ON p.id = a.phase_id '
+                f'WHERE b.period = ? AND b.status = ?{clause}')
     params = (period, status) + params
     total = c.scalar(f'SELECT COUNT(*) {base_sql}', params)
     parts = max(1, math.ceil(total / size))
     part = min(max(part, 1), parts)
-    ids = [row['id'] for row in c.all(f'SELECT b.id {base_sql} ORDER BY a.account_no, b.id LIMIT ? OFFSET ?',
+    ids = [row['id'] for row in c.all(f'SELECT b.id {base_sql} ORDER BY {STATEMENT_ORDERS[order]} LIMIT ? OFFSET ?',
                                       params + (size, (part - 1) * size))]
     return ids, total, part, parts
 
 
-def _statement_document(title, models, settings, crumbs, part_note='', status='issued'):
+def _statement_document(title, models, settings, crumbs, part_note='', status='issued', order_form='', office_only=False):
+    if office_only:
+        sheets = math.ceil(len(models) / 2)
+        layout = (f'the HOA copy only, two homeowners on each A4 sheet ({sheets:,} sheet{"s" if sheets != 1 else ""}), printed landscape. '
+                  'For checking in the office.')
+    else:
+        layout = 'one A4 sheet each, printed landscape, with the member’s copy and the HOA copy side by side. Cut down the middle.'
     toolbar = ui.raw(f'<div class="doc-toolbar no-print">{ui.crumbs(crumbs)}<button class="btn btn-primary" type="button" data-print>Print</button>'
-                     f'{part_note}<span class="muted">{len(models)} statement{"s" if len(models) != 1 else ""}: one A4 sheet each, printed landscape, '
-                     'with the member’s copy and the HOA copy side by side. Cut down the middle.</span></div>')
-    pages = ui.join(statements.render_statement(model, settings) for model in models) if models else ui.empty(
-        f'There are no {status} statements for this choice.', ui.button_link('/cycle/bills', 'Back to bills'))
+                     f'{part_note}<span class="muted">{len(models)} statement{"s" if len(models) != 1 else ""}: {layout}</span>{order_form}</div>')
+    if not models:
+        pages = ui.empty(f'There are no {status} statements for this choice.', ui.button_link('/cycle/bills', 'Back to bills'))
+    elif office_only:
+        pages = statements.render_office_sheets(models, settings)
+    else:
+        pages = ui.join(statements.render_statement(model, settings) for model in models)
     return Response(200, ui.document(title, toolbar + pages, stylesheet='print-landscape.css').encode('utf-8'))
 
 

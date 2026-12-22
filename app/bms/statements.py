@@ -264,7 +264,8 @@ def is_dues_line(label):
     return label.startswith('Monthly dues')
 
 
-COPY_LABELS = ('Members copy', 'HOA copy')  # the office's own wording (Jema)
+OFFICE_COPY_LABEL = 'HOA copy'
+COPY_LABELS = ('Members copy', OFFICE_COPY_LABEL)  # the office's own wording (Jema)
 
 
 def render_statement(model, settings):
@@ -272,6 +273,16 @@ def render_statement(model, settings):
     half, the office files the other. The office asked for this to halve paper for ~1,800 bills."""
     copies = ''.join(_statement_copy(model, settings, label) for label in COPY_LABELS)
     return ui.raw(f'<article class="doc doc-page soa-sheet">{copies}</article>')
+
+
+def render_office_sheets(models, settings):
+    """The HOA copy only, two different homeowners on each A4 sheet, in the order given. Members already hold their copy
+    from Excel; the office lays these beside it to compare (office, 2026-12-22)."""
+    halves = [_statement_copy(model, settings, OFFICE_COPY_LABEL) for model in models]
+    if len(halves) % 2:
+        halves.append('<div class="soa-copy"></div>')  # keeps the last statement on its half of the sheet
+    return ui.join(ui.raw(f'<article class="doc doc-page soa-sheet">{left}{right}</article>')
+                   for left, right in zip(halves[::2], halves[1::2]))
 
 
 def _statement_copy(model, settings, copy_label):
