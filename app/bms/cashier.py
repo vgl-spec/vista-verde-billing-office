@@ -21,6 +21,7 @@ MAX_DUES_AHEAD = 12            # at most a year of dues ahead on one receipt
 DUES_MONTHS_BACK = 24          # how far back a receipt that names its months may start
 PREPAID_MONTHS_BACK = 120      # dues paid before the system: every month this far back counts as paid, past any receipt's reach
 MAX_MISC_DETAILS = 120
+FREED_MARK = '-VOID'          # behind the number of a voided payment whose receipt number may be used again
 # What the cashier may type as the details of each kind of miscellaneous payment (Jorell's list, 2026-12-11): offered as
 # suggestions only, other words are taken too ("sila na bahala maglagay ano klaseng rentals").
 MISC_SUGGESTIONS = {

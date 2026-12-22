@@ -49,26 +49,46 @@ def _vouchers_tab(req, tab):
 
 
 def _transmittal_tab(req):
-    day, batch, gate_from = _slip_query(req)
+    day, batch, gate_from = _slip_query(req, not_chosen='')
     with db.connect() as c:
         first_gate_day = gate_from or transmittal.gate_start(c, day)
-        slip = transmittal.build(c, day, batch, first_gate_day)
+        slips = transmittal.build_all(c, day, first_gate_day)
         settings = statements.office_settings(c)
-    # The box stays empty unless a day was chosen, so changing only "Day" never carries an old first gate day along.
-    query = urlencode({'date': day, 'batch': batch, **({'gate_from': gate_from} if gate_from else {})})
     days = 'that day' if first_gate_day == day else f'{statements.long_date(first_gate_day)} to {statements.long_date(day)}'
     return ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="tab" value="transmittal">'),
         ui.field('Day', 'date', type='date', value=day),
-        ui.select('Batch', 'batch', list(transmittal.BATCHES.items()), value=batch),
+        # The box stays empty unless a day was chosen, so changing only "Day" never carries an old first gate day along.
         ui.field('Gate collection from', 'gate_from', type='date', value=gate_from or '', required=False),
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>'),
-        ui.notice(f'Morning is every receipt saved before 12 noon, afternoon the rest. The afternoon and whole day slips carry the '
+        ui.section(f'Which slip? {statements.long_date(day)}', _slip_choices(slips, batch, gate_from),
+                   lead='If the morning money is already at the bank, print the Afternoon (PM) slip only: it leaves the morning out. '
+                        'Whole day is for one deposit of the whole day.'),
+        ui.notice('Morning is every receipt saved before 12 noon, afternoon the rest. A receipt voided and saved again under the same '
+                  'number stays where it was first saved. The afternoon and whole day slips carry the '
                   f'gate collection of {days}: every day since the last day with receipts, so a weekend goes with Monday. '
-                  'Change "Gate collection from" to carry other days.', 'info',
-                  action=ui.button_link(f'{HOME}/transmittal/print?{query}', 'Print the slip')),
-        ui.raw(f'<div class="table-wrap">{slip_html(slip, settings)}</div>'),
+                  'Change "Gate collection from" to carry other days.', 'info'),
+        ui.raw(f'<div class="table-wrap">{slip_html(slips[batch], settings)}</div>') if batch else '',
     ])
+
+
+def _slip_choices(slips, chosen, gate_from):
+    """The day's three slips with their money side by side, so staff can match the morning with the slip the bank already
+    has. No slip is chosen for them: opening on the whole day put a morning already deposited on the afternoon's slip."""
+    rows = []
+    for batch in ('am', 'pm', 'day'):
+        slip, methods = slips[batch], slips[batch].methods
+        query = urlencode({'date': slip.day, 'batch': batch, **({'gate_from': gate_from} if gate_from else {})})
+        first, last = (db.office_clock(moment) for moment in slip.saved)
+        saved = f"{slip.receipts} receipt{'' if slip.receipts == 1 else 's'}<br>{first} to {last}" if slip.receipts else 'No receipts'
+        rows.append([
+            ui.raw(f'<div><strong>{ui.esc(transmittal.BATCHES[batch])}</strong>{" (shown below)" if batch == chosen else ""}<br>{saved}</div>'),
+            *(ui.money(methods[group]) for group in ('cash', 'check')), ui.money(methods['transfer'] + methods['other']), ui.money(slip.total),
+            ui.join([ui.button_link(f'{HOME}/transmittal/print?{query}', 'Print'), ' ',
+                     ui.button_link(f'{HOME}?tab=transmittal&{query}', 'See', kind='secondary')]),
+        ])
+    return ui.table(['Slip', 'Cash', 'Check', 'Transfer / GCash', 'Total', ''], rows, numeric_cols=(1, 2, 3, 4),
+                    keys=['am', 'pm', 'day'], fixed_order=True)
 
 
 @route('GET', f'{HOME}/transmittal/print', roles=REPORT_ROLES)
@@ -85,8 +105,8 @@ def print_transmittal(req):
                     .encode('utf-8'))
 
 
-def _slip_query(req):
-    """(day, batch, first gate day or None for the default)."""
+def _slip_query(req, not_chosen='day'):
+    """(day, batch, first gate day or None for the default). `not_chosen` is the batch of a link that names none."""
     day = _real_day(req.query.get('date', '') or db.today())
     gate_from = req.query.get('gate_from', '').strip()
     if gate_from:
@@ -95,7 +115,7 @@ def _slip_query(req):
             raise UserError('"Gate collection from" is after the day of the slip. Choose a day on or before it.')
         if (date.fromisoformat(day) - date.fromisoformat(gate_from)).days >= transmittal.MAX_GATE_DAYS:
             raise UserError(f'One slip carries the gate collection of at most {transmittal.MAX_GATE_DAYS} days.')
-    return day, req.list_filter('batch', tuple(transmittal.BATCHES), default='day'), gate_from or None
+    return day, req.list_filter('batch', (*transmittal.BATCHES, not_chosen), default=not_chosen), gate_from or None
 
 
 def _real_day(text):

@@ -3,7 +3,8 @@ and bank transfer or GCash, with water and dues money split the way she books it
 (funds.day_sheets), so it always agrees with Daily collections. Reads only.
 
 A day goes to the bank in two batches. A receipt saved before noon (office time) is in the morning batch, the rest in
-the afternoon batch. The gate collection is one amount a day, so it rides the afternoon batch and the whole day. A slip
+the afternoon batch. A receipt voided and saved again under its own number stays in the batch it was first saved in: its
+money already went to the bank with that batch (_first_saved). The gate collection is one amount a day, so it rides the afternoon batch and the whole day. A slip
 takes the gate collection of every day since the last day with receipts (office, 2026-12-12: two days or more go to the
 bank together, a weekend with Monday), one row per day; the person can choose the first day.
 """
@@ -56,6 +57,8 @@ class Slip:
     cash_bond: Fund
     deposits: Fund          # deposits that are not income, one row per receipt: the accountant gives each back by it
     gate: list              # [(business day, centavos)] of the gate collection carried by this slip, oldest first
+    receipts: int = 0
+    saved: tuple = ('', '')     # when its first and last receipts were saved (UTC), for staff to match it with a slip already sent
 
     @property
     def gate_cents(self):
@@ -70,22 +73,50 @@ class Slip:
         totals['cash'] += self.gate_cents
         return totals
 
+    @property
+    def total(self):
+        return sum(self.methods.values())
+
 
 def build(c, day, batch, gate_from=None):
-    """The slip of one day's batch ('day', 'am' or 'pm'). Its gate collection runs from `gate_from` (default:
-    gate_start) to `day`, on the afternoon and whole day slips only."""
+    """The slip of one day's batch ('day', 'am' or 'pm')."""
     if batch not in BATCHES:
         raise ValueError(f'Unknown batch {batch!r}.')
-    sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch)] for fund, lines in funds.day_sheets(c, day).items()}
-    gate_days = []
-    if batch in GATE_BATCHES:
-        gate_days = [(row['business_date'], row['amount_cents']) for row in reversed(gate.between(c, gate_from or gate_start(c, day), day))
-                     if row['status'] == 'posted']
+    return build_all(c, day, gate_from)[batch]
+
+
+def build_all(c, day, gate_from=None):
+    """{batch: Slip} of one day, its receipts read once. The gate collection runs from `gate_from` (default: gate_start)
+    to `day`, on the afternoon and whole day slips only."""
+    sheets = funds.day_sheets(c, day)
+    first_saved = _first_saved(c, day)
+    for line in (line for lines in sheets.values() for line in lines):
+        line.recorded_at = first_saved.get(line.payment_id, line.recorded_at)
+    gate_days = [(row['business_date'], row['amount_cents']) for row in reversed(gate.between(c, gate_from or gate_start(c, day), day))
+                 if row['status'] == 'posted']
     current = _statement_period_on(c, day)
+    return {batch: _slip(day, batch, sheets, current, gate_days if batch in GATE_BATCHES else []) for batch in BATCHES}
+
+
+def _slip(day, batch, sheets, current, gate_days):
+    sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch)] for fund, lines in sheets.items()}
     bonds = [line for line in sheets['cash_bond'] if line.kind != ledger.DEPOSIT]
+    deposits = [line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]
+    lines = [line for fund_lines in sheets.values() for line in fund_lines]
+    saved = sorted(line.recorded_at for line in lines)
     return Slip(day, batch, _water(sheets['water'], current), _dues(sheets['dues']), _misc(sheets['misc']),
-                _methods_only(bonds), _deposits([line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]),
-                gate_days)
+                _methods_only(bonds), _deposits(deposits), gate_days, receipts=funds.receipt_count(lines),
+                saved=(saved[0], saved[-1]) if saved else ('', ''))
+
+
+def _first_saved(c, day):
+    """{payment id: when its receipt was first saved} of the day's receipts that were voided, their number freed, and
+    saved again. Another homeowner with another amount under the same number is another receipt, not a correction."""
+    return {row['id']: row['first_saved'] for row in c.all(
+        'SELECT p.id, MIN(v.created_at) AS first_saved FROM payments v JOIN payments p ON p.paid_on = v.paid_on '
+        "AND p.receipt_type = v.receipt_type AND p.status = 'posted' AND (p.account_id = v.account_id OR p.amount_cents = v.amount_cents) "
+        "AND SUBSTR(v.receipt_no, 1, LENGTH(p.receipt_no) + ?) = p.receipt_no || ? "
+        "WHERE v.paid_on = ? AND v.status = 'voided' GROUP BY p.id", (len(cashier.FREED_MARK), cashier.FREED_MARK, day))}
 
 
 def gate_start(c, day):

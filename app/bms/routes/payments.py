@@ -1177,11 +1177,8 @@ def settle_off_statement(req, c):
                                                               'in Excel. The statement lines it had paid are owed again.'))
 
 
-FREED_MARK = '-VOID'
-
-
 def _is_freed(payment):
-    return FREED_MARK in payment['receipt_no']
+    return cashier.FREED_MARK in payment['receipt_no']
 
 
 @route('POST', '/payments/{id}/free-number', roles=ADMIN_ONLY, reason=True)
@@ -1194,7 +1191,7 @@ def free_receipt_number(req, c):
         raise UserError('Only a voided payment can give its receipt number back. Void it first.')
     if _is_freed(payment):
         return Redirect(target, ('info', 'This receipt number can already be used again.'))
-    marked = _unused_number(c, payment, FREED_MARK)
+    marked = _unused_number(c, payment, cashier.FREED_MARK)
     # Conditional: the second of two presses finds another number there and changes nothing.
     if not c.update('payments', payment['id'], {'receipt_no': marked}, only_if={'receipt_no': payment['receipt_no'], 'status': 'voided'}):
         return Redirect(target, ('info', 'This receipt number can already be used again.'))
