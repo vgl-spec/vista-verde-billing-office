@@ -1,8 +1,9 @@
 """Daily collections: one day's receipts per fund (water, dues, miscellaneous, cash bond) in the office's own columns,
-the pieces counted for each bank deposit, and the printed report."""
+the pieces counted for each bank deposit, and the printed report. The whole day, or only its morning or afternoon, split
+exactly as the transmittal slip splits it (Faye, 2026-12-23)."""
 from urllib.parse import urlencode
 
-from .. import UserError, audit, cash_drawer, db, funds, ledger, spoiled, statements, ui
+from .. import UserError, audit, cash_drawer, db, funds, ledger, spoiled, statements, transmittal, ui
 from ..funds import FUNDS
 from ..http import DATE_PATTERN, NotFound, Redirect, Response, route
 from ..money import format_pesos
@@ -13,32 +14,72 @@ DAILY_ROLES = ('admin', 'staff', 'cashier')
 HOME = '/payments/daily'
 CASHIER_CRUMB = ('Cashier', '/payments/cashier')
 DAILY_CRUMB = ('Daily collections', HOME)
+CUT_ROLES = ('admin', 'staff')     # who may open the transmittal slip, where the morning is closed
 SUMMARY_METHODS = ('cash', 'check', 'gcash', 'bank')
 
 
 @route('GET', HOME, roles=DAILY_ROLES)
 def daily_report(req):
-    day = _day(req.query.get('date', ''))
+    day, batch = _day(req.query.get('date', '')), _batch(req)
     with db.connect() as c:
-        sheets = funds.day_sheets(c, day)
-        counts = funds.deposit_counts(c, day)
+        batches, cut = transmittal.batch_sheets(c, day)
+        # The pieces are counted once a day for each fund, so they can only be compared with the whole day's cash.
+        counts = funds.deposit_counts(c, day) if batch == 'day' else {}
         voided = c.scalar("SELECT COUNT(*) FROM payments WHERE paid_on = ? AND status = 'voided'", (day,))
         spoiled_today = spoiled.of_day(c, day)
-    query = urlencode({'date': day})
-    actions = ui.join([ui.button_link(f'{HOME}/print?{query}', 'Print the report'),
+    sheets = batches[batch]
+    query = urlencode({'date': day, **_batch_query(batch)})
+    actions = ui.join([ui.button_link(f'{HOME}/print?{query}', _PRINT_LABELS[batch]),
                        ui.button_link(f'/exports/daily?{query}&format=xlsx', 'Download Excel', kind='secondary')])
     body = ui.join([
         ui.heading('Daily collections', statements.weekday_date(day), actions=actions, crumbs=[CASHIER_CRUMB, 'Daily collections']),
         ui.raw(f'<form class="form filters" method="get" action="{HOME}">'),
         ui.field('Day', 'date', type='date', value=day),
+        ui.select('Part of the day', 'batch', transmittal.BATCHES.items(), value=batch),
         ui.raw('<div class="form-actions"><button class="btn btn-secondary" type="submit">Show</button></div></form>'),
+        _batches_section(req, day, batch, batches, cut),
         ui.notice(f"{voided} voided receipt{'s' if voided != 1 else ''} on this day, not counted below.", 'info') if voided else '',
         _spoiled_notice(spoiled_today),
-        ui.section('Summary', _summary_table(sheets),
-                   lead='Each fund has its own receipts and its own bank account. The funds add up to the day’s collections.'),
-        *(_fund_section(fund, sheets[fund], counts.get(fund), day) for fund in FUNDS if sheets[fund] or fund != 'cash_bond'),
+        ui.section('Summary' if batch == 'day' else f'Summary: {transmittal.BATCHES[batch]} only', _summary_table(sheets),
+                   lead='Each fund has its own receipts and its own bank account. The funds add up to the collections of the '
+                        + ('day.' if batch == 'day' else f'{_BATCH_WORDS[batch]}.')),
+        *(_fund_section(fund, sheets[fund], counts.get(fund), day, batch) for fund in FUNDS if sheets[fund] or fund != 'cash_bond'),
     ])
     return req.page('Daily collections', body, active='payments', live=('payments', 'ledger_entries'))
+
+
+_BATCH_WORDS = {'day': 'day', 'am': 'morning', 'pm': 'afternoon'}
+_NO_RECEIPTS = {'day': 'on this day', 'am': 'in the morning of this day', 'pm': 'in the afternoon of this day'}
+_PRINT_LABELS = {'day': 'Print the report', 'am': 'Print the morning (AM) report', 'pm': 'Print the afternoon (PM) report'}
+
+
+def _batch(req):
+    return req.list_filter('batch', tuple(transmittal.BATCHES), default='day')
+
+
+def _batch_query(batch):
+    """The whole day is the plain address, as it was before the day could be split."""
+    return {} if batch == 'day' else {'batch': batch}
+
+
+def _batches_section(req, day, chosen, batches, cut):
+    """The morning, the afternoon and the whole day side by side, each with its own report to see or print."""
+    rows = []
+    for batch in ('am', 'pm', 'day'):
+        lines = [line for fund_lines in batches[batch].values() for line in fund_lines]
+        totals, query = funds.method_totals(lines), urlencode({'date': day, **_batch_query(batch)})
+        cash, everything = totals.get('cash', 0), sum(totals.values())
+        rows.append([ui.raw(f'<strong>{ui.esc(transmittal.BATCHES[batch])}</strong>{" (shown below)" if batch == chosen else ""}'),
+                     str(funds.receipt_count(lines)), ui.money(cash), ui.money(everything - cash), ui.money(everything),
+                     ui.join([ui.button_link(f'{HOME}/print?{query}', 'Print', kind='secondary'), ' ',
+                              ui.button_link(f'{HOME}?{query}', 'See', kind='secondary')])])
+    change = ui.button_link(f'/reports/cash-out?{urlencode({"tab": "transmittal", "date": day})}', 'Close the morning or change its time',
+                            kind='secondary') if req.user['role'] in CUT_ROLES else ''
+    table = ui.table(['Part of the day', 'Receipts', 'Cash', 'Not cash', 'Total', ''], rows, numeric_cols=(1, 2, 3, 4),
+                     keys=['am', 'pm', 'day'], fixed_order=True)
+    return ui.section('Morning and afternoon', ui.join([table, ui.raw('<div class="form-actions">'), change, ui.raw('</div>')]),
+                      lead=f'The morning is every receipt saved before {transmittal.cut_words(cut)}, the same as on the transmittal slip. '
+                           'The gate collection is on the slip only.')
 
 
 def _spoiled_notice(rows):
@@ -60,7 +101,7 @@ def _summary_table(sheets):
                     numeric_cols=range(1, 8), foot=['Total', ''] + [ui.money(cents) for cents in foot])
 
 
-def _fund_section(fund, lines, count, day):
+def _fund_section(fund, lines, count, day, batch):
     cash = funds.method_totals(lines).get('cash', 0)
     parts = [_sheet_table(fund, lines)]
     if fund == 'misc' and lines:
@@ -72,7 +113,7 @@ def _fund_section(fund, lines, count, day):
         parts.append(ui.notice(f"Counted for the bank by {count['counted_name'] or 'another office'}, {db.office_minute(count['counted_at'])}: "
                                f"{format_pesos(count['total_cents'])}, {words}.", 'success' if not difference else 'warn'))
         parts.append(counts_table(cash_drawer.load_counts(count['counts'])))
-    if lines or count:
+    if batch == 'day' and (lines or count):
         parts += [ui.raw('<div class="form-actions">'),
                   ui.button_link(f'{HOME}/count?{urlencode({"date": day, "fund": fund})}',
                                  'Count the cash again' if count else 'Count the cash for the bank', kind='secondary'),
@@ -115,28 +156,30 @@ def _particulars(fund, line):
 
 @route('GET', f'{HOME}/print', roles=DAILY_ROLES)
 def print_daily(req):
-    day = _day(req.query.get('date', ''))
+    day, batch = _day(req.query.get('date', '')), _batch(req)
     with db.connect() as c:
-        sheets = funds.day_sheets(c, day)
-        counts = funds.deposit_counts(c, day)
+        batches, cut = transmittal.batch_sheets(c, day)
+        counts = funds.deposit_counts(c, day) if batch == 'day' else {}
         settings = statements.office_settings(c)
-    e = ui.esc
+    e, sheets = ui.esc, batches[batch]
+    part = {'day': '', 'am': f', {transmittal.BATCHES["am"]}: before {transmittal.cut_words(cut)}',
+            'pm': f', {transmittal.BATCHES["pm"]}: from {transmittal.cut_words(cut)}'}[batch]
     pages = []
     for fund, label in FUNDS.items():
         if not sheets[fund]:
             continue
         pages.append(f"""<section class="doc doc-page dc-sheet">
 <header class="dc-head"><p class="soa-org-name">{e(settings['association_name'])}</p>
-<h1>Daily collection report: {e(label)}</h1><p>{e(statements.weekday_date(day))}</p></header>
+<h1>Daily collection report: {e(label)}</h1><p>{e(statements.weekday_date(day) + part)}</p></header>
 {_print_table(fund, sheets[fund])}
 <div class="dc-foot">{_print_methods(sheets[fund])}{_print_counts(counts.get(fund))}
 <div class="dc-sign"><p>Prepared by</p><p class="dc-line">&nbsp;</p><p>Received by</p><p class="dc-line">&nbsp;</p></div></div>
 </section>""")
     toolbar = (f'<div class="doc-toolbar no-print">{ui.crumbs([CASHIER_CRUMB, DAILY_CRUMB, "Print"])}'
                '<button class="btn btn-primary" type="button" data-print>Print</button>'
-               f'<a class="btn btn-secondary" href="{HOME}?{urlencode({"date": day})}">Back</a>'
+               f'<a class="btn btn-secondary" href="{HOME}?{ui.esc(urlencode({"date": day, **_batch_query(batch)}))}">Back</a>'
                '<p class="muted">One report for each fund, on its own page. A4, landscape.</p></div>')
-    body = ''.join(pages) or '<section class="doc"><p>No payments were received on this day.</p></section>'
+    body = ''.join(pages) or f'<section class="doc"><p>No payments were received {_NO_RECEIPTS[batch]}.</p></section>'
     return Response(200, ui.document('Daily collection report', ui.raw(toolbar + body), stylesheet='print-landscape.css').encode('utf-8'))
 
 

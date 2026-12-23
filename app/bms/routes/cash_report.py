@@ -77,7 +77,7 @@ def _transmittal_tab(req):
 
 
 def _cut_words(cut):
-    return db.spoken_clock(cut) if cut else '12 noon'
+    return transmittal.cut_words(cut or transmittal.NOON)
 
 
 def _cut_section(req, day, cut):

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from . import UserError, billing, cash_out, cashier, db, funds, ledger, payment_details, receipts, statements, xlsx
+from . import UserError, billing, cash_out, cashier, db, funds, ledger, payment_details, receipts, statements, transmittal, xlsx
 from .http import DATE_PATTERN, PERIOD_PATTERN
 
 ALL_ROLES = ('admin', 'staff', 'cashier')
@@ -276,12 +276,15 @@ def load_payment_methods(c, query):
 
 def load_daily(c, query):
     """One day's receipts, every fund, in the columns of the office's daily sheets."""
-    day = _date(query.get('date'), db.today())
+    day, batch = _date(query.get('date'), db.today()), query.get('batch', 'day')
+    if batch not in transmittal.BATCHES:
+        raise UserError('Choose the whole day, the morning or the afternoon.')
+    sheets, _ = transmittal.batch_sheets(c, day)
     columns = {**ledger.WATER_PARTS, ledger.ADVANCE: 'Advance', funds.NOT_SPLIT: 'Not split'}
     rows = [[funds.FUNDS[fund], line.receipt, line.name, line.phase, ledger.MISC_KINDS.get(line.kind, ''), line.particulars,
              receipts.METHOD_LABELS[line.method], _pesos(line.cents), *(_pesos(line.columns.get(part, 0)) for part in columns)]
-            for fund, lines in funds.day_sheets(c, day).items() for line in lines]
-    return (f'daily-collections-{day}', ['Fund', 'Receipt', 'Name', 'Phase', 'Kind', 'Particulars', 'Paid by', 'Amount (PHP)',
+            for fund, lines in sheets[batch].items() for line in lines]
+    return (f'daily-collections-{day}' + ('' if batch == 'day' else f'-{batch}'), ['Fund', 'Receipt', 'Name', 'Phase', 'Kind', 'Particulars', 'Paid by', 'Amount (PHP)',
                                          *columns.values()], rows)
 
 

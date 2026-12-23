@@ -913,7 +913,7 @@ def export(req):
         stem, headers, rows = dataset.loader(c, req.query)
     with db.transaction() as c:  # short write: the heavy read above must not hold the write lock
         audit.log(c, req.user, 'export', 'export', req.params['name'], None,
-                  {'format': fmt, 'rows': len(rows), **{k: v for k, v in req.query.items() if k in ('period', 'phase', 'from', 'to', 'date')}})
+                  {'format': fmt, 'rows': len(rows), **{k: v for k, v in req.query.items() if k in ('period', 'phase', 'from', 'to', 'date', 'batch')}})
     data = exports.to_csv(headers, rows) if fmt == 'csv' else exports.to_xlsx(dataset.title, headers, rows)
     return Response.download(data, EXPORT_TYPES[fmt], f'{stem}-{db.today()}.{fmt}')
 

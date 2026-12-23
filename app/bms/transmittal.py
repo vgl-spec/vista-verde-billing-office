@@ -90,18 +90,28 @@ def build(c, day, batch, gate_from=None):
 def build_all(c, day, gate_from=None):
     """{batch: Slip} of one day, its receipts read once. The gate collection runs from `gate_from` (default: gate_start)
     to `day`, on the afternoon and whole day slips only."""
-    sheets = funds.day_sheets(c, day)
-    first_saved = _first_saved(c, day)
-    for line in (line for lines in sheets.values() for line in lines):
-        line.recorded_at = first_saved.get(line.payment_id, line.recorded_at)
+    sheets, cut = batch_sheets(c, day)
     gate_days = [(row['business_date'], row['amount_cents']) for row in reversed(gate.between(c, gate_from or gate_start(c, day), day))
                  if row['status'] == 'posted']
-    current, cut = _statement_period_on(c, day), morning_cut(c, day) or NOON
-    return {batch: _slip(day, batch, sheets, current, cut, gate_days if batch in GATE_BATCHES else []) for batch in BATCHES}
+    current = _statement_period_on(c, day)
+    return {batch: _slip(day, batch, sheets[batch], current, gate_days if batch in GATE_BATCHES else []) for batch in BATCHES}
 
 
-def _slip(day, batch, sheets, current, cut, gate_days):
-    sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch, cut)] for fund, lines in sheets.items()}
+def batch_sheets(c, day):
+    """({batch: that part of funds.day_sheets}, the time the morning ended). Daily collections and the slip both split the
+    day here, so a morning report always lists the receipts of the morning slip."""
+    whole_day, first_saved, cut = funds.day_sheets(c, day), _first_saved(c, day), morning_cut(c, day) or NOON
+    for line in (line for lines in whole_day.values() for line in lines):
+        line.recorded_at = first_saved.get(line.payment_id, line.recorded_at)
+    return {batch: {fund: [line for line in lines if is_in_batch(line.recorded_at, batch, cut)] for fund, lines in whole_day.items()}
+            for batch in BATCHES}, cut
+
+
+def cut_words(cut):
+    return '12 noon' if cut == NOON else db.spoken_clock(cut)
+
+
+def _slip(day, batch, sheets, current, gate_days):
     bonds = [line for line in sheets['cash_bond'] if line.kind != ledger.DEPOSIT]
     deposits = [line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]
     lines = [line for fund_lines in sheets.values() for line in fund_lines]
