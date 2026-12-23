@@ -1,11 +1,12 @@
 """Accounting > Transmittal slip and reports (Lucille and Jorell, 2026-12-11), three tabs: the cash/check vouchers and
 refunds, the petty cash, and the transmittal slip that goes to the bank with each deposit (collections only)."""
-from datetime import date
+import re
+from datetime import date, time
 from urllib.parse import urlencode
 
 from .. import UserError, cash_out, db, exports, statements, transmittal, ui
 from ..funds import FUNDS
-from ..http import DATE_PATTERN, Response, route
+from ..http import DATE_PATTERN, Redirect, Response, route
 from ..money import format_pesos
 
 REPORT_ROLES = ('admin', 'staff')
@@ -14,6 +15,7 @@ TITLE = 'Transmittal slip and cash out'
 TABS = {'transmittal': 'Transmittal slip', 'vouchers': 'Cash/check vouchers', 'petty': 'Petty cash'}
 SOURCES_OF_TAB = {'vouchers': (cash_out.OFFICE,), 'petty': ('petty',)}
 SHOWN = 500
+CLOCK = re.compile(r'([01][0-9]|2[0-3]):[0-5][0-9]')
 
 
 @route('GET', HOME, roles=REPORT_ROLES)
@@ -31,13 +33,13 @@ def _vouchers_tab(req, tab):
     shown = rows[:SHOWN]
     standing = [r for r in shown if r['status'] == 'posted']
     table = ui.table(
-        ['Date', 'CV', 'Kind', 'Paid to', 'What for', 'Fund', 'Amount', 'Status'],
-        [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
-          f"Refund of {r['receipt']}" if r['kind'] == 'refund' else cash_out.KINDS[r['kind']], r['paid_to'], r['particulars'],
+        ['Date', 'Voucher', 'Kind', 'Paid to', 'What for', 'Fund', 'Amount', 'Status'],
+        [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(cash_out.label(r))}</a>'),
+          cash_out.kind_words(r), r['paid_to'], r['particulars'],
           FUNDS[r['fund']], ui.money(r['amount_cents']),
           ui.pill('Voided', 'neutral') if r['status'] == 'voided' else ui.pill('Paid out', 'success')] for r in shown],
         empty='Nothing paid out in these dates.', numeric_cols=(6,), keys=[r['id'] for r in shown],
-        foot=['Total paid out', '', '', '', '', '', ui.money(sum(r['amount_cents'] for r in standing)), ''] if standing else None)
+        foot=['Total paid out', '', '', '', '', '', ui.money(cash_out.paid_out_cents(shown)), ''] if standing else None)
     lead = 'Cash/check vouchers and refunds.' if tab == 'vouchers' else 'Vouchers paid out of the petty cash fund.'
     return ui.join([
         ui.raw(f'<form class="form filters" method="get" action="{HOME}"><input type="hidden" name="tab" value="{ui.esc(tab)}">'),
@@ -53,6 +55,7 @@ def _transmittal_tab(req):
     with db.connect() as c:
         first_gate_day = gate_from or transmittal.gate_start(c, day)
         slips = transmittal.build_all(c, day, first_gate_day)
+        cut = transmittal.morning_cut(c, day)
         settings = statements.office_settings(c)
     days = 'that day' if first_gate_day == day else f'{statements.long_date(first_gate_day)} to {statements.long_date(day)}'
     return ui.join([
@@ -64,12 +67,50 @@ def _transmittal_tab(req):
         ui.section(f'Which slip? {statements.long_date(day)}', _slip_choices(slips, batch, gate_from),
                    lead='If the morning money is already at the bank, print the Afternoon (PM) slip only: it leaves the morning out. '
                         'Whole day is for one deposit of the whole day.'),
-        ui.notice('Morning is every receipt saved before 12 noon, afternoon the rest. A receipt voided and saved again under the same '
+        _cut_section(req, day, cut),
+        ui.notice(f'Morning is every receipt saved before {_cut_words(cut)}, afternoon the rest. A receipt voided and saved again under the same '
                   'number stays where it was first saved. The afternoon and whole day slips carry the '
                   f'gate collection of {days}: every day since the last day with receipts, so a weekend goes with Monday. '
                   'Change "Gate collection from" to carry other days.', 'info'),
         ui.raw(f'<div class="table-wrap">{slip_html(slips[batch], settings)}</div>') if batch else '',
     ])
+
+
+def _cut_words(cut):
+    return db.spoken_clock(cut) if cut else '12 noon'
+
+
+def _cut_section(req, day, cut):
+    """When the morning of the day ended. One press closes it now; the box puts any time right, before or after."""
+    day_field = ui.raw(f'<input type="hidden" name="date" value="{ui.esc(day)}">')
+    close_now = ui.form(f'{HOME}/transmittal/cut', req.user['csrf'], ui.join([day_field, ui.raw('<input type="hidden" name="now" value="yes">')]),
+                        'Close the morning now', confirm='Close the morning now? Receipts saved from now on go to the Afternoon (PM) slip.') \
+        if day == db.today() and cut is None else ''
+    set_time = ui.form(f'{HOME}/transmittal/cut', req.user['csrf'], ui.join([
+        day_field, ui.field('Morning ended at', 'cut', type='time', value=(cut or transmittal.NOON).strftime('%H:%M'),
+                            hint='Receipts saved from this time on are on the afternoon slip.')]), 'Save the time', quiet=True)
+    lead = (f'This day’s morning ended at {_cut_words(cut)}.' if cut else 'Usually 12 noon.') + ' Change it when the morning money left earlier or later.'
+    return ui.section('Morning cut-off', ui.join([ui.raw('<div class="cut-off">'), close_now, set_time, ui.raw('</div>')]), lead=lead)
+
+
+@route('POST', f'{HOME}/transmittal/cut', roles=REPORT_ROLES)
+def save_morning_cut(req, c):
+    day = _real_day(req.text('date', 'Day', limit=10))
+    target = f"{HOME}?{urlencode({'tab': 'transmittal', 'date': day})}"
+    if req.checkbox('now'):
+        already = transmittal.morning_cut(c, day)
+        if already:
+            return Redirect(target, ('info', f'The morning was already closed at {_cut_words(already)}.'))
+        if day != db.today():
+            raise UserError('Only today’s morning can be closed now. For another day, type the time it ended.')
+        cut = transmittal.office_now()
+    else:
+        typed = req.text('cut', 'Morning ended at', limit=5)
+        if not CLOCK.fullmatch(typed):
+            raise UserError('Type a real time, for example 11:30 AM.')
+        cut = time.fromisoformat(typed)
+    transmittal.set_morning_cut(c, req.user, day, cut)
+    return Redirect(target, ('success', f'The morning of {statements.long_date(day)} ends at {_cut_words(cut)}.'))
 
 
 def _slip_choices(slips, chosen, gate_from):

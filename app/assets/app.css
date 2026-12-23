@@ -1124,6 +1124,8 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .grid-wrap { overflow-x: auto; }
 .grid-input { width: 6.5rem; min-width: 0; max-width: 8rem; text-align: right; font-variant-numeric: tabular-nums; }
 .grid-text { width: 100%; min-width: 6rem; }
+.grid-stack { display: grid; gap: 0.375rem; }
+.cut-off { display: grid; gap: 1.25rem; margin-bottom: 1.5rem; }
 @media screen and (min-width: 900px) {
   .grid-short { width: 5rem; min-width: 5rem; }
   .grid-long { min-width: 11.5rem; }
@@ -1262,6 +1264,7 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .dc-table { font-size: 0.8rem; }
 .dc-total td { font-weight: 700; border-top: 2px solid var(--ink); }
 .dc-foot { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 1.5rem; align-items: start; margin-top: 1rem; }
+.pc-summary { width: 60%; margin-top: 1rem; }
 .dc-line { margin: 0 0 1rem; padding-top: 1.75rem; border-bottom: 1px solid var(--ink); }
 @media print { .dc-sheet { max-width: none; } .dc-foot { break-inside: avoid; } .dc-table { font-size: 8.5pt; } }
 @media screen and (max-width: 767px) { .dc-foot { grid-template-columns: 1fr; } }

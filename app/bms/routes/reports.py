@@ -173,15 +173,16 @@ def _cash_out_section(totals, rows, total):
                        foot=['Total cash out', '', f"{sum(r['n'] for r in totals):,}", ui.money(total)], numeric_cols=(2, 3),
                        fixed_order=True, empty='No cash/check vouchers or refunds in this range.')
     listed = rows[:MAX_LISTED_PAID_OUT]
-    lines = ui.table(['Date', 'CV', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
-                     [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(r["voucher_no"])}</a>'),
-                       f"Refund of {r['receipt']}" if r['kind'] == 'refund' else cash_out.KINDS[r['kind']], r['paid_to'], r['particulars'],
+    lines = ui.table(['Date', 'Voucher', 'Kind', 'Paid to', 'What for', 'From', 'Fund', 'Amount'],
+                     [[statements.long_date(r['paid_on']), ui.raw(f'<a href="/payments/cash-out/{ui.esc(r["id"])}">{ui.esc(cash_out.label(r))}</a>'),
+                       cash_out.kind_words(r), r['paid_to'], r['particulars'],
                        cash_out.SOURCES[r['source']], funds.FUNDS[r['fund']], ui.money(r['amount_cents'])] for r in listed],
                      numeric_cols=(7,), fixed_order=True) if listed else ''
     more = ui.notice(f'Only the first {MAX_LISTED_PAID_OUT:,} are listed. Choose fewer days to see the rest.', 'info') \
         if len(rows) > MAX_LISTED_PAID_OUT else ''
     return ui.section(f'Cash out: {ui.money(total)}', ui.join([summary, lines, more]),
-                      lead='Cash/check vouchers and refunds recorded by the accounting. Not taken off Total received.')
+                      lead='Cash/check vouchers and refunds recorded by the accounting. Not taken off Total received. '
+                           'A check that refills the petty cash is not listed: the petty cash vouchers it pays back are.')
 
 
 # --- Maynilad bill by month -------------------------------------------------------------------------------------

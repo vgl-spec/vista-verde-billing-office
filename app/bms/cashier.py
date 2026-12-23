@@ -224,6 +224,13 @@ def takes_dues_payment(c, account_id, owed_cents):
     return owed_cents > 0 or bool(c.scalar('SELECT has_dues FROM accounts WHERE id = ?', (account_id,)))
 
 
+def column_months(period):
+    """{part: which month's bill} in words, for the five boxes of a water receipt."""
+    previous = statements.add_months(period, -1)
+    return {'current': statements.month_label(period), 'previous': statements.month_label(previous),
+            'old': f'before {statements.month_label(previous)}', 'system_loss': 'any month', 'penalty': 'any month'}
+
+
 def water_owed(aging, period):
     """{part: centavos still owed} for the five boxes of a water receipt."""
     owed = dict.fromkeys(ledger.WATER_PARTS, 0)

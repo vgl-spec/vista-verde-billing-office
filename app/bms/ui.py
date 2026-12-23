@@ -138,7 +138,8 @@ _NAV = (
         ("/account/signature", "My signature", EVERYONE))),
     # Not the cashier's work and never in the cash drawer (Jorell, 2026-12-14). The addresses stayed where they were.
     ("accounting", "/payments/cash-out", "Accounting", OFFICE, False, (
-        ("/payments/cash-out", "Cash out (vouchers, refunds)", OFFICE), ("/admin/gate-collection", "Gate collection", OFFICE),
+        ("/payments/cash-out", "Cash out (vouchers, refunds)", OFFICE), ("/payments/petty-cash", "Petty cash", OFFICE),
+        ("/admin/gate-collection", "Gate collection", OFFICE),
         ("/reports/cash-out", "Transmittal slip and cash out", OFFICE))),
     ("reports", "/reports", "Reports", OFFICE, False, (
         ("/reports", "All reports", OFFICE), ("/reports/collections", "Collections", OFFICE),
@@ -634,7 +635,7 @@ def search_form(action: str, value: str, *, label: str, hint: str = "", hidden: 
 # Forms
 # ---------------------------------------------------------------------------
 
-_FIELD_TYPES = ("text", "number", "date", "month", "password", "email", "tel", "search", "file", "textarea")
+_FIELD_TYPES = ("text", "number", "date", "time", "month", "password", "email", "tel", "search", "file", "textarea")
 
 
 def field(

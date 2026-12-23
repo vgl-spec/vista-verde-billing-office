@@ -120,8 +120,16 @@ def _cashbook(c, entity_id):
 
 
 def _cash_out(c, entity_id):
-    row = c.one('SELECT kind, voucher_no, paid_to FROM cash_outs WHERE id = ?', (entity_id,))
-    return (f"{'Refund' if row['kind'] == 'refund' else 'Cash/check voucher'} CV {row['voucher_no']} to {row['paid_to']}", None) if row else None
+    row = c.one('SELECT kind, source, voucher_no, paid_to FROM cash_outs WHERE id = ?', (entity_id,))
+    if not row:
+        return None
+    kind = 'Refund' if row['kind'] == 'refund' else 'Petty cash voucher' if row['source'] == 'petty' else 'Cash/check voucher'
+    return f"{kind} {'PCV' if row['source'] == 'petty' else 'CV'} {row['voucher_no']} to {row['paid_to']}", None
+
+
+def _petty_replenishment(c, entity_id):
+    number = c.scalar('SELECT report_no FROM petty_replenishments WHERE id = ?', (entity_id,))
+    return (f'Petty cash replenishment report {number}', None) if number else None
 
 
 def _gate_collection(c, entity_id):
@@ -162,6 +170,8 @@ def _setting(c, entity_id):
     kind, _, rest = entity_id.partition(':')
     if kind == 'bulk_water':
         return f'Maynilad bill of {_month(rest)}', None
+    if kind == 'morning_cut':
+        return f'Transmittal cut-off of {_day(rest)}', None
     if entity_id.startswith('receipt_form_'):
         return f'Receipt printing ({entity_id[len("receipt_form_"):]})', None
     return _FIXED_NAMES.get(('settings', entity_id), entity_id), None
@@ -179,12 +189,13 @@ def _sync_node(c, entity_id):
 _READERS = {
     'account': _account, 'payment': _payment, 'bill': _bill, 'reading': _reading, 'user': _user, 'cash_drawer': _cash_drawer,
     'deposit': _deposit, 'cashbook': _cashbook, 'cashier_note': _cashier_note, 'cash_out': _cash_out, 'spoiled_receipt': _spoiled_receipt,
-    'gate_collection': _gate_collection,
+    'gate_collection': _gate_collection, 'petty_replenishment': _petty_replenishment,
     'rate_plan': _rate_plan, 'import_batch': _import_batch, 'alert': _alert, 'period': _period, 'setting': _setting,
     'settings': _setting, 'export': _export, 'sync_node': _sync_node,
 }
 _FIXED_NAMES = {
     ('settings', 'office'): 'Office settings', ('settings', 'current_period'): 'Billing month',
+    ('settings', 'petty_cash'): 'Petty cash fund',
     ('database', 'backup'): 'Whole database', ('database', 'lists'): 'All lists', ('database', 'copies'): 'Copies on the main computer',
     ('sync', 'consent'): 'Sync', ('sync', 'hub'): 'Online server connection',
 }

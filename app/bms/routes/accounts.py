@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Optional
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, db, editing, ledger, statements, ui
+from .. import UserError, alerts, audit, billing, cashier, corrections, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
 from ..money import format_pesos
 
@@ -567,6 +567,7 @@ def account_detail(req):
         newest_month = statements.add_months(billing.current_period(c), -1)
         old_dues = old_dues_months(c, account_id) if req.user['role'] == 'admin' else None
         old_bills = old_bill_months(c) if req.user['role'] == 'admin' else None
+        water_boxes = (cashier.statement_period(c), ledger.aging(c, account_id)) if req.user['role'] == 'admin' else None
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
@@ -609,6 +610,7 @@ def account_detail(req):
             ['Date', 'Note', 'Source'], [[db.office_day(n['created_at']), n['note'], n['source'] or '—'] for n in notes],
             empty='No notes.')),
         _old_balance_section(req, account, old_dues, old_bills) if req.user['role'] == 'admin' else '',
+        _water_boxes_section(req, account, *water_boxes) if req.user['role'] == 'admin' and not is_archived else '',
         _adjust_section(req, account) if req.user['role'] == 'admin' else '',
         _archive_section(req, account, balance) if can_edit else '',
     ])
@@ -659,7 +661,39 @@ def _adjust_section(req, account):
     form = ui.form(f"/accounts/{account['id']}/adjust", req.user['csrf'], fields, 'Save correction',
                    confirm='Change this homeowner’s balance? It is recorded with your name and the reason.')
     return ui.section('Correct the balance (administrator)', form,
-                      lead='For agreed corrections only. Nothing is erased: the correction is a new line in the ledger.')
+                      lead='For monthly dues, or one amount off the whole balance. Lowering takes from the oldest month first: to put '
+                           'one month of the water bill right, use Correct the water bill above. Nothing is erased.')
+
+
+def _water_boxes_section(req, account, period, aging):
+    """The boxes of the water receipt with what is owed now; the administrator types what each should say."""
+    owed, months = cashier.water_owed(aging, period), cashier.column_months(period)
+    boxes = [ui.field(label, f'right_{part}', value=format_pesos(owed[part]), hint=f'{months[part]}. Now: {format_pesos(owed[part])}',
+                      attrs='inputmode="decimal" autocomplete="off"') for part, label in ledger.WATER_PARTS.items()]
+    shown = [ui.raw(f'<input type="hidden" name="shown_{part}" value="{int(cents)}">') for part, cents in owed.items()]
+    fields = ui.join([*shown, ui.raw('<div class="pay-parts">'), *boxes, ui.raw('</div>'),
+                      ui.reason(hint='Required, kept in the activity log. For example: November is 740 on the Excel statement.')])
+    form = ui.form(f"/accounts/{account['id']}/correct-water", req.user['csrf'], fields, 'Save correct amounts',
+                   confirm='Change what this homeowner owes to the amounts typed? It is recorded with your name and the reason.')
+    return ui.section('Correct the water bill (administrator)', form, lead=(
+        'The same boxes as the cashier. Type the right amount in the box that is wrong and leave the others as they are. Each box changes '
+        'by itself, and the monthly dues are not touched. Not for a payment: use Record payment for money received.'))
+
+
+@route('POST', '/accounts/{id}/correct-water', roles=('admin',), reason=True)
+def correct_water(req, c):
+    account = _load_account(c, req.params['id'])
+    refuse_archived(account)
+    shown = {part: _shown_cents(req.text(f'shown_{part}', 'Amount shown', limit=16)) for part in ledger.WATER_PARTS}
+    right = {part: req.pesos(f'right_{part}', label) for part, label in ledger.WATER_PARTS.items()}
+    changed = corrections.correct_water(c, req.user, account, shown, right, req.text('reason', 'Reason', limit=ui.REASON_MAX))
+    return Redirect(f"/accounts/{account['id']}", ('success', f'Water bill corrected: {corrections.words(changed)}. Monthly dues were not touched.'))
+
+
+def _shown_cents(text):
+    if not text.isascii() or not text.isdigit():
+        raise UserError('The form is not complete. Open the homeowner again.')
+    return int(text)
 
 
 # An old balance the Excel statement carried and the records lack (office visit 2026-12-05: a statement whose name and

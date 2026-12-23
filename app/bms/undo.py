@@ -270,7 +270,8 @@ def _bring_back(c, user, entry, before, after, reason):
 
 
 def _reverse_adjustment(c, user, entry, before, after, reason):
-    ledger.reverse(c, after['ledger_entry'], f'Correction taken back: {reason}', user)
+    for entry_id in after.get('ledger_entries') or [after['ledger_entry']]:   # one per box put right, or the one amount
+        ledger.reverse(c, entry_id, f'Correction taken back: {reason}', user)
     audit.log(c, user, 'account.adjust_undo', 'account', entry['entity_id'], {'amount_cents': after['amount_cents']},
               {'posted': 'taken back', 'amount_cents': -after['amount_cents']}, reason=reason, reverts_id=entry['id'])
 
@@ -420,6 +421,12 @@ NOT_UNDOABLE = {
     'cash_out.voucher': 'Void the cash/check voucher on its page (Accounting > Cash out).',
     'cash_out.refund': 'Void the refund on its page (Accounting > Cash out).',
     'cash_out.void': 'Record the cash/check voucher or refund again (Accounting > Cash out) with the same CV number.',
+    'cash_out.check_no': 'Type the right check number on the voucher’s page (Accounting > Cash out).',
+    'petty_cash.set_up': 'Set the fund again on Accounting > Petty cash > Fund amount.',
+    'petty_cash.request': 'Cancel the report on its page (Accounting > Petty cash > Replenish).',
+    'petty_cash.refill': 'Cancel the report on its page (Accounting > Petty cash > Replenish): the CV of the refill is voided with it.',
+    'petty_cash.cancel': 'Make the report again on Accounting > Petty cash > Replenish. Its vouchers are waiting there.',
+    'transmittal.cut': 'Set the time again on Accounting > Transmittal slip and cash out.',
     'gate.record': 'Void the amount on Accounting > Gate collection, with the reason, then enter the right one.',
     'gate.void': 'Enter the amount of that day again on Accounting > Gate collection.',
     'payment.assign': 'Void the payment, then record it again for the right homeowner (its number can be freed after the void).',

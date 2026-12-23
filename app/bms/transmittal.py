@@ -2,21 +2,23 @@
 and bank transfer or GCash, with water and dues money split the way she books it. Built from the day's receipts
 (funds.day_sheets), so it always agrees with Daily collections. Reads only.
 
-A day goes to the bank in two batches. A receipt saved before noon (office time) is in the morning batch, the rest in
-the afternoon batch. A receipt voided and saved again under its own number stays in the batch it was first saved in: its
-money already went to the bank with that batch (_first_saved). The gate collection is one amount a day, so it rides the afternoon batch and the whole day. A slip
-takes the gate collection of every day since the last day with receipts (office, 2026-12-12: two days or more go to the
+A day goes to the bank in two batches. A receipt saved before the day's cut-off (office time) is in the morning batch, the
+rest in the afternoon batch. The cut-off is noon unless the office set another for that day: they close the morning when the
+money leaves for the bank, not by the clock (Jorell, 2026-12-23: "pag nag cut off ng AM dapat wala na"). A receipt voided and saved again under its own number stays in the batch it was
+first saved in: its money already went to the bank with that batch (_first_saved). The gate collection is one amount a day,
+so it rides the afternoon batch and the whole day. A slip takes the gate collection of every day since the last day with receipts (office, 2026-12-12: two days or more go to the
 bank together, a weekend with Monday), one row per day; the person can choose the first day.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
-from . import billing, cashier, db, funds, gate, ledger
+from . import UserError, audit, billing, cashier, db, funds, gate, ledger
 
 BANK = 'EASTWEST - NOVALICHES'
 BATCHES = {'day': 'Whole day', 'am': 'Morning (AM)', 'pm': 'Afternoon (PM)'}
-NOON = 12
+NOON = time(12)
+CUT_KEY = 'morning_cut:'        # + the day: the office time its morning batch ended, saved only when it is not noon
 GATE_BATCHES = ('day', 'pm')
 MAX_GATE_DAYS = 31     # the gate days one slip can carry: a month, never a whole history by a typing slip
 # How the money came in, as the slip's rows. A bank transfer and GCash are one row on the office's slip.
@@ -94,12 +96,12 @@ def build_all(c, day, gate_from=None):
         line.recorded_at = first_saved.get(line.payment_id, line.recorded_at)
     gate_days = [(row['business_date'], row['amount_cents']) for row in reversed(gate.between(c, gate_from or gate_start(c, day), day))
                  if row['status'] == 'posted']
-    current = _statement_period_on(c, day)
-    return {batch: _slip(day, batch, sheets, current, gate_days if batch in GATE_BATCHES else []) for batch in BATCHES}
+    current, cut = _statement_period_on(c, day), morning_cut(c, day) or NOON
+    return {batch: _slip(day, batch, sheets, current, cut, gate_days if batch in GATE_BATCHES else []) for batch in BATCHES}
 
 
-def _slip(day, batch, sheets, current, gate_days):
-    sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch)] for fund, lines in sheets.items()}
+def _slip(day, batch, sheets, current, cut, gate_days):
+    sheets = {fund: [line for line in lines if is_in_batch(line.recorded_at, batch, cut)] for fund, lines in sheets.items()}
     bonds = [line for line in sheets['cash_bond'] if line.kind != ledger.DEPOSIT]
     deposits = [line for line in sheets['cash_bond'] if line.kind == ledger.DEPOSIT]
     lines = [line for fund_lines in sheets.values() for line in fund_lines]
@@ -127,10 +129,32 @@ def gate_start(c, day):
     return (date.fromisoformat(last) + timedelta(days=1)).isoformat() if last else day
 
 
-def is_in_batch(recorded_at, batch):
+def morning_cut(c, day):
+    """The office time the morning of `day` ended, when somebody set it; None while it is the usual noon."""
+    try:
+        return time.fromisoformat(billing.get_setting(c, CUT_KEY + day))
+    except KeyError:
+        return None
+
+
+def set_morning_cut(c, user, day, cut):
+    """End the morning of `day` at `cut` (office time): receipts saved from then on are the afternoon's."""
+    if day > db.today():
+        raise UserError('That day has not come yet.')
+    before = morning_cut(c, day)
+    billing.set_setting(c, CUT_KEY + day, cut.isoformat(), user)
+    audit.log(c, user, 'transmittal.cut', 'setting', CUT_KEY + day, {'cut': (before or NOON).isoformat('minutes')},
+              {'cut': cut.isoformat('minutes')})
+
+
+def office_now():
+    return datetime.now(db.OFFICE_TZ).time()
+
+
+def is_in_batch(recorded_at, batch, cut=NOON):
     if batch == 'day':
         return True
-    is_morning = db.office_time(recorded_at).hour < NOON
+    is_morning = db.office_time(recorded_at).time() < cut
     return is_morning if batch == 'am' else not is_morning
 
 

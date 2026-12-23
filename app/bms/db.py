@@ -34,6 +34,7 @@ STATE_ORDER = {
     ('cash_drawer_closings', 'status'): ('posted', 'voided'),  # local only; registered so voids use c.transition
     ('cash_drawer_takeouts', 'status'): ('posted', 'voided'),  # local only, as above
     ('cash_outs', 'status'): ('posted', 'voided'),  # local only, as above
+    ('petty_replenishments', 'status'): ('requested', 'filled', 'cancelled'),  # local only, as above
     ('cashier_notes', 'status'): ('open', 'done'),  # local only, as above
     ('spoiled_receipts', 'status'): ('spoiled', 'withdrawn'),  # local only, as above
     ('gate_collections', 'status'): ('posted', 'voided'),  # local only, as above
@@ -96,20 +97,21 @@ def spoken_date(moment):
     return f"{moment:%B} {moment.day}, {moment.year}"
 
 
-def _spoken_clock(moment):
+def spoken_clock(moment):
+    """A time of day as '1:57 PM'."""
     return f"{moment.hour % 12 or 12}:{moment:%M %p}"
 
 
 def office_minute(timestamp):
     """'2026-11-25T05:57:03.1Z' -> 'November 25, 2026 1:57 PM' (office time); '' when there is none."""
     moment = office_time(timestamp)
-    return f"{spoken_date(moment)} {_spoken_clock(moment)}" if moment else ''
+    return f"{spoken_date(moment)} {spoken_clock(moment)}" if moment else ''
 
 
 def office_clock(timestamp):
     """Only the office time of day, '1:57 PM', for places where the date is already on screen; '' when none."""
     moment = office_time(timestamp)
-    return _spoken_clock(moment) if moment else ''
+    return spoken_clock(moment) if moment else ''
 
 
 def office_day(timestamp):

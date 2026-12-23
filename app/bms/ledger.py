@@ -79,7 +79,7 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
 
     `entry_id` lets a caller derive a deterministic id (uuid5) so the same charge can never be posted twice,
     even from two nodes that later sync. `applies_to` is the line's purpose (see PURPOSES), `part` its column in the
-    office's daily report, `pays_id` the one charge a payment line pays, `detail` what a miscellaneous line was for
+    office's daily report, `pays_id` the one charge a payment line (or an adjustment that lowers one month) pays, `detail` what a miscellaneous line was for
     beyond its kind (MISC_KINDS). A payment line has a `period` only when it is
     kept for that month's bill (is_kept_for_month).
     """
@@ -91,8 +91,8 @@ def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None,
         raise ValueError('Only payments, adjustments and charges carry a purpose.')
     if part not in PARTS:
         raise ValueError(f'Unknown part {part!r}.')
-    if pays_id and kind != 'payment':
-        raise ValueError('Only a payment line pays a charge.')
+    if pays_id and not (kind == 'payment' or (kind == 'adjustment' and amount_cents < 0)):
+        raise ValueError('Only a payment line or a lowering adjustment pays a charge.')
     row = {
         'account_id': account_id,
         'posted_on': posted_on or db.today(),
@@ -206,7 +206,7 @@ def _on_statement(entry):
 def fifo_open_charges(entries):
     """Match credits to charges; what is left open is owed, oldest first.
 
-    1. A payment line that names its charge (pays_id) pays exactly that charge. What the charge does not need, or a
+    1. A line that names its charge (pays_id: a payment, a correction of one month) pays exactly that charge. What the charge does not need, or a
        charge that was taken back since, turns the money into credit for the line's purpose.
        A payment line that names a month instead is kept for that month's bill, not issued yet when it was paid: it pays
        no older balance in the meantime. Once that bill (or a later one) is there, what is left is ordinary credit.

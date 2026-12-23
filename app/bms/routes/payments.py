@@ -238,9 +238,7 @@ def _estimate(c, account, period):
 
 def _water_fields(owed, current, *, with_owed=True):
     """One box per column of the office's receipt. Amounts shown are a guide: the server works out every peso again."""
-    previous = statements.add_months(current, -1)
-    hints = {'current': statements.month_label(current), 'previous': statements.month_label(previous),
-             'old': f'before {statements.month_label(previous)}', 'system_loss': 'any month', 'penalty': 'any month'}
+    hints = cashier.column_months(current)
     boxes = [ui.field(label, f'amount_{part}', value=format_pesos(owed[part]) if owed[part] > 0 else '', required=False,
                       hint=hints[part] + (f': {format_pesos(owed[part])} owed' if with_owed else ''), attrs='inputmode="decimal" autocomplete="off" data-sum-pesos')
              for part, label in ledger.WATER_PARTS.items()]

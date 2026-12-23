@@ -65,6 +65,12 @@ ACTIONS = {
     'cash_out.voucher': ('Cash/check voucher paid out', 'accounting'),
     'cash_out.refund': ('Money of a receipt given back (refund)', 'accounting'),
     'cash_out.void': ('Cash/check voucher or refund voided', 'accounting'),
+    'cash_out.check_no': ('Check number of a voucher saved', 'accounting'),
+    'petty_cash.set_up': ('Petty cash fund set', 'accounting'),
+    'petty_cash.request': ('Petty cash replenishment report made', 'accounting'),
+    'petty_cash.refill': ('Petty cash refilled', 'accounting'),
+    'petty_cash.cancel': ('Petty cash replenishment report cancelled', 'accounting'),
+    'transmittal.cut': ('Morning cut-off of the transmittal slip set', 'accounting'),
     'gate.record': ('Gate collection entered', 'accounting'),
     'gate.void': ('Gate collection voided', 'accounting'),
     'deposit.count': ('Cash counted for the bank', 'drawer'),
@@ -152,12 +158,14 @@ LABELS = {
     'penalty_day': 'First day of penalty', 'show_penalty_note': 'Print the penalty note',
     'show_disconnection_note': 'Print the disconnection notice', 'dues_on_water_bill': 'Monthly dues on the water bill',
     'maynilad_rate_per_m3': 'Maynilad rate per m³', 'disconnect_after_months': 'Months unpaid before disconnection',
+    'owed_current_cents': 'Current bill', 'owed_previous_cents': 'Previous bill', 'owed_old_cents': 'Old accounts',
+    'owed_system_loss_cents': 'System loss', 'owed_penalty_cents': 'Penalty',
     'october_cents': 'October dues', 'later_receipt': 'Receipt that pays October', 'month_moved': 'Dues month it was on (statement)',
     'balance_cents': 'Balance taken out', 'readings': 'Readings taken out', 'created': 'Homeowners added', 'updated': 'Homeowners updated', 'homeowners': 'Homeowners', 'statements': 'Statements',
 }
 _LABEL_ORDER = {key: index for index, key in enumerate(LABELS)}
 # Keys that only undo needs (record ids and moments): never shown as a change. `reason` has its own line.
-HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'closing_id', 'old_meter_id', 'old_meters', 'new_meter_id', 'reading_id', 'reading_row',
+HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'ledger_entries', 'closing_id', 'old_meter_id', 'old_meters', 'new_meter_id', 'reading_id', 'reading_row',
                     'restored_from', 'started_at', 'finished_at', 'made_at', 'entered_by', 'entered_at', 'policy_confirmed_by', 'reason',
                     'local_id', 'bill_ids', 'settled_entry', 'later_payment'})
 STORED_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
