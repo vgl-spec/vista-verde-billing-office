@@ -659,6 +659,7 @@ def _upsert_account(c, row, block, existing, phase_id, user, period):
     now = db.now()
     if existing is None:
         account_id = c.insert('accounts', {'phase_id': phase_id, 'account_no': row['account_no'], 'former_owner': '', **values,
+                                           'area': row['route'],  # only a new homeowner: the office moves the others itself (areas.py)
                                            'created_at': now, 'updated_at': now, 'updated_by': user['id']})
         audit.log(c, user, 'account.import_create', 'account', account_id, None, {'account_no': row['account_no'], **values})
         return account_id, True

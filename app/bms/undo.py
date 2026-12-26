@@ -10,7 +10,7 @@ what to do instead. tests/test_activity.py checks every logged action is in exac
 """
 import json
 
-from . import UserError, alerts, audit, auth, billing, db, ledger, september_dues, spoiled, statements
+from . import UserError, alerts, areas, audit, auth, billing, db, ledger, september_dues, spoiled, statements
 from .activity import load_snapshot
 from .routes import accounts, admin, archive, cycle, drawer, payments
 
@@ -306,6 +306,14 @@ def _restore_settings(c, user, entry, before, after, reason):
     audit.log(c, user, entry['action'], entry['entity'], entry['entity_id'], after, values, reason=reason, reverts_id=entry['id'])
 
 
+def _restore_areas(c, user, entry, before, after, reason):
+    _require(areas.restore_plan(c, user, entry, before, after, reason))
+
+
+def _move_back_to_areas(c, user, entry, before, after, reason):
+    _require(areas.move_back(c, user, entry, before, after, reason))
+
+
 def _restore_receipt_form(c, user, entry, before, after, reason):
     key = entry['entity_id']
     _require(json.loads(c.scalar('SELECT value FROM settings WHERE key = ?', (key,)) or 'null') == after)
@@ -385,6 +393,7 @@ UNDO = {
     'account.create': _close_account, 'account.import_create': _close_account, 'account.update': _restore_account,
     'account.type_check': _restore_account, 'account.import_update': _restore_account, 'account.adjust': _reverse_adjustment, 'account.archive': _bring_back,
     'cash_drawer.close': _void_closing, 'cash_drawer.correct_opening': _restore_opening,
+    'areas.save': _restore_areas, 'areas.move': _move_back_to_areas,
     'settings.update': _restore_settings, 'settings.receipt_form': _restore_receipt_form, 'maynilad.save': _restore_maynilad,
     'rate_plan.create': _restore_rates, 'user.role': _restore_role, 'user.profile': _restore_profile, 'user.create': _set_active(False),
     'user.activate': _set_active(False), 'user.deactivate': _set_active(True), 'alert.resolve': _alert(True), 'alert.reopen': _alert(False),
@@ -394,6 +403,7 @@ _NOTHING = 'Nothing was changed by this, so there is nothing to undo.'
 _SYNC = 'Change it back in Admin > Sync.'
 _IMPORT_REVIEW = 'While the import is not applied yet, upload the workbook again to start over. After that, undo the homeowner’s own entries.'
 NOT_UNDOABLE = {
+    'areas.move_back': 'Move the homeowners again on Homeowners > Areas.',
     'year_sheet.save': 'Read the right workbook again (Reports > Totals per phase): its figures take the place of these.',
     'reading.average': 'Correct the reading on the readings page, or bill the average again from the bill’s page.',
     'payment.excel_days': 'Done by an update: Excel had already counted this receipt. If it had not, void the payment and record it again.',

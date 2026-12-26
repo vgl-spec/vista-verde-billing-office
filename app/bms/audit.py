@@ -170,6 +170,8 @@ def _setting(c, entity_id):
     kind, _, rest = entity_id.partition(':')
     if kind == 'bulk_water':
         return f'Maynilad bill of {_month(rest)}', None
+    if kind == 'phase_areas':
+        return f"Areas of {c.scalar('SELECT name FROM phases WHERE id = ?', (rest,)) or 'a phase'}", None
     if kind == 'morning_cut':
         return f'Transmittal cut-off of {_day(rest)}', None
     if entity_id.startswith('receipt_form_'):

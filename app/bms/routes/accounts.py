@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Optional
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, corrections, db, editing, ledger, statements, ui
+from .. import UserError, alerts, areas, audit, billing, cashier, corrections, db, editing, ledger, statements, ui
 from ..http import NotFound, Redirect, ShowPage, route
 from ..money import format_pesos
 
@@ -74,18 +74,20 @@ def account_list(req):
         order_sql, order_params = sort.order(LIST_ORDER, 'LOWER(a.name), a.id', 'LOWER(a.name), a.id')
         rows = c.all(
             'SELECT a.id, a.account_no, a.name, a.address, a.category, a.type_check, a.has_dues, a.status, p.code AS phase, '
-            f'CASE WHEN {billing.HAS_WATER} THEN 1 ELSE 0 END AS on_water, '
-            '(SELECT COALESCE(SUM(l.amount_cents), 0) FROM ledger_entries l WHERE l.account_id = a.id) AS balance_cents '
+            f'CASE WHEN {billing.HAS_WATER} THEN 1 ELSE 0 END AS on_water '
             f'FROM accounts a JOIN phases p ON p.id = a.phase_id{where} ORDER BY {order_sql} LIMIT ? OFFSET ?',
             params + order_params + (PAGE_SIZE, (page - 1) * PAGE_SIZE))
+        agings = ledger.aging_by_account(c, [r['id'] for r in rows])
     table = ui.table(
-        ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'Balance'],
+        ['Account no.', 'Name', 'Address', 'Phase', 'Type', 'Status', 'To pay', 'Advance'],
         [[ui.copyable(r['account_no']), ui.copyable(r['name'], _link(f"/accounts/{r['id']}", r['name'])), r['address'], r['phase'],
-          _type_cell(r), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]), ui.money(r['balance_cents'])]
+          _type_cell(r), ui.pill(r['status'].title(), STATUS_PILLS[r['status']]),
+          ui.money(agings[r['id']].owed_cents),
+          ui.money(agings[r['id']].credit_cents) if agings[r['id']].credit_cents else '—']
          for r in rows],
         empty=('No homeowners match that search.' if query == {'q': search} else 'No homeowners match these filters.')
         if query else 'No homeowners have been added yet.',
-        numeric_cols=(6,), sort=sort, keys=[r['id'] for r in rows])
+        numeric_cols=(6, 7), sort=sort, keys=[r['id'] for r in rows])
     actions = ui.join([ui.button_link('/accounts/new', 'Add homeowner'),
                        ui.button_link('/accounts/archive', 'Archive', kind='secondary')]) if req.user['role'] in EDIT_ROLES else ''
     filters = ui.join([
@@ -565,9 +567,11 @@ def account_detail(req):
             'WHERE account_id = ? ORDER BY period DESC LIMIT ?',
             (account_id, READING_ROWS_SHOWN))
         newest_month = statements.add_months(billing.current_period(c), -1)
+        aging = ledger.aging(c, account_id)
+        plan = areas.load_plans(c)[account['phase_id']]
         old_dues = old_dues_months(c, account_id) if req.user['role'] == 'admin' else None
         old_bills = old_bill_months(c) if req.user['role'] == 'admin' else None
-        water_boxes = (cashier.statement_period(c), ledger.aging(c, account_id)) if req.user['role'] == 'admin' else None
+        water_boxes = (cashier.statement_period(c), aging) if req.user['role'] == 'admin' else None
         notes = c.all('SELECT note, source, created_at FROM history_notes WHERE account_id = ? ORDER BY created_at DESC', (account_id,))
     rows, balance = running_balance(entries)
     is_archived = bool(account['archived_status'])
@@ -593,9 +597,10 @@ def account_detail(req):
             ('Type', ui.pill('To check', 'warn') if account['type_check'] else account['category'].title()), ('Status', account['status'].title()),
             ('Water from the HOA', 'Yes' if on_water else 'No, monthly dues and misc only'),
             ('Monthly dues', 'Yes' if account['has_dues'] else 'No, water bill only'),
+            *_area_fact(account, plan, can_edit),
             ('Water source', account['water_source'] or '—'), ('Former owner', account['former_owner'] or '—'),
         ]),
-        ui.figures([_balance_figure(balance)]),
+        ui.figures(statements.balance_figures(aging)),
         ui.section('Account ledger', _ledger_table(rows), lead=_ledger_lead(len(rows))
                    + ' To check it against an Excel statement, open How the balance was reached.'),
         ui.section('Water meters', ui.table(
@@ -615,6 +620,16 @@ def account_detail(req):
         _archive_section(req, account, balance) if can_edit else '',
     ])
     return req.page(account['name'], body, active='accounts')
+
+
+def _area_fact(account, plan, can_edit):
+    """The homeowner's area, only where the phase is divided. It is changed on the Areas page, beside the others of the phase."""
+    if not plan.areas:
+        return []
+    area = plan.find(account['area'])
+    href = '/accounts/areas?' + urlencode({'phase': account['phase_id'], 'find': account['account_no']})
+    change = f' <a href="{ui.esc(href)}">Change</a>' if can_edit else ''
+    return [('Area', ui.raw(f"{ui.esc(area['name'] if area else areas.NO_AREA_NAME)}{change}"))]
 
 
 def _reading_rows(readings, newest_month):
@@ -908,14 +923,6 @@ def _ledger_lead(row_count):
     if row_count > LEDGER_ROWS_SHOWN:
         return f'Newest first. Showing the latest {LEDGER_ROWS_SHOWN} of {row_count} lines.'
     return 'Newest first.'
-
-
-def _balance_figure(balance):
-    if balance > 0:
-        return ('Balance', str(ui.money(balance)), 'Amount owed')
-    if balance < 0:
-        return ('Balance', str(ui.money(-balance)), 'Paid ahead (credit)')
-    return ('Balance', str(ui.money(0)), 'Nothing owed')
 
 
 def _describe(entry):

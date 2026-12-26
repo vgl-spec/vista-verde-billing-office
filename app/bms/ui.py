@@ -124,6 +124,7 @@ _NAV = (
     ("home", "/", "Home", EVERYONE, True, ()),
     ("accounts", "/accounts", "Homeowners", EVERYONE, True, (
         ("/accounts", "All homeowners", EVERYONE), ("/accounts/new", "Add a homeowner", OFFICE),
+        ("/accounts/areas", "Areas (North, South)", OFFICE),
         ("/accounts/dues-paid-before", "Dues paid before the system", OFFICE))),
     ("cycle", "/cycle", "Reading & SOA", EVERYONE, True, (
         ("/cycle", "Monthly steps", EVERYONE), ("/cycle/routes", "Reading sheets", OFFICE),

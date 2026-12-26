@@ -16,7 +16,7 @@ from decimal import Decimal
 from io import BytesIO
 from xml.sax.saxutils import escape as xml_escape
 
-from . import db, ledger, ui
+from . import areas, db, ledger, ui
 from .config import APP_DIR
 from .money import format_reading
 
@@ -58,6 +58,35 @@ KIND_LABELS = {
 }
 AGING_BUCKETS = ('0–30 days', '31–60 days', '61–90 days', 'Over 90 days')
 WATER_UNIT = 'Water Management'  # printed under the association's name on every water bill
+_CREDIT_LABELS = {'bill': 'Water bill', 'dues': 'Monthly dues', 'misc': 'Miscellaneous'}
+
+
+def credit_note(aging):
+    """Plain words for what an advance credit covers, e.g. 'Monthly dues only · Paid ahead (credit)'."""
+    parts = [(purpose, aging.credit_by_purpose[purpose]) for purpose in ledger.PURPOSES if aging.credit_by_purpose.get(purpose)]
+    general = aging.credit_cents - sum(cents for _, cents in parts)
+    if len(parts) == 1 and not general:
+        purpose = parts[0][0]
+        scope = 'Monthly dues only' if purpose == 'dues' else _CREDIT_LABELS[purpose]
+        return f'{scope} · Paid ahead (credit)'
+    if parts:
+        bits = [f'{_CREDIT_LABELS[p]} {ui.money(cents)}' for p, cents in parts]
+        if general:
+            bits.append(f'Other {ui.money(general)}')
+        return f"{', '.join(bits)} · Paid ahead (credit)"
+    return 'Paid ahead (credit)'
+
+
+def balance_figures(aging):
+    """Headline figures keeping what is owed ('To pay') separate from advance credit ('Advance payment').
+
+    A monthly dues credit cannot pay a water bill, so netting them into one 'Balance' made a ₱4,240 water bill with a
+    ₱100 dues credit read as ₱4,140 owed (1D-0676, 2026-12-26).
+    """
+    figures = [('To pay', str(ui.money(aging.owed_cents)), 'Amount owed' if aging.owed_cents else 'Nothing owed')]
+    if aging.credit_cents:
+        figures.append(('Advance payment', str(ui.money(aging.credit_cents)), credit_note(aging), 'good'))
+    return figures
 # Where an imported balance came from ("(Excel PH1D row 149)"): kept on the ledger for tracing, never printed.
 # A sheet name may hold its own brackets ("PH 1F (3)": each month's copy of the 1F sheet).
 EXCEL_TRACE = re.compile(r'\s*\(Excel (?:[^()]|\([^()]*\))*\)\s*$')
@@ -196,14 +225,14 @@ def prior_line(charge):
 # --- statements ---------------------------------------------------------------------------------
 
 def load_statements(c, bill_ids):
-    """View models for the given bills, ordered by route then account number. Four queries total."""
+    """View models for the given bills, ordered by account number. Six queries total, however many bills."""
     if not bill_ids:
         return []
     marks = ', '.join('?' for _ in bill_ids)
     bills = c.all(
-        'SELECT b.*, a.account_no, a.name, a.address, a.route, a.category, p.name AS phase_name '
+        'SELECT b.*, a.account_no, a.name, a.address, a.phase_id, a.area, a.category, p.name AS phase_name '
         'FROM bills b JOIN accounts a ON a.id = b.account_id JOIN phases p ON p.id = a.phase_id '
-        f"WHERE b.id IN ({marks}) AND b.status <> 'cancelled' ORDER BY a.route, a.account_no, b.period",
+        f"WHERE b.id IN ({marks}) AND b.status <> 'cancelled' ORDER BY a.account_no, b.period",
         tuple(bill_ids))
     if not bills:
         return []
@@ -218,8 +247,9 @@ def load_statements(c, bill_ids):
                      f"WHERE status = 'posted' AND account_id IN ({account_sql}) ORDER BY paid_on, created_at",
                      tuple(bill_ids)):
         payments[row['account_id']].append(row)
-    return [_statement_model(bill, entries[bill['account_id']], issued[bill['account_id']], payments[bill['account_id']])
-            for bill in bills]
+    plans = areas.load_plans(c)
+    return [{**_statement_model(bill, entries[bill['account_id']], issued[bill['account_id']], payments[bill['account_id']]),
+             'area_mark': areas.mark(plans, bill, 'soa')} for bill in bills]
 
 
 def _statement_model(bill, entries, issued_bills, payments):
@@ -358,7 +388,8 @@ def _statement_copy(model, settings, copy_label):
     lines = (len(detail['lines']) + bool(loss) + bool(detail['dues_months']) + len(detail.get('other_lines', []))
              + max(1, len(model['prior_items'])) + len(model['payments']) + 2 * model['is_draft']
              + sum(1 + len(text) // NOTE_CHARACTERS_PER_LINE for text in note_texts)
-             + (1 + len(average_text) // NOTE_CHARACTERS_PER_LINE if average else 0) + (len(old) + 1 if old else 0))
+             + (1 + len(average_text) // NOTE_CHARACTERS_PER_LINE if average else 0) + (len(old) + 1 if old else 0)
+             + bool(model['area_mark']))
     size = next((css for most, css in SHEET_SIZES if lines <= most), SMALLEST_SHEET)
     return f"""<section class="soa soa-copy {size}" aria-label="{e(copy_label)}">
 <p class="soa-copy-label">{e(copy_label)}</p>
@@ -396,7 +427,7 @@ def _statement_copy(model, settings, copy_label):
 </table>
 {payments_table}
 <p class="soa-total"><span>Total amount due</span><strong>{ui.money(model['amount_due_cents'])}</strong></p>
-<section class="soa-notes">{note_rows}</section>
+<section class="soa-notes">{model['area_mark']}{note_rows}</section>
 </section>"""
 
 

@@ -96,13 +96,14 @@ def cashier_page(req):
             start = ui.join([ui.heading('Cashier', 'Start the day first: confirm the date and count the opening cash.'),
                              drawer.start_card_for_cashier(c)])
             return req.page('Cashier', start, active='payments')
-        results = []
+        results, agings = [], {}
         if search:
             where, params = search_clause(search)
             results = c.all(
-                'SELECT a.id, a.account_no, a.name, a.address, a.status, COALESCE(SUM(l.amount_cents), 0) AS balance_cents '
-                f'FROM accounts a LEFT JOIN ledger_entries l ON l.account_id = a.id{where} AND {LISTED} '
-                'GROUP BY a.id, a.account_no, a.name, a.address, a.status ORDER BY a.name LIMIT ?', params + (SEARCH_RESULTS,))
+                'SELECT a.id, a.account_no, a.name, a.address, a.status '
+                f'FROM accounts a{where} AND {LISTED} '
+                'ORDER BY a.name LIMIT ?', params + (SEARCH_RESULTS,))
+            agings = ledger.aging_by_account(c, [r['id'] for r in results])
     search_form = ui.join([
         ui.raw('<form class="form cashier-search" method="get" action="/payments/cashier">'),
         ui.field('Who is paying? Type a name, account number or address', 'q', type='search', value=search,
@@ -111,12 +112,14 @@ def cashier_page(req):
     ])
     rows = [[ui.copyable(r['account_no']),
              ui.copyable(r['name'], ui.raw(f'<a href="/payments/cashier?account={ui.esc(r["id"])}">{ui.esc(r["name"])}</a>')), r['address'],
-             ui.money(r['balance_cents']), ui.button_link(f'/payments/cashier?account={r["id"]}', 'Take payment')] for r in results]
+             ui.money(agings[r['id']].owed_cents),
+             ui.money(agings[r['id']].credit_cents) if agings[r['id']].credit_cents else '—',
+             ui.button_link(f'/payments/cashier?account={r["id"]}', 'Take payment')] for r in results]
     parts = [ui.heading('Cashier', 'Find the homeowner, then record the payment and the receipt you gave.',
                         actions=_other_payers()), banner, search_form]
     if search:
-        parts.append(ui.table(['Account', 'Name', 'Address', 'Balance', ''], rows, empty='Nobody matches that search. Check the spelling.',
-                              numeric_cols=(3,), keys=[r['id'] for r in results]))
+        parts.append(ui.table(['Account', 'Name', 'Address', 'To pay', 'Advance', ''], rows, empty='Nobody matches that search. Check the spelling.',
+                              numeric_cols=(3, 4), keys=[r['id'] for r in results]))
         if not results:
             parts.append(ui.notice('Is the payer not in the system yet, or is there no time to look? Take the payment now and name the homeowner '
                                    'later.', action=ui.button_link('/payments/cashier?walkin=later', 'Name to follow')))
@@ -132,7 +135,6 @@ def _other_payers():
 def _account_card(req, c, account, tab):
     entries = cashier.account_entries(c, account['id'])
     aging = ledger.fifo_open_charges(entries)
-    balance = sum(e['amount_cents'] for e in entries)
     current = cashier.statement_period(c)
     rate = int(statements.office_settings(c)['dues_cents'])
     last = c.one("SELECT period, total_cents, prior_balance_cents, due_on FROM bills "
@@ -141,7 +143,6 @@ def _account_card(req, c, account, tab):
     if last:
         last_text = (f"{statements.month_label(last['period'])} · "
                      f"{ui.money(last['prior_balance_cents'] + last['total_cents'])} due {statements.long_date(last['due_on'])}")
-    balance_note = 'Amount owed' if balance > 0 else 'Paid ahead (credit)' if balance < 0 else 'Nothing owed'
     prepaid = cashier.prepaid_through(c, account['id'])  # dues paid before the system, in the Excel days
     paid_through = max(dues_paid_through(entries, aging), prepaid)
     owed = {purpose: sum(ch.open_cents for ch in aging.open_charges if ch.purpose == purpose) for purpose in PAY_PURPOSES}
@@ -177,7 +178,7 @@ def _account_card(req, c, account, tab):
         ui.heading(account['name'], f"Account {account['account_no']} · {account['address']}",
                    actions=ui.button_link('/payments/cashier', 'Different homeowner', kind='secondary'), crumbs=[CASHIER_CRUMB, account['name']]),
         office_notes(account), _unissued_notice(c, account),
-        ui.figures([('Balance', str(ui.money(abs(balance))), balance_note)]
+        ui.figures(statements.balance_figures(aging)
                    + [(label, str(ui.money(water[part]))) for part, label in ledger.WATER_PARTS.items()
                       if takes_water and (water[part] or part in ('current', 'previous', 'old'))]
                    + [('Monthly dues', str(ui.money(owed['dues'])))]),

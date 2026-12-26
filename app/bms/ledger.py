@@ -72,6 +72,10 @@ class Aging:
     # Credit not matched to any charge yet: (credit entry id, purpose or '' for any charge, cents).
     unspent: tuple = ()
 
+    @property
+    def owed_cents(self):
+        return sum(charge.open_cents for charge in self.open_charges)
+
 
 def post(c, account_id, kind, amount_cents, *, period, memo, user, bill_id=None, payment_id=None, posted_on=None,
          entry_id=None, applies_to='', part='', pays_id=None, detail=''):
@@ -172,6 +176,20 @@ def aging(c, account_id):
         (account_id,),
     )
     return fifo_open_charges(entries)
+
+
+def aging_by_account(c, account_ids):
+    """{account_id: Aging} for all given ids in one query (lists use this instead of querying once per row)."""
+    ids = tuple(dict.fromkeys(account_ids))
+    if not ids:
+        return {}
+    by_account = defaultdict(list)
+    marks = ', '.join('?' for _ in ids)
+    for row in c.all(
+        'SELECT account_id, id, kind, amount_cents, period, posted_on, created_at, memo, reverses_id, bill_id, applies_to, part, pays_id '
+        f'FROM ledger_entries WHERE account_id IN ({marks})', ids):
+        by_account[row['account_id']].append(row)
+    return {account_id: fifo_open_charges(by_account.get(account_id, ())) for account_id in ids}
 
 
 def dues_credit(c, account_id):

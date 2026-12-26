@@ -91,6 +91,7 @@ class Trace:
     unbilled: list
     statements: list
     excel_start: ExcelStart | None
+    aging: ledger.Aging | None = None
 
 
 def load(c, account_id):
@@ -150,7 +151,7 @@ def build(entries, readings, statement_models, batch, dues_cents):
         balance_cents=sum(entry['amount_cents'] for entry in entries), by_part=dict(owed_now), lines=lines, owed=owed,
         credits=credits, unbilled=unbilled_months(readings, billed, charged_periods(entries), excel.through if excel else ''),
         statements=[_statement(model) for model in sorted(statement_models, key=lambda model: model['bill']['period'])],
-        excel_start=excel)
+        excel_start=excel, aging=aging)
 
 
 def unbilled_months(readings, billed_periods, charged, excel_through):

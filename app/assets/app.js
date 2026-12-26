@@ -1297,6 +1297,167 @@
     window.addEventListener('load', () => { if (window.scrollY === placed) keepTabsInPlace(); }, { once: true });
   }
 
+  /* ---- Areas of a phase (Homeowners > Areas) ----
+     Dragging is a shorter way to press the page's own buttons: a dropped homeowner is ticked, the area chosen and the form
+     sent. The page comes back at the same place, with the same search. */
+  const AREA_PLACE_KEY = 'bms:area-place';
+  const AREA_PLACE_FRESH_MS = 15000;
+
+  function setupAreaRows() {
+    const list = document.querySelector('[data-area-rows]');
+    if (!list) return;
+    const rowOf = (node) => node.closest('[data-area-row]');
+    const shownRows = () => Array.from(list.querySelectorAll('[data-area-row]:not([data-area-spare])'));
+    const add = document.querySelector('[data-area-add]');
+    const showAdd = () => { add.disabled = !list.querySelector('[data-area-spare]'); };
+    let dragged = null;
+
+    add.addEventListener('click', () => {
+      const spare = list.querySelector('[data-area-spare]');
+      const last = shownRows().pop();
+      spare.removeAttribute('data-area-spare');
+      if (last) last.after(spare);
+      showAdd();
+      spare.querySelector('.area-name input').focus();
+    });
+    list.addEventListener('click', (event) => {
+      const row = rowOf(event.target);
+      const shift = event.target.closest('[data-area-shift]');
+      if (event.target.closest('[data-area-remove]')) row.remove();
+      if (!shift) return;
+      const rows = shownRows();
+      const other = rows[rows.indexOf(row) + (shift.dataset.areaShift === 'up' ? -1 : 1)];
+      if (!other) return;
+      if (shift.dataset.areaShift === 'up') other.before(row);
+      else other.after(row);
+      shift.focus();
+    });
+    list.addEventListener('input', (event) => {
+      if (event.target.hasAttribute('data-own-colour')) event.target.previousElementSibling.querySelector('input').checked = true;
+    });
+    // Only the grip starts a drag, so the text in the boxes can still be selected with the mouse.
+    list.addEventListener('pointerdown', (event) => {
+      if (event.target.closest('[data-area-grip]')) rowOf(event.target).draggable = true;
+    });
+    list.addEventListener('pointerup', () => shownRows().forEach((row) => { row.draggable = false; }));
+    list.addEventListener('dragstart', (event) => {
+      dragged = rowOf(event.target);
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', '');
+      dragged.classList.add('is-dragged');
+    });
+    list.addEventListener('dragover', (event) => {
+      if (!dragged) return;
+      event.preventDefault();
+      const over = rowOf(event.target);
+      if (!over || over === dragged) return;
+      const box = over.getBoundingClientRect();
+      if (event.clientY < box.top + box.height / 2) over.before(dragged);
+      else over.after(dragged);
+    });
+    list.addEventListener('drop', (event) => event.preventDefault());
+    list.addEventListener('dragend', () => {
+      if (!dragged) return;
+      dragged.classList.remove('is-dragged');
+      dragged.draggable = false;
+      dragged = null;
+    });
+    showAdd();
+  }
+
+  function setupAreaBoard() {
+    const board = document.querySelector('[data-area-board]');
+    if (!board) return;
+    const form = board.closest('form');
+    const find = form.querySelector('[data-area-find]');
+    const count = form.querySelector('[data-area-count]');
+    const target = form.elements.namedItem('to_area');
+    const columns = Array.from(board.querySelectorAll('[data-area-column]'));
+    const cards = Array.from(board.querySelectorAll('[data-area-card]'));
+    const words = new Map(cards.map((card) => [card, card.textContent.toLowerCase()]));
+    const boxOf = (card) => card.querySelector('input');
+    const ticked = () => cards.filter((card) => boxOf(card).checked);
+    let isDragging = false;
+
+    const showCount = () => {
+      const chosen = ticked();
+      const unseen = chosen.filter((card) => card.hidden).length;
+      count.textContent = chosen.length
+        ? `${chosen.length.toLocaleString('en-US')} ticked${unseen ? `, ${unseen.toLocaleString('en-US')} of them not shown by the search` : ''}`
+        : 'Nobody is ticked';
+    };
+    const filter = () => {
+      const wanted = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+      cards.forEach((card) => { card.hidden = !wanted.every((word) => words.get(card).includes(word)); });
+      columns.forEach((column) => {
+        const all = column.querySelectorAll('[data-area-card]');
+        const shown = Array.from(all).filter((card) => !card.hidden).length;
+        column.querySelector('[data-area-total]').textContent = wanted.length
+          ? `${shown.toLocaleString('en-US')} of ${all.length.toLocaleString('en-US')}` : all.length.toLocaleString('en-US');
+      });
+      showCount();
+    };
+    const tick = (chosen, isTicked) => {
+      chosen.forEach((card) => { boxOf(card).checked = isTicked; });
+      showCount();
+    };
+
+    find.addEventListener('input', filter);
+    find.addEventListener('keydown', (event) => { if (event.key === 'Enter') event.preventDefault(); }); // Enter must not send the form
+    form.querySelector('[data-area-tick]').addEventListener('click', () => tick(cards.filter((card) => !card.hidden), true));
+    form.querySelector('[data-area-untick]').addEventListener('click', () => tick(cards, false));
+    board.addEventListener('change', showCount);
+
+    board.addEventListener('dragstart', (event) => {
+      const card = event.target.closest('[data-area-card]');
+      if (!card || form.dataset.pending) { event.preventDefault(); return; }
+      if (!boxOf(card).checked) { // dragging somebody who is not ticked moves that one only
+        tick(cards, false);
+        tick([card], true);
+      }
+      isDragging = true;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', '');
+      ticked().forEach((each) => each.classList.add('is-dragged'));
+    });
+    board.addEventListener('dragover', (event) => {
+      const column = event.target.closest('[data-area-column]');
+      if (!isDragging || !column) return;
+      event.preventDefault();
+      columns.forEach((each) => each.classList.toggle('is-over', each === column));
+    });
+    board.addEventListener('dragend', () => {
+      isDragging = false;
+      cards.forEach((card) => card.classList.remove('is-dragged'));
+      columns.forEach((column) => column.classList.remove('is-over'));
+    });
+    board.addEventListener('drop', (event) => {
+      const column = event.target.closest('[data-area-column]');
+      if (!isDragging || !column) return;
+      event.preventDefault();
+      isDragging = false;
+      if (ticked().every((card) => column.contains(card))) return; // dropped where they already are
+      target.value = column.dataset.areaColumn;
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+      form.requestSubmit();
+    });
+
+    form.addEventListener('submit', () => writeStored(AREA_PLACE_KEY, {
+      path: window.location.pathname, at: Date.now(), find: find.value, top: window.scrollY, left: board.scrollLeft,
+      columns: columns.map((column) => [column.dataset.areaColumn, column.querySelector('[data-area-cards]').scrollTop]),
+    }));
+    const saved = readStored(AREA_PLACE_KEY, null);
+    writeStored(AREA_PLACE_KEY, null);
+    const isBack = saved && saved.path === window.location.pathname && Date.now() - saved.at < AREA_PLACE_FRESH_MS;
+    if (isBack) find.value = saved.find;
+    filter();
+    if (!isBack) return;
+    const tops = new Map(saved.columns);
+    columns.forEach((column) => { column.querySelector('[data-area-cards]').scrollTop = tops.get(column.dataset.areaColumn) || 0; });
+    board.scrollLeft = saved.left;
+    window.scrollTo(0, saved.top);
+  }
+
   /* ---- Receipt layout editor (Admin > Receipt printing) ----
      The number boxes under "Exact numbers" are the only state: dragging, the arrows and the size buttons write them,
      and the sample receipt is redrawn from them. layout.css drew it at the SAVED values, so each detail is moved by
@@ -1461,6 +1622,8 @@
     setupReceiptEditor();
     setupReturnPlaces();
     setupTabPlace();
+    setupAreaRows();
+    setupAreaBoard();
     setupTables();
     setupCopy();
     setupFilterAutoApply();

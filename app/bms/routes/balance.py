@@ -24,8 +24,8 @@ def balance_page(req):
     body = ui.join([
         ui.heading('How the balance was reached', f"{account['name']} · Account {account['account_no']}",
                    crumbs=[('Homeowners', '/accounts'), (account['name'], home), 'Balance']),
-        ui.figures([_balance_figure(trace.balance_cents)] + [(balance_trace.PART_WORDS[part], str(ui.money(trace.by_part.get(part, 0))))
-                                                             for part in parts]),
+        ui.figures(statements.balance_figures(trace.aging) + [(balance_trace.PART_WORDS[part], str(ui.money(trace.by_part.get(part, 0))))
+                                                              for part in parts]),
         _checks(trace),
         ui.section('Where the balance started', _start(trace.excel_start)),
         ui.section('Statements made here', _statements_table(trace.statements),
@@ -83,12 +83,6 @@ def unbilled_by_account(c):
             found.append((account, months))
     return found
 
-
-
-def _balance_figure(balance):
-    if balance < 0:
-        return ('Balance', str(ui.money(-balance)), 'Paid ahead (credit)')
-    return ('Balance', str(ui.money(balance)), 'Amount owed' if balance else 'Nothing owed')
 
 
 def _checks(trace):

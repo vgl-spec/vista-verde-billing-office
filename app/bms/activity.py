@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from . import billing, db, receipts, statements
+from . import areas, billing, db, receipts, statements
 from .cash_drawer import DENOMINATIONS, LOOSE_COINS, denomination_label
 from .money import format_pesos
 
@@ -48,6 +48,9 @@ ACTIONS = {
     'account.create': ('Homeowner added', 'homeowners'),
     'account.update': ('Homeowner details changed', 'homeowners'),
     'account.type_check': ('Homeowner type checked', 'homeowners'),
+    'areas.save': ('Areas of a phase changed', 'homeowners'),
+    'areas.move': ('Homeowners moved to an area', 'homeowners'),
+    'areas.move_back': ('Homeowners moved back to their areas', 'homeowners'),
     'account.archive': ('Homeowner archived', 'homeowners'),
     'account.unarchive': ('Homeowner brought back from the archive', 'homeowners'),
     'account.delete': ('Homeowner deleted from the archive', 'homeowners'),
@@ -134,7 +137,7 @@ ACTIONS = {
 
 LABELS = {
     'account_no': 'Account no.', 'name': 'Name', 'address': 'Address', 'category': 'Type', 'type_check': 'Type to check', 'has_water': 'Water from the HOA (1 yes, 0 no)', 'has_dues': 'Monthly dues (1 yes, 0 no)', 'dues_taken_off_cents': 'Unpaid dues taken off', 'drafts_discarded': 'Draft bills discarded', 'water_source': 'Water source',
-    'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status', 'route': 'Route', 'meter_no': 'Meter no.',
+    'former_owner': 'Former owner', 'notes': 'Notes', 'status': 'Status', 'route': 'Route', 'area': 'Area', 'areas': 'Areas', 'marked_papers': 'Colour printed on', 'meter_no': 'Meter no.',
     'start_reading': 'Starting reading', 'installed_on': 'Date installed', 'previous': 'Previous reading', 'present': 'Present reading',
     'read_on': 'Date read', 'flag': 'Flag', 'old_meter_used': 'Old meter’s m³', 'm3': 'Average m³ billed', 'basis': 'How the average was worked out', 'receipt_type': 'Receipt', 'receipt_no': 'Receipt no.', 'amount_cents': 'Amount',
     'paid_on': 'Date paid', 'method': 'Paid by', 'purpose': 'Kind of payment', 'for': 'For', 'dues_months': 'Dues months',
@@ -167,7 +170,7 @@ _LABEL_ORDER = {key: index for index, key in enumerate(LABELS)}
 # Keys that only undo needs (record ids and moments): never shown as a change. `reason` has its own line.
 HIDDEN = frozenset({'account_id', 'phase_id', 'ledger_entry', 'ledger_entries', 'closing_id', 'old_meter_id', 'old_meters', 'new_meter_id', 'reading_id', 'reading_row',
                     'restored_from', 'started_at', 'finished_at', 'made_at', 'entered_by', 'entered_at', 'policy_confirmed_by', 'reason',
-                    'local_id', 'bill_ids', 'settled_entry', 'later_payment'})
+                    'local_id', 'bill_ids', 'settled_entry', 'later_payment', 'area_plan', 'area_of', 'area_id'})
 STORED_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 STORED_MONTH = re.compile(r'\d{4}-(0[1-9]|1[0-2])')
 STORED_MOMENT = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?')
@@ -273,6 +276,8 @@ def record_href(entry):
     fixed = {'settings': '/admin', 'setting': '/admin', 'rate_plan': '/admin/rates', 'alert': '/alerts', 'sync': '/admin/sync',
              'sync_node': '/admin/sync', 'database': '/admin/backup', 'export': '/reports'}
     if entity in fixed:
+        if entity_id.startswith(areas.KEY_PREFIX):
+            return f'/accounts/areas?phase={entity_id[len(areas.KEY_PREFIX):]}'
         return '/cycle' if entity_id == 'current_period' else fixed[entity]
     paths = {'account': '/accounts/{id}', 'payment': '/payments/{id}', 'bill': '/cycle/bills/{id}', 'user': '/admin/users/{id}',
              'cash_drawer': '/cash-drawer/{id}', 'import_batch': '/import/{id}', 'period': '/cycle/bills?period={id}'}

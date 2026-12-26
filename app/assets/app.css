@@ -1172,6 +1172,9 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
 .soa-month, .soa-dues td { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .soa-dues td { background: var(--soa-dues); color: var(--paper-ink); font-weight: 700; }
 .soa-dues td:first-child { box-shadow: inset 0.25rem 0 0 0 var(--accent); padding-left: 0.5rem; }
+/* The colour of the homeowner's area (areas.py): a drawn shape, so it prints with "Background graphics" off too. */
+.area-mark { width: 24mm; height: 6mm; font-size: 4mm; font-weight: 700; }
+.soa-notes .area-mark { float: right; margin: 0 0 0.2rem 0.6rem; }
 .soa-meta { display: grid; gap: 0; }
 .soa-meta > div { display: flex; justify-content: space-between; gap: 1rem; padding: 0.15rem 0; border-bottom: 1px solid var(--line); }
 .soa-meta dt { color: var(--muted); }
@@ -1222,10 +1225,52 @@ a.grid-name:hover { color: var(--link); text-decoration: underline; }
   .soa-copy + .soa-copy { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px dashed var(--ink); border-left: 0; }
 }
 .rs-table td { padding-top: 0.55rem; padding-bottom: 0.55rem; }
+.rs-table .area-chip { display: block; width: 10mm; height: 2.5mm; }
+.rs-area { margin-top: 0.75rem; font-size: 1.1rem; font-weight: 700; }
+@media print { .rs-pile + .rs-pile { break-before: page; } }
 .rs-blank { min-width: 7rem; border-left: 1px solid var(--line); }
 .rs-line { min-width: 12rem; border-bottom: 1px solid var(--ink); }
 .rs-foot { margin-top: 0.6rem; color: var(--muted); font-size: 0.85rem; }
 .btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+
+/* Homeowners > Areas (areas.py): the rows of the areas and the board of homeowners. */
+.area-rows { display: grid; gap: 0.75rem; }
+.area-row { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto; gap: 0.5rem 1rem; align-items: end;
+  padding: 0.75rem; background: var(--soft); border: 1px solid var(--line); border-radius: 0.75rem; }
+.area-row.is-dragged, .area-card.is-dragged { opacity: 0.45; }
+.js .area-row[data-area-spare] { display: none; }
+.area-row label > span:first-child:not(.sr) { display: block; font-size: 0.9rem; font-weight: 700; }
+.area-grip { align-self: center; width: 1.25rem; height: 2.25rem; cursor: grab;
+  background: radial-gradient(circle, var(--line-strong) 0.13rem, transparent 0.15rem) 0 0 / 0.6rem 0.6rem; }
+.area-row .swatches { grid-area: 2 / 2 / auto / -1; }
+.swatches { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.swatches legend, .area-papers legend { padding: 0; font-size: 0.9rem; font-weight: 700; }
+.swatch { display: inline-flex; align-items: center; gap: 0.25rem; min-height: 2.25rem; cursor: pointer; }
+.swatch input { width: 1.15rem; height: 1.15rem; min-height: 0; margin: 0; accent-color: var(--primary); }
+.area-row .swatch > span:not(.sr) { display: inline; font-size: 0.9rem; font-weight: 400; }
+.swatch-chip { flex: none; width: 1.6rem; height: 1.6rem; border: 1px solid var(--line-strong); border-radius: 0.25rem; }
+.swatch-own { width: 3rem; height: 2.25rem; min-height: 0; padding: 0.15rem; }
+.area-papers { margin: 0; padding: 0; border: 0; }
+.area-find { flex-wrap: wrap; align-items: end; gap: 0.75rem; }
+.area-find label { flex: 1 1 18rem; font-weight: 700; }
+.area-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(13rem, 1fr); gap: 0.75rem; overflow-x: auto; padding-bottom: 0.5rem; }
+.area-column { display: flex; flex-direction: column; min-width: 0; border: 2px solid var(--line); border-radius: 0.75rem; }
+.area-column.is-over { border-color: var(--primary); background: var(--soft); }
+.area-column h3 { display: flex; align-items: center; gap: 0.5rem; margin: 0; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--line); font-size: 1.05rem; }
+.area-total { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.area-cards { flex: 1; min-height: 8rem; max-height: 60vh; overflow-y: auto; padding: 0.4rem; }
+.area-card { display: flex; align-items: flex-start; gap: 0.6rem; padding: 0.45rem 0.5rem; border-bottom: 1px solid var(--line); cursor: grab; }
+.area-card[hidden] { display: none; }
+.area-card:has(:checked) { background: var(--soft); }
+.area-card > span { min-width: 0; overflow-wrap: anywhere; }
+.area-card small { display: block; color: var(--muted); }
+.area-count { font-weight: 700; }
+@media screen and (max-width: 767.98px) {
+  .area-row { grid-template-columns: minmax(0, 1fr); }
+  .area-row .swatches { grid-area: auto; }
+  .area-grip { display: none !important; }
+  .area-board { grid-auto-columns: 85%; }
+}
 /* Notices of meter reading: six slips, 2 across and 3 down, on a long bond sheet (print-long-portrait.css sets the
    paper: 8.5 x 13 in less its margins leaves 200 x 307 mm). The dashed edges are where the office cuts. */
 .mrn-hint { flex-basis: 100%; color: var(--muted); font-size: 0.9rem; }

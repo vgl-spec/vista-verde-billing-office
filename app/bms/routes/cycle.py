@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from .. import UserError, alerts, audit, billing, cashier, db, early_receipts, editing, ledger, september_dues, statements, ui
+from .. import UserError, alerts, areas, audit, billing, cashier, db, early_receipts, editing, ledger, september_dues, statements, ui
 from ..http import HttpError, NotFound, Redirect, Response, ShowPage, route
 from ..importer.batches import PREVIOUS_ONLY_FLAG
 from ..money import format_reading, parse_reading, round_half_up
@@ -280,10 +280,26 @@ def sync_drafts_alert(c, period):
 # How the homeowners are listed on a reading sheet (office, 2026-12-10: by name, A to Z). key -> (words, ORDER BY).
 # Ñ counts as N, as the office files it: SQLite alone puts PEÑA after PEREZ.
 _BY_NAME = "LOWER(REPLACE(REPLACE(a.name, 'Ñ', 'N'), 'ñ', 'n')), a.account_no"
-SHEET_ORDERS = {'account': ('Account number', 'a.account_no'), 'name': ('Name, A to Z', _BY_NAME)}
+# By area: the office's own division of the phase (areas.py), so each maintenance person's pile comes out by itself.
+SHEET_ORDERS = {'account': 'Account number', 'name': 'Name, A to Z', 'area': 'Area, then account number'}
 # The same choice for printed SOAs (owner, 2026-12-22). All phases together stay one pile per phase: each is delivered by itself.
 STATEMENT_COPIES = {'both': 'Members copy and HOA copy', 'hoa': 'HOA copy only, 2 homeowners per sheet'}
-STATEMENT_ORDERS = {'account': 'a.account_no, b.id', 'name': f'p.code, {_BY_NAME}, b.id'}
+
+
+def _sheet_order_sql(order, plans):
+    """(ORDER BY, params) of a reading sheet or of the notices."""
+    if order == 'area':
+        by_area, params = areas.order_sql(plans)
+        return f'(SELECT code FROM phases WHERE id = a.phase_id), {by_area}, a.account_no', params
+    return (_BY_NAME if order == 'name' else 'a.account_no'), ()
+
+
+def _statement_order_sql(order, plans):
+    """(ORDER BY, params) of printed SOAs; the bill's id last, so numbered parts never repeat or skip one."""
+    if order == 'area':
+        by_area, params = areas.order_sql(plans)
+        return f'p.code, {by_area}, a.account_no, b.id', params
+    return (f'p.code, {_BY_NAME}, b.id' if order == 'name' else 'a.account_no, b.id'), ()
 
 
 def _sheet_order_form(action, order, hidden=(), label='List the homeowners by', more=()):
@@ -291,7 +307,7 @@ def _sheet_order_form(action, order, hidden=(), label='List the homeowners by', 
     choices of the same form."""
     inputs = ''.join(f'<input type="hidden" name="{ui.esc(name)}" value="{ui.esc(value)}">' for name, value in hidden)
     return ui.join([ui.raw(f'<form class="form filters no-print" method="get" action="{ui.esc(action)}">{inputs}'),
-                    ui.select(label, 'order', [(key, words) for key, (words, _) in SHEET_ORDERS.items()], value=order),
+                    ui.select(label, 'order', list(SHEET_ORDERS.items()), value=order),
                     *more,
                     ui.raw('<noscript><button class="btn btn-secondary" type="submit">Show</button></noscript></form>')])
 
@@ -331,22 +347,35 @@ def _homeowners_to_read(req):
         phase_id = req.query.get('phase', 'all')
         phase_sql, phase_params = _phase_clause(phase_id, phases)
         order = req.list_filter('order', SHEET_ORDERS, 'account')
-        homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.category FROM accounts a WHERE {billing.ON_WATER}{phase_sql} '
-                           f'ORDER BY {SHEET_ORDERS[order][1]}', phase_params)
+        plans = areas.load_plans(c)
+        order_sql, order_params = _sheet_order_sql(order, plans)
+        homeowners = c.all(f'SELECT a.id, a.account_no, a.name, a.address, a.category, a.phase_id, a.area FROM accounts a '
+                           f'WHERE {billing.ON_WATER}{phase_sql} ORDER BY {order_sql}', phase_params + order_params)
         ctx = load_reading_context(c, [a['id'] for a in homeowners], period)
     phase_name = next((p['name'] for p in phases if p['id'] == phase_id), 'All phases')
-    return period, settings, phase_id, phase_name, order, homeowners, ctx
+    return period, settings, phase_id, phase_name, order, homeowners, ctx, plans
 
 
 @route('GET', '/cycle/routes/print', roles=READ_ROLES)
 def route_sheet_print(req):
-    period, settings, phase_id, phase_name, order, homeowners, ctx = _homeowners_to_read(req)
+    period, settings, phase_id, phase_name, order, homeowners, ctx, plans = _homeowners_to_read(req)
     e = ui.esc
-    rows = ''.join(
-        f"<tr><td class=\"num\">{n}</td><td>{e(a['account_no'])}</td><td>{e(a['name'])}</td><td>{e(a['address'])}</td>"
-        f"<td>{e(_meter_no(ctx, a['id']))}</td><td class=\"num\">{e(previous_reading(ctx, a['id']) or '')}</td>"
-        '<td class="rs-blank"></td><td class="rs-blank"></td></tr>'
-        for n, a in enumerate(homeowners, start=1))
+    # Only where the office divided the phase; the other sheets keep the room for the reading.
+    has_areas = any(_sheet_area(plans, a) for a in homeowners)
+
+    def row(n, a):
+        area = f'<td>{_area_words(_sheet_area(plans, a))}</td>' if has_areas else ''
+        return (f"<tr><td class=\"num\">{n}</td><td>{e(a['account_no'])}</td><td>{e(a['name'])}</td><td>{e(a['address'])}</td>{area}"
+                f"<td>{e(_meter_no(ctx, a['id']))}</td><td class=\"num\">{e(previous_reading(ctx, a['id']) or '')}</td>"
+                '<td class="rs-blank"></td><td class="rs-blank"></td></tr>')
+
+    head = (f"""<thead><tr><th class="num">#</th><th>Account no.</th><th>Name</th><th>Address</th>{'<th>Area</th>' if has_areas else ''}<th>Meter no.</th>
+<th class="num">Previous reading</th><th>Present reading</th><th>Date read</th></tr></thead>""")
+    tables = ''
+    for words, group in _sheet_piles(homeowners, plans, order):
+        caption = f'<p class="rs-area">{e(words)}: {len(group):,} homeowner{"" if len(group) == 1 else "s"}</p>' if words else ''
+        rows = ''.join(row(n, a) for n, a in enumerate(group, start=1))
+        tables += f'<section class="rs-pile">{caption}<table class="soa-table rs-table">{head}<tbody>{rows}</tbody></table></section>'
     title = f"Meter reading sheet – {phase_name} – {statements.month_label(period)}"
     crumbs = ui.crumbs([CYCLE_CRUMB, ('Reading sheets', '/cycle/routes'), phase_name])
     page = ui.raw(f"""<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print this sheet</button>
@@ -357,11 +386,35 @@ def route_sheet_print(req):
 <div><p class="soa-org-name">{e(settings['association_name'])}</p><p class="soa-org-line">{e(title)}</p></div></div>
 <dl class="soa-meta"><div><dt>Reading day</dt><dd>{e(statements.long_date(statements.day_in(period, 11).isoformat()))}</dd></div>
 <div><dt>Reader</dt><dd class="rs-line"></dd></div></dl></header>
-<table class="soa-table rs-table"><thead><tr><th class="num">#</th><th>Account no.</th><th>Name</th><th>Address</th><th>Meter no.</th>
-<th class="num">Previous reading</th><th>Present reading</th><th>Date read</th></tr></thead><tbody>{rows}</tbody></table>
+{tables}
 <p class="rs-foot">{len(homeowners):,} homeowners. Write clearly; cross out and rewrite mistakes.</p>
 </article>""")
     return Response(200, ui.document(title, page).encode('utf-8'))
+
+
+def _sheet_area(plans, account):
+    """The homeowner's area as the reading sheet shows it, or None: the phase is not divided or its sheet is not marked."""
+    plan = plans[account['phase_id']]
+    return plan.find(account['area']) if 'sheet' in plan.papers else None
+
+
+def _area_words(area):
+    if not area:
+        return ''
+    chip = areas.colour_block({**area, 'code': ''}, 'area-chip') if area['colour'] else ''
+    return f"{chip}{ui.esc(area['name'])}"
+
+
+def _sheet_piles(homeowners, plans, order):
+    """[(words, homeowners)]: one pile per area when listed by area, each on paper of its own; otherwise one pile without words."""
+    if order != 'area' or not any(plans[a['phase_id']].areas for a in homeowners):
+        return [('', homeowners)]
+    piles = {}
+    for account in homeowners:  # already in the order of the phases and their areas
+        area = plans[account['phase_id']].find(account['area'])
+        piles.setdefault((account['phase_id'], area['id'] if area else ''), []).append(account)
+    names = {(phase_id, area['id']): area['name'] for phase_id, plan in plans.items() for area in plan.areas}
+    return [(names.get(key, areas.NO_AREA_NAME), group) for key, group in piles.items()]
 
 
 # Notice of meter reading (office's "reading" sheet in each phase workbook, 2026-12-10): one slip per homeowner,
@@ -371,25 +424,26 @@ NOTICES_PER_SHEET = 6
 
 @route('GET', '/cycle/routes/notices', roles=READ_ROLES)
 def reading_notices(req):
-    period, settings, phase_id, phase_name, order, homeowners, ctx = _homeowners_to_read(req)
+    period, settings, phase_id, phase_name, order, homeowners, ctx, plans = _homeowners_to_read(req)
     reading_day = statements.long_date(statements.day_in(period, 11).isoformat())
-    slips = [_notice_slip(a, ctx, settings, reading_day) for a in homeowners]
-    sheets = ''.join(f'<div class="doc-page mrn-sheet">{"".join(slips[start:start + NOTICES_PER_SHEET])}</div>'
-                     for start in range(0, len(slips), NOTICES_PER_SHEET))
+    piles = [[_notice_slip(a, ctx, settings, reading_day, areas.mark(plans, a, 'notice')) for a in group]
+             for _, group in _sheet_piles(homeowners, plans, order)]  # each area starts on a sheet of its own
+    pages = [slips[start:start + NOTICES_PER_SHEET] for slips in piles for start in range(0, len(slips), NOTICES_PER_SHEET)]
+    sheets = ''.join(f'<div class="doc-page mrn-sheet">{"".join(slips)}</div>' for slips in pages)
     e = ui.esc
     title = f"Notices of meter reading – {phase_name} – {statements.month_label(period)}"
     crumbs = ui.crumbs([CYCLE_CRUMB, ('Reading sheets', '/cycle/routes'), phase_name])
-    count = math.ceil(len(slips) / NOTICES_PER_SHEET)
+    count = len(pages)
     page = ui.raw(f"""<div class="doc-toolbar no-print">{crumbs}<button class="btn btn-primary" type="button" data-print>Print the notices</button>
 <a class="btn btn-secondary" href="/cycle/routes?{e(urlencode({'order': order}))}">Back</a>
 {_sheet_order_form('/cycle/routes/notices', order, [('phase', phase_id)])}
-<p class="mrn-hint">{len(slips):,} homeowners on {count:,} long bond {'sheet' if count == 1 else 'sheets'} (8.5 x 13).
+<p class="mrn-hint">{len(homeowners):,} homeowners on {count:,} long bond {'sheet' if count == 1 else 'sheets'} (8.5 x 13).
 In the print window choose paper size Legal 8.5 x 13 (Long) or 8.5 x 13 in, Portrait, Margins Default, Scale 100.</p></div>
 <div class="doc mrn-doc">{sheets or '<p>No active homeowners in this phase.</p>'}</div>""")
     return Response(200, ui.document(title, page, stylesheet='print-long-portrait.css').encode('utf-8'))
 
 
-def _notice_slip(account, ctx, settings, reading_day):
+def _notice_slip(account, ctx, settings, reading_day, area_mark):
     """One homeowner's slip. A reading already saved for the month is printed; otherwise the reader writes it in."""
     e = ui.esc
     account_id = account['id']
@@ -422,7 +476,7 @@ def _notice_slip(account, ctx, settings, reading_day):
 <div><p class="mrn-org">{e(settings['association_name'])}</p><p class="mrn-dept">Water Management</p>
 <p class="mrn-small">{e(settings['association_address'])}</p><p class="mrn-small">{e(settings['association_contact'])}</p></div></header>
 <p class="mrn-title">Notice of meter reading</p>
-<p class="mrn-kinds">{kind('residential', 'Residential')}{kind('commercial', 'Commercial')}</p>
+<p class="mrn-kinds">{kind('residential', 'Residential')}{kind('commercial', 'Commercial')}{area_mark}</p>
 <div class="mrn-who">{line('Name', account['name'])}{line('Address', account['address'])}{line('Account no.', account['account_no'])}
 {line('Meter no.', _meter_no(ctx, account_id))}{line('Date read', read_on)}{old_meter}</div>
 <div class="mrn-figures">{line('Present reading', present, 'cu.m.')}{line('Previous reading', previous or '', 'cu.m.')}{line('Consumption', used, 'cu.m.')}</div>
@@ -2048,7 +2102,7 @@ def print_statements(req):
                 raise NotFound('That list of bills is not valid.')
         part_note, title, order_form = '', 'Statements of account', ''
         status = req.list_filter('status', ('issued', 'draft'), default='issued')
-        order = req.list_filter('order', STATEMENT_ORDERS, 'account')
+        order = req.list_filter('order', SHEET_ORDERS, 'account')
         copies = req.list_filter('copies', STATEMENT_COPIES, 'both')
         if not raw_ids:
             # A whole month can exceed one printable page (Phase 1D alone is ~1,800 statements): print it in
@@ -2075,7 +2129,7 @@ def print_statements(req):
                                        **({'status': status} if status == 'draft' else {})})
                     words = 'Open' if status == 'draft' else 'After printing, open'
                     part_note += ui.raw(f' <a class="btn btn-secondary" href="/cycle/bills/print?{ui.esc(query)}">{words} part {part + 1}</a>')
-        # load_statements puts Phase 1D's old North and South routes first; the pages follow the order chosen here.
+        # load_statements lists by account number; the pages follow the order chosen here.
         place = {bill_id: n for n, bill_id in enumerate(ids)}
         models = sorted(statements.load_statements(c, ids), key=lambda model: place[model['bill']['id']])
         settings = statements.office_settings(c)
@@ -2114,7 +2168,7 @@ def word_statement(req):
 
 def print_part(c, period, phase_id, part, size=None, status='issued', order='account'):
     """Issued (or draft) bills of one month (and phase) for one printable part: (ids, total, part, parts). Every bill is on
-    exactly one part, in the order chosen (STATEMENT_ORDERS)."""
+    exactly one part, in the order chosen (SHEET_ORDERS)."""
     size = size or MAX_PRINT_IDS
     clause, params = _phase_clause(phase_id, load_phases(c))
     base_sql = ('FROM bills b JOIN accounts a ON a.id = b.account_id JOIN phases p ON p.id = a.phase_id '
@@ -2123,8 +2177,9 @@ def print_part(c, period, phase_id, part, size=None, status='issued', order='acc
     total = c.scalar(f'SELECT COUNT(*) {base_sql}', params)
     parts = max(1, math.ceil(total / size))
     part = min(max(part, 1), parts)
-    ids = [row['id'] for row in c.all(f'SELECT b.id {base_sql} ORDER BY {STATEMENT_ORDERS[order]} LIMIT ? OFFSET ?',
-                                      params + (size, (part - 1) * size))]
+    order_sql, order_params = _statement_order_sql(order, areas.load_plans(c) if order == 'area' else {})
+    ids = [row['id'] for row in c.all(f'SELECT b.id {base_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?',
+                                      params + order_params + (size, (part - 1) * size))]
     return ids, total, part, parts
 
 
